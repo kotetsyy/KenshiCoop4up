@@ -76,6 +76,20 @@ void pushLocked(CRITICAL_SECTION& cs, std::vector<T>& q, const T& v) {
     q.push_back(v);
     LeaveCriticalSection(&cs);
 }
+#ifdef KENSHICOOP_NET_DIAG
+DWORD diagnosticRate(enet_uint32 current, enet_uint32 previous, DWORD elapsedMs) {
+    // The ENet counters are 32-bit monotonic values: subtraction is modulo 2^32.
+    const enet_uint32 delta = current - previous;
+    const unsigned __int64 perSecond =
+        (unsigned __int64)delta * 1000ULL / elapsedMs;
+    return perSecond > 0xFFFFFFFFULL ? 0xFFFFFFFFUL : (DWORD)perSecond;
+}
+
+DWORD diagnosticDword(unsigned __int64 value) {
+    return value > 0xFFFFFFFFULL ? 0xFFFFFFFFUL : (DWORD)value;
+}
+#endif
+
 } // namespace
 
 NetLink::NetLink()
@@ -88,12 +102,19 @@ NetLink::NetLink()
       simDelayMs_(0), simJitterMs_(0), simLossPct_(0) {
     InitializeCriticalSection(&outCs_);
     InitializeCriticalSection(&nameCs_);
+#ifdef KENSHICOOP_NET_DIAG
+    InitializeCriticalSection(&debugCs_);
+    memset(&debugStats_, 0, sizeof(debugStats_));
+#endif
     memset(localName_, 0, sizeof(localName_));
     memset(peerName_, 0, sizeof(peerName_));
 }
 
 NetLink::~NetLink() {
     stop();
+#ifdef KENSHICOOP_NET_DIAG
+    DeleteCriticalSection(&debugCs_);
+#endif
     DeleteCriticalSection(&nameCs_);
     DeleteCriticalSection(&outCs_);
 }
@@ -129,6 +150,21 @@ bool NetLink::copyPeerName(u32 id, char* out, unsigned cap) const {
     return have;
 }
 
+#ifdef KENSHICOOP_NET_DIAG
+void NetLink::copyDebugStats(NetDebugStats* out) const {
+    if (!out) return;
+    EnterCriticalSection(&debugCs_);
+    *out = debugStats_;
+    LeaveCriticalSection(&debugCs_);
+}
+
+void NetLink::clearDebugStats() {
+    EnterCriticalSection(&debugCs_);
+    memset(&debugStats_, 0, sizeof(debugStats_));
+    LeaveCriticalSection(&debugCs_);
+}
+#endif
+
 bool NetLink::startHost(int port, Inbound* inbound) {
     isHost_ = true; port_ = port; inbound_ = inbound; myId_ = 0;
     return launchThread();
@@ -140,6 +176,9 @@ bool NetLink::startClient(const std::string& ip, int port, Inbound* inbound) {
 }
 
 bool NetLink::launchThread() {
+#ifdef KENSHICOOP_NET_DIAG
+    clearDebugStats();
+#endif
     if (enet_initialize() != 0) { netErr("enet_initialize failed"); return false; }
     stopFlag_ = 0;
     thread_ = CreateThread(0, 0, &NetLink::threadEntry, this, 0, 0);
@@ -167,6 +206,9 @@ void NetLink::stop() {
         thread_ = 0;
         enet_deinitialize();
     }
+#ifdef KENSHICOOP_NET_DIAG
+    clearDebugStats();
+#endif
 }
 
 void NetLink::setOwnedEntities(u32 ownerId, const EntityState* arr, unsigned int count) {
@@ -472,6 +514,14 @@ void NetLink::threadLoop() {
     }
 
     DWORD lastConnectAttempt = GetTickCount();
+#ifdef KENSHICOOP_NET_DIAG
+    // ENet host counters are owned by this thread. Rebase after the first
+    // service pass and on peer edges; never mix rates across reconnects.
+    bool diagReset = true;
+    DWORD lastDiagTick = 0;
+    enet_uint32 lastSentData = 0, lastReceivedData = 0;
+    enet_uint32 lastSentPackets = 0, lastReceivedPackets = 0;
+#endif
 
     // Wall-clock time-sync state (client only). The join pings every ~2 s; each
     // pong yields an (rtt, offset) sample; the minimum-RTT sample wins (NTP
@@ -507,6 +557,10 @@ void NetLink::threadLoop() {
                 addr.port = (enet_uint16)port_;
                 serverPeer_ = enet_host_connect(enetHost_, &addr, CH_COUNT, 0);
                 if (steam && serverPeer_) serverPeer_->mtu = 1200;
+#ifdef KENSHICOOP_NET_DIAG
+                diagReset = true;
+                clearDebugStats();
+#endif
                 netLog(serverPeer_ ? "reconnecting" : "reconnect failed");
             }
         }
@@ -515,6 +569,10 @@ void NetLink::threadLoop() {
         while (enet_host_service(enetHost_, &ev, TICK_MS) > 0) {
             switch (ev.type) {
                 case ENET_EVENT_TYPE_CONNECT: {
+#ifdef KENSHICOOP_NET_DIAG
+                    diagReset = true;
+                    clearDebugStats();
+#endif
                     // Do NOT wipe epochSeen_ for every other peer: a third join
                     // connecting used to reset join-1's epoch gate and admit
                     // stale batches. Per-owner erase happens on HELLO assign.
@@ -1156,6 +1214,10 @@ void NetLink::threadLoop() {
                     break;
                 }
                 case ENET_EVENT_TYPE_DISCONNECT: {
+#ifdef KENSHICOOP_NET_DIAG
+                    diagReset = true;
+                    clearDebugStats();
+#endif
                     if (isHost_) {
                         u32 id = (u32)(size_t)ev.peer->data;
                         epochSeen_.erase(id);
@@ -1185,6 +1247,81 @@ void NetLink::threadLoop() {
                     break;
             }
         }
+
+#ifdef KENSHICOOP_NET_DIAG
+        // ENet counts actual UDP datagram payloads (framing/retransmits included),
+        // not game packets and not the IP/UDP headers or Steam tunnel overhead.
+        const DWORD diagNow = GetTickCount();
+        if (diagReset || (DWORD)(diagNow - lastDiagTick) >= 1000) {
+            const enet_uint32 sentData = enetHost_->totalSentData;
+            const enet_uint32 receivedData = enetHost_->totalReceivedData;
+            const enet_uint32 sentPackets = enetHost_->totalSentPackets;
+            const enet_uint32 receivedPackets = enetHost_->totalReceivedPackets;
+            if (diagReset) {
+                lastDiagTick = diagNow;
+                diagReset = false;
+            } else {
+                const DWORD elapsedMs = diagNow - lastDiagTick;
+                NetDebugStats stats;
+                memset(&stats, 0, sizeof(stats));
+                stats.sampleTickMs = diagNow;
+                stats.sentBytesPerSec = diagnosticRate(sentData, lastSentData, elapsedMs);
+                stats.recvBytesPerSec = diagnosticRate(receivedData, lastReceivedData, elapsedMs);
+                stats.sentPacketsPerSec = diagnosticRate(sentPackets, lastSentPackets, elapsedMs);
+                stats.recvPacketsPerSec = diagnosticRate(receivedPackets, lastReceivedPackets, elapsedMs);
+                unsigned __int64 reliableTotal = 0;
+                for (size_t pi = 0; pi < enetHost_->peerCount; ++pi) {
+                    const ENetPeer* peer = &enetHost_->peers[pi];
+                    if (peer->state != ENET_PEER_STATE_CONNECTED) continue;
+                    ++stats.connectedPeers;
+                    if (peer->roundTripTime > stats.maxRttMs)
+                        stats.maxRttMs = peer->roundTripTime;
+                    reliableTotal += peer->reliableDataInTransit;
+                    if (stats.peerStatsCount < MAX_PLAYERS) {
+                        NetDebugPeer& entry = stats.peers[stats.peerStatsCount++];
+                        entry.slot = diagnosticDword(pi);
+                        entry.playerId = isHost_ ? (DWORD)(size_t)peer->data : 0;
+                        entry.rttMs = peer->roundTripTime;
+                        entry.reliableBytesInTransit = peer->reliableDataInTransit;
+                    }
+                }
+                stats.reliableBytesInTransit = diagnosticDword(reliableTotal);
+                EnterCriticalSection(&debugCs_);
+                debugStats_ = stats;
+                LeaveCriticalSection(&debugCs_);
+
+                char line[256];
+                _snprintf(line, sizeof(line) - 1,
+                          "[net-diag] local ENetHost UDP payload bytes/s sent=%lu recv=%lu "
+                          "packets/s sent=%lu recv=%lu peers=%lu maxRttMs=%lu "
+                          "reliableInTransitBytes=%lu (incl ENet framing/retransmits; excl IP/UDP headers)",
+                          stats.sentBytesPerSec, stats.recvBytesPerSec,
+                          stats.sentPacketsPerSec, stats.recvPacketsPerSec,
+                          stats.connectedPeers, stats.maxRttMs, stats.reliableBytesInTransit);
+                line[sizeof(line) - 1] = '\0';
+                coop::logLine(line);
+                OutputDebugStringA(line);
+                OutputDebugStringA("\n");
+                for (DWORD pi = 0; pi < stats.peerStatsCount; ++pi) {
+                    const NetDebugPeer& peer = stats.peers[pi];
+                    _snprintf(line, sizeof(line) - 1,
+                              "[net-diag] peer slot=%lu playerId=%lu rttMs=%lu "
+                              "reliableInTransitBytes=%lu (no per-peer wire rate)",
+                              peer.slot, peer.playerId, peer.rttMs,
+                              peer.reliableBytesInTransit);
+                    line[sizeof(line) - 1] = '\0';
+                    coop::logLine(line);
+                    OutputDebugStringA(line);
+                    OutputDebugStringA("\n");
+                }
+                lastDiagTick = diagNow;
+            }
+            lastSentData = sentData;
+            lastReceivedData = receivedData;
+            lastSentPackets = sentPackets;
+            lastReceivedPackets = receivedPackets;
+        }
+#endif
 
         if (steam && enetHost_) {
             if (enetHost_->mtu > 1200) enetHost_->mtu = 1200;
@@ -2086,6 +2223,9 @@ void NetLink::threadLoop() {
         }
     }
 
+#ifdef KENSHICOOP_NET_DIAG
+    clearDebugStats();
+#endif
     if (enetHost_) { enet_host_destroy(enetHost_); enetHost_ = 0; }
     if (steam) steamp2p::removeEnetHooks();
     InterlockedExchange(&running_, 0);

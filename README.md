@@ -91,6 +91,23 @@
 1, у первого подключившегося — 2, и так далее. Если в сейве только один отряд,
 разнесите юнитов по вкладкам прямо в игре.
 
+## Экспериментальная диагностика сети
+
+Приватная ветка `debug/live-net-telemetry` собирается командой
+`scripts\build_plugin.cmd Harness`: это оптимизированная сборка с диагностикой,
+а не конфигурация VS Debug с отладочной CRT. Во время подключения отдельная
+строка игрового оверлея показывает локальную сетевую статистику, а лог содержит
+новые строки `[net-diag]` раз в секунду. Байты/пакеты — суммарный трафик ENet
+включая повторы, не доказательство совпадения миров; состояние каждого peer
+и RTT пишутся отдельно. Ничего не выгружается автоматически.
+
+Для теста отключите автообновление (`"updateEnabled": false` в
+`coop_config.json`), иначе публичный релиз может заменить диагностическую DLL.
+Участникам теста давайте доступ к исходникам приватного репозитория согласно
+AGPL-3.0. Экспериментальные коммиты остаются в приватной ветке; только
+проверенное исправление переносится отдельным коммитом в публичную `main`.
+
+
 ## Благодарности
 
 - **[nhoral](https://github.com/nhoral) — автор KenshiCoop.** Этот форк —
@@ -203,6 +220,22 @@ player does not need to load anything first.
 Each player controls their own squad: one squad tab per player, host runs squad
 1, the first join squad 2, and so on. If your save has only one squad, split
 some units into another squad tab in-game.
+
+## Experimental network diagnostics
+
+Build the private `debug/live-net-telemetry` branch with
+`scripts\build_plugin.cmd Harness`. This is an optimized diagnostic build, not
+the VS Debug configuration with a debug CRT. While connected, a separate in-game
+overlay line shows local network measurements; new `[net-diag]` log lines appear
+once per second. Bytes and packets are ENet-wide wire traffic including retries,
+not proof of world parity; peer status and RTT are logged separately. No data
+is uploaded automatically.
+
+For tests, set `"updateEnabled": false` in `coop_config.json` so a public
+release cannot replace the diagnostic DLL. Give testers access to the private
+source under AGPL-3.0. Experimental commits stay on the private branch; move
+only verified fixes to public `main` in separate commits.
+
 
 ## Credits
 

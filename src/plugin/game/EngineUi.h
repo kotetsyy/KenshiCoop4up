@@ -86,6 +86,11 @@ const char*        coopPanelPlayerName();
 // destroyed the widget (world load). Pass show=false to remove it. Main-thread
 // only; SEH-guarded.
 void coopOverlayTick(const char* text, int state, bool show);
+#ifdef KENSHICOOP_NET_DIAG
+// Private diagnostic build: a second, neutral-colored, persistent screen label
+// below the connection banner. It is independent of the F2 panel.
+void coopNetDiagTick(const char* text, bool show);
+#endif
 
 } // namespace engine
 } // namespace coop

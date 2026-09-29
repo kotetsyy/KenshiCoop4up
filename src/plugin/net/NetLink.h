@@ -25,6 +25,29 @@
 
 namespace coop {
 
+#ifdef KENSHICOOP_NET_DIAG
+// ENet UDP payload counters include ENet framing and retransmissions (not IP/UDP headers).
+struct NetDebugPeer {
+    DWORD slot;                   // ENet host peer slot (valid before handshake)
+    DWORD playerId;               // 0 = host or not yet assigned by HELLO
+    DWORD rttMs;
+    DWORD reliableBytesInTransit;
+};
+
+struct NetDebugStats {
+    DWORD sampleTickMs;           // zero until the first complete sample
+    DWORD sentBytesPerSec;
+    DWORD recvBytesPerSec;
+    DWORD sentPacketsPerSec;
+    DWORD recvPacketsPerSec;
+    DWORD connectedPeers;
+    DWORD maxRttMs;
+    DWORD reliableBytesInTransit;
+    DWORD peerStatsCount;
+    NetDebugPeer peers[MAX_PLAYERS]; // fixed-size, no per-sample allocations
+};
+#endif
+
 class NetLink {
 public:
     NetLink();
@@ -232,6 +255,11 @@ public:
     // value (Phase 4: myId_ cross-thread safety).
     u32  localId()   const { return (u32)myId_; }
 
+#ifdef KENSHICOOP_NET_DIAG
+    // MAIN thread: copy one coherent, zeroed-when-stopped diagnostic snapshot.
+    void copyDebugStats(NetDebugStats* out) const;
+#endif
+
 private:
     static DWORD WINAPI threadEntry(LPVOID self);
     void threadLoop();
@@ -351,6 +379,12 @@ private:
     std::vector<LoadGoPacket>    outLoadGo_;
     std::vector<LoadReqPacket>   outLoadReq_;
     std::vector<LoadNackPacket>  outLoadNack_;
+
+#ifdef KENSHICOOP_NET_DIAG
+    void clearDebugStats();
+    mutable CRITICAL_SECTION debugCs_;
+    NetDebugStats debugStats_;
+#endif
 
     HANDLE        thread_;
     volatile LONG running_;

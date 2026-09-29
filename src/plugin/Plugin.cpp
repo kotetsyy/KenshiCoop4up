@@ -835,8 +835,13 @@ void coopPanelDrive() {
     // that is why the handshake refused.
     static char verBuf[48];
     if (verBuf[0] == '\0') {
+#ifdef KENSHICOOP_NET_DIAG
+        _snprintf(verBuf, sizeof(verBuf) - 1, "v%s - proto %u - NET DIAG",
+                  coop::COOP_BUILD_VERSION, (unsigned)coop::PROTOCOL_VERSION);
+#else
         _snprintf(verBuf, sizeof(verBuf) - 1, "v%s - proto %u",
                   coop::COOP_BUILD_VERSION, (unsigned)coop::PROTOCOL_VERSION);
+#endif
         verBuf[sizeof(verBuf) - 1] = '\0';
     }
     ps.versionText = verBuf;
@@ -862,6 +867,33 @@ void coopPanelDrive() {
     coop::engine::coopPanelTick(&ps, &coopUiConnect, &coopUiDisconnect,
                                 &persistPanelMemory);
     coop::engine::coopOverlayTick(detail.c_str(), ostate, g_net.isRunning());
+#ifdef KENSHICOOP_NET_DIAG
+    // Local ENetHost wire-rate sample. It is not a cross-player parity verdict.
+    static char netLine[160] = "NET DIAG: collecting 1s sample...";
+    static DWORD shownSample = 0;
+    if (g_net.isRunning()) {
+        coop::NetDebugStats stats;
+        g_net.copyDebugStats(&stats);
+        if (stats.sampleTickMs && stats.sampleTickMs != shownSample) {
+            shownSample = stats.sampleTickMs;
+            _snprintf(netLine, sizeof(netLine) - 1,
+                      "NET tx/rx %lu/%lu B/s pkt %lu/%lu peers %lu rtt %lu rel %lu B",
+                      stats.sentBytesPerSec, stats.recvBytesPerSec,
+                      stats.sentPacketsPerSec, stats.recvPacketsPerSec,
+                      stats.connectedPeers, stats.maxRttMs,
+                      stats.reliableBytesInTransit);
+            netLine[sizeof(netLine) - 1] = '\0';
+        } else if (!stats.sampleTickMs && shownSample) {
+            shownSample = 0;
+            lstrcpyA(netLine, "NET DIAG: collecting 1s sample...");
+        }
+        coop::engine::coopNetDiagTick(netLine, true);
+    } else {
+        shownSample = 0;
+        lstrcpyA(netLine, "NET DIAG: collecting 1s sample...");
+        coop::engine::coopNetDiagTick(0, false);
+    }
+#endif
 }
 
 // Main-thread tick hook: the one safe point where we touch game state.

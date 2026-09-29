@@ -25,6 +25,9 @@
 #include <mygui/MyGUI_Align.h>
 #include <mygui/MyGUI_EditBox.h>
 #include <windows.h>
+#ifdef KENSHICOOP_NET_DIAG
+#include <cstring>
+#endif
 
 #include "../core/SteamId.h" // parseSteamId64 (paste button) + maskSteamId64 (id rows)
 #include "../core/UdpEndpoint.h" // parseUdpEndpoint (join UDP paste)
@@ -1009,9 +1012,10 @@ int overlayColorId(int state) { return state == 2 ? 0 : (state == 1 ? 2 : 1); }
 // createLabelAbs takes its text by const-ref and MyGUI::Align is a trivial int
 // wrapper (no destructor), so this whole frame is SEH-safe - the same rule
 // dbgColourSeh follows for MyGUI::Colour.
-MyGUI::TextBox* overlayBuildSeh(MyGUI::Window* box, const std::string* text) {
+MyGUI::TextBox* overlayBuildSeh(MyGUI::Window* box, const std::string* text,
+                                int y) {
     __try {
-        box->setCoord(kOverlayX, kOverlayY, kOverlayW, kOverlayH);
+        box->setCoord(kOverlayX, y, kOverlayW, kOverlayH);
         box->setVisible(true);
         MyGUI::TextBox* l = ::gui->createLabelAbs(box, 0, 0, kOverlayW, kOverlayH,
                                                   *text, MyGUI::Align::Left);
@@ -1069,7 +1073,7 @@ void coopOverlayTick(const char* text, int state, bool show) {
             coop::logErrLine("[coop-ui] banner container FAILED");
             return;
         }
-        g_overlay = overlayBuildSeh(g_overlayBox, &t);
+        g_overlay = overlayBuildSeh(g_overlayBox, &t, kOverlayY);
         char b[96];
         _snprintf(b, sizeof(b) - 1, "[coop-ui] banner box=%p label=%p",
                   (void*)g_overlayBox, (void*)g_overlay);
@@ -1098,6 +1102,94 @@ void coopOverlayTick(const char* text, int state, bool show) {
         }
     }
 }
+
+#ifdef KENSHICOOP_NET_DIAG
+namespace {
+// The floating label is a root widget. World reload can clear the GUI without
+// notifying us; check ownership before dereferencing or destroying cached
+// pointers, including when the metric text has not changed.
+bool netDiagRootPresent(ForgottenGUI* g, MyGUI::Window* box) {
+    MyGUI::EnumeratorWidgetPtr roots = g->manager->getEnumerator();
+    while (roots.next())
+        if (roots.current() == box) return true;
+    return false;
+}
+
+// Enumerator iterators can have C++ destructors in VC2010, so the enumeration
+// itself lives in the non-SEH frame above.
+bool netDiagRootPresentSeh(ForgottenGUI* g, MyGUI::Window* box) {
+    __try {
+        return g && g->manager && box && netDiagRootPresent(g, box);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+MyGUI::Window*  g_netDiagBox = 0;
+MyGUI::TextBox* g_netDiagLabel = 0;
+ForgottenGUI*   g_netDiagGui = 0;
+std::string     g_netDiagText;
+bool            g_netDiagDirty = true;
+
+void netDiagForget() {
+    g_netDiagBox = 0;
+    g_netDiagLabel = 0;
+    g_netDiagText.clear();
+    g_netDiagDirty = true;
+}
+} // namespace
+
+void coopNetDiagTick(const char* text, bool show) {
+    ForgottenGUI* g = ::gui;
+    if (g != g_netDiagGui) {
+        // The former GUI owns any former widgets; its pointers are not safe to
+        // destroy through the new GUI.
+        netDiagForget();
+        g_netDiagGui = g;
+    }
+    if (!show || !g) {
+        if (g && netDiagRootPresentSeh(g, g_netDiagBox))
+            overlayDestroySeh(g, g_netDiagBox);
+        netDiagForget();
+        return;
+    }
+
+    if (g_netDiagBox && !netDiagRootPresentSeh(g, g_netDiagBox))
+        netDiagForget();
+    if (!g->manager) return; // GUI is between teardown and reinitialization.
+
+    const char* desired = text ? text : "";
+    if (!g_netDiagLabel) {
+        // Like the status banner, creation takes a by-value layer string and
+        // therefore must remain outside every __try frame (MSVC C2712).
+        std::string layer = "Info";
+        std::string empty;
+        g_netDiagBox = g->createFloatingLabel(0.01f, 0.01f, 0.30f, 0.03f,
+                                               empty, MyGUI::Align::Default, layer);
+        if (!g_netDiagBox) return;
+        std::string firstText(desired);
+        g_netDiagLabel = overlayBuildSeh(g_netDiagBox, &firstText,
+                                          kOverlayY + kOverlayH + 4);
+        if (!g_netDiagLabel) {
+            if (netDiagRootPresentSeh(g, g_netDiagBox))
+                overlayDestroySeh(g, g_netDiagBox);
+            netDiagForget();
+            return;
+        }
+    }
+
+    if (g_netDiagDirty || std::strcmp(desired, g_netDiagText.c_str()) != 0) {
+        MyGUI::Colour neutral(0.78f, 0.86f, 0.94f, 1.0f);
+        MyGUI::UString caption(desired);
+        if (overlayUpdateSeh(g_netDiagLabel, &caption, &neutral)) {
+            g_netDiagText = desired;
+            g_netDiagDirty = false;
+        } else {
+            // A GUI reset can race the ownership probe; never destroy a widget
+            // after its update faults. The next tick will mint a fresh label.
+            netDiagForget();
+        }
+    }
+}
+#endif
 
 } // namespace engine
 } // namespace coop
