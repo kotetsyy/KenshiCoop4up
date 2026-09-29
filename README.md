@@ -226,18 +226,20 @@ some units into another squad tab in-game.
 Build the private `debug/live-net-telemetry` branch with
 `scripts\build_plugin.cmd Harness`. This optimized diagnostic DLL uses **private
 protocol 60**; the ordinary released DLL remains on protocol 59. Host and join
-must both use the same debug DLL. Disable `"updateEnabled"` in each player's own
-`coop_config.json` so the public updater cannot replace it.
+must both use the same debug DLL. This private build disables public auto-updates
+even if a tester's `coop_config.json` still has `"updateEnabled": true`.
 
 The in-game overlay shows local ENet rates. Once a JOIN completes WELCOME, the
-debug DLL forwards selected `[audit]`, `[inv]`, `[net-diag]` and related diagnostic
-lines to the HOST over the existing ENet connection, on the bulk channel. The
-host writes them as `[remote-join id=N clientMs=...] ...` beside its own entries
-in `KenshiCoop_host.log`. The join retains its full `KenshiCoop_join.log`.
-Forwarding is limited to eight lines per second with a 64-line in-memory queue;
-`[diag-relay] dropped=N` reports overflow. Save transfer can delay the bulk
-channel. These are observations from two machines, **not** an automatic verdict
-that their worlds match; the full join log is still needed for missing detail.
+debug DLL forwards selected `[audit]`, `[inv]`, `[net-diag]`, `[save]` and related
+diagnostic lines to the HOST over the existing ENet connection, on the bulk
+channel. The host writes them as `[remote-join id=N clientMs=...] ...` beside its
+own entries in `KenshiCoop_host.log`. The join retains its full
+`KenshiCoop_join.log`. Forwarding is limited to eight lines per second with a
+64-line in-memory queue; `[diag-relay] dropped=N` reports overflow. Save transfer
+can delay the bulk channel. If a save transfer fails, inspect the forwarded
+`[save] XFER-FAILED` and preceding `[save]` errors; the full join log can contain
+additional detail. These are observations from two machines, **not** an automatic
+verdict that their worlds match.
 
 This chat has no direct connection to a tester's PC: live analysis means reading
 the combined log on the host machine during a session. There is no separate

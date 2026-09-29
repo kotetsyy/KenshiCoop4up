@@ -45,6 +45,7 @@ bool diagnosticLine(const char* msg) {
            std::strncmp(msg, "[combat]", 8) == 0 ||
            std::strncmp(msg, "[med]", 5) == 0 ||
            std::strncmp(msg, "[load]", 6) == 0 ||
+           std::strncmp(msg, "[save]", 6) == 0 ||
            std::strncmp(msg, "[wi]", 4) == 0 ||
            std::strncmp(msg, "[xfer]", 6) == 0 ||
            std::strncmp(msg, "[spawn]", 7) == 0 ||

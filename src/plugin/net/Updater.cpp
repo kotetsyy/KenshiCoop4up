@@ -411,9 +411,10 @@ DWORD WINAPI threadEntry(LPVOID) {
 // Fill these in with the repository that publishes releases, then rebuild. They
 // are compile-time on purpose: coop_config.json ships only in the mod-kit, so a
 // config-only setting would leave every plain install silently un-updatable -
-// which is exactly the population the feature exists for. coop_config.json still
-// overrides all of it (updateOwner / updateRepo / updateEnabled / ...), so a
-// player can point at a fork or turn the whole thing off without a rebuild.
+// which is exactly the population the feature exists for. Except in private
+// diagnostics builds, coop_config.json overrides all of it (updateOwner /
+// updateRepo / updateEnabled / ...), so a player can point at a fork or turn
+// the whole thing off without a rebuild.
 // Empty owner or repo = updates off, no logging, no network.
 const char* const kDefaultOwner   = "kotetsyy";
 const char* const kDefaultRepo    = "KenshiCoop4up";
@@ -428,6 +429,11 @@ Settings settingsFromConfig() {
     s.path      = "dist/UPDATE.txt";
     s.autoApply = true;
     coop::readUpdateSettings(&s.enabled, &s.owner, &s.repo, &s.branch, &s.path, &s.autoApply);
+#ifdef KENSHICOOP_NET_DIAG
+    // The private protocol must never be replaced by a public release, even
+    // when a tester still has updateEnabled=true in their local config.
+    s.enabled = false;
+#endif
     // No repo, nothing to check - stay quiet rather than logging an error every launch.
     if (s.owner.empty() || s.repo.empty()) s.enabled = false;
     if (s.branch.empty()) s.branch = "main";
@@ -442,8 +448,12 @@ bool start(const Settings& s, const char* buildVersion, unsigned int protoVersio
     g_buildVersion = buildVersion ? buildVersion : "";
     g_proto        = protoVersion;
     if (!s.enabled) {
+#ifdef KENSHICOOP_NET_DIAG
+        setStatus("off (private network diagnostics build)");
+#else
         setStatus("off (no release repo: set updateOwner/updateRepo in "
                   "coop_config.json, or kDefaultOwner/kDefaultRepo at build time)");
+#endif
         return false;
     }
     g_thread = CreateThread(0, 0, &threadEntry, 0, 0, 0);
