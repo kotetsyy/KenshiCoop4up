@@ -224,17 +224,28 @@ some units into another squad tab in-game.
 ## Experimental network diagnostics
 
 Build the private `debug/live-net-telemetry` branch with
-`scripts\build_plugin.cmd Harness`. This is an optimized diagnostic build, not
-the VS Debug configuration with a debug CRT. While connected, a separate in-game
-overlay line shows local network measurements; new `[net-diag]` log lines appear
-once per second. Bytes and packets are ENet-wide wire traffic including retries,
-not proof of world parity; peer status and RTT are logged separately. No data
-is uploaded automatically.
+`scripts\build_plugin.cmd Harness`. This optimized diagnostic DLL uses **private
+protocol 60**; the ordinary released DLL remains on protocol 59. Host and join
+must both use the same debug DLL. Disable `"updateEnabled"` in each player's own
+`coop_config.json` so the public updater cannot replace it.
 
-For tests, set `"updateEnabled": false` in `coop_config.json` so a public
-release cannot replace the diagnostic DLL. Give testers access to the private
-source under AGPL-3.0. Experimental commits stay on the private branch; move
-only verified fixes to public `main` in separate commits.
+The in-game overlay shows local ENet rates. Once a JOIN completes WELCOME, the
+debug DLL forwards selected `[audit]`, `[inv]`, `[net-diag]` and related diagnostic
+lines to the HOST over the existing ENet connection, on the bulk channel. The
+host writes them as `[remote-join id=N clientMs=...] ...` beside its own entries
+in `KenshiCoop_host.log`. The join retains its full `KenshiCoop_join.log`.
+Forwarding is limited to eight lines per second with a 64-line in-memory queue;
+`[diag-relay] dropped=N` reports overflow. Save transfer can delay the bulk
+channel. These are observations from two machines, **not** an automatic verdict
+that their worlds match; the full join log is still needed for missing detail.
+
+This chat has no direct connection to a tester's PC: live analysis means reading
+the combined log on the host machine during a session. There is no separate
+HTTP upload or outside log collector. With Steam transport, the existing game
+connection may use Valve's relay. Logs may contain player names and game data;
+share them privately. Give testers access to the private source under AGPL-3.0.
+Experimental commits stay on the private branch; move only verified fixes to
+public `main` in separate commits.
 
 
 ## Credits

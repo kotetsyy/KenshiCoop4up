@@ -59,6 +59,14 @@ void logSetFakeSkewMs(long skewMs);
 void logLine(const char* msg);
 void logErrLine(const char* msg);
 
+#ifdef KENSHICOOP_NET_DIAG
+// Client-only, bounded in-memory relay of selected diagnostic lines. Enables
+// after WELCOME, disables/clears on disconnect. Pop returns bytes including
+// NUL (zero when empty) and the original client wall-clock stamp.
+void logDiagCapture(bool enabled);
+unsigned logDiagPop(char* out, unsigned cap, unsigned long* wallMs);
+#endif
+
 // Flush and close the file. Called right before ExitProcess on test self-exit.
 void logClose();
 

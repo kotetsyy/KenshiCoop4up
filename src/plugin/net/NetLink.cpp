@@ -163,6 +163,7 @@ void NetLink::clearDebugStats() {
     memset(&debugStats_, 0, sizeof(debugStats_));
     LeaveCriticalSection(&debugCs_);
 }
+
 #endif
 
 bool NetLink::startHost(int port, Inbound* inbound) {
@@ -172,6 +173,10 @@ bool NetLink::startHost(int port, Inbound* inbound) {
 
 bool NetLink::startClient(const std::string& ip, int port, Inbound* inbound) {
     isHost_ = false; ip_ = ip; port_ = port; inbound_ = inbound; myId_ = 0;
+#ifdef KENSHICOOP_NET_DIAG
+    // Relay starts after WELCOME, never replaying lines from a previous host.
+    coop::logDiagCapture(false);
+#endif
     return launchThread();
 }
 
@@ -207,6 +212,7 @@ void NetLink::stop() {
         enet_deinitialize();
     }
 #ifdef KENSHICOOP_NET_DIAG
+    coop::logDiagCapture(false);
     clearDebugStats();
 #endif
 }
@@ -386,6 +392,9 @@ bool NetLink::shouldRelayType(u8 type) {
         case PKT_SPAWN_REQ:
         case PKT_COMBAT_HIT:
         case PKT_SPEED_REQ:
+#ifdef KENSHICOOP_NET_DIAG
+        case PKT_DEBUG_LOG:
+#endif
             return false;
         default:
             return true;
@@ -521,6 +530,8 @@ void NetLink::threadLoop() {
     DWORD lastDiagTick = 0;
     enet_uint32 lastSentData = 0, lastReceivedData = 0;
     enet_uint32 lastSentPackets = 0, lastReceivedPackets = 0;
+    DWORD diagRelayWindow = GetTickCount();
+    unsigned diagRelaySent = 0;
 #endif
 
     // Wall-clock time-sync state (client only). The join pings every ~2 s; each
@@ -704,6 +715,9 @@ void NetLink::threadLoop() {
                                 netErr(b);
                             } else {
                                 InterlockedExchange(&myId_, (LONG)w.playerId);
+#ifdef KENSHICOOP_NET_DIAG
+                                coop::logDiagCapture(true);
+#endif
                                 {
                                     char nm[64];
                                     if (copyWelcomeName(ev.packet->data,
@@ -727,6 +741,33 @@ void NetLink::threadLoop() {
                                 if (inbound_) inbound_->pushConnect(0); // host id = 0
                             }
                         }
+#ifdef KENSHICOOP_NET_DIAG
+                    } else if (isHost_ && type == PKT_DEBUG_LOG) {
+                        const unsigned len = (unsigned)ev.packet->dataLength;
+                        const u32 id = (u32)(size_t)ev.peer->data;
+                        DebugLogHeader hdr;
+                        if (id > 0 && id <= MAX_JOINS &&
+                            readPacket(ev.packet->data, len, &hdr) &&
+                            hdr.textLen > 0 && hdr.textLen <= DEBUG_LOG_TEXT_MAX &&
+                            len == sizeof(hdr) + hdr.textLen) {
+                            const char* text = (const char*)ev.packet->data + sizeof(hdr);
+                            if (text[hdr.textLen - 1] == '\0' &&
+                                memchr(text, 0, hdr.textLen - 1) == 0) {
+                                char clean[DEBUG_LOG_TEXT_MAX];
+                                for (unsigned i = 0; i < hdr.textLen; ++i) {
+                                    const unsigned char c = (unsigned char)text[i];
+                                    clean[i] = (c < 32 && c != 0) || c == 127
+                                             ? ' ' : (char)c;
+                                }
+                                char line[DEBUG_LOG_TEXT_MAX + 96];
+                                _snprintf(line, sizeof(line) - 1,
+                                          "[remote-join id=%u clientMs=%u] %s",
+                                          (unsigned)id, (unsigned)hdr.clientWallMs, clean);
+                                line[sizeof(line) - 1] = '\0';
+                                coop::logLine(line);
+                            }
+                        }
+#endif
                     } else if (type == PKT_ENTITY_BATCH) {
                         const unsigned len = (unsigned)ev.packet->dataLength;
                         if (len >= sizeof(EntityBatchHeader) && inbound_) {
@@ -1217,6 +1258,7 @@ void NetLink::threadLoop() {
 #ifdef KENSHICOOP_NET_DIAG
                     diagReset = true;
                     clearDebugStats();
+                    if (!isHost_) coop::logDiagCapture(false);
 #endif
                     if (isHost_) {
                         u32 id = (u32)(size_t)ev.peer->data;
@@ -1362,6 +1404,35 @@ void NetLink::threadLoop() {
             }
         }
 
+#ifdef KENSHICOOP_NET_DIAG
+        // Best effort intake from the bounded local log ring. Only a joined
+        // client sends; the separate bulk channel cannot stall game-event order.
+        const DWORD relayNow = GetTickCount();
+        if ((DWORD)(relayNow - diagRelayWindow) >= 1000) {
+            diagRelayWindow = relayNow;
+            diagRelaySent = 0;
+        }
+        if (!isHost_ && myId_ > 0 && serverPeer_ &&
+            serverPeer_->state == ENET_PEER_STATE_CONNECTED &&
+            serverPeer_->reliableDataInTransit < 65536) {
+            for (; diagRelaySent < 8; ++diagRelaySent) {
+                char text[DEBUG_LOG_TEXT_MAX];
+                unsigned long stamp = 0;
+                const unsigned n = coop::logDiagPop(text, sizeof(text), &stamp);
+                if (n == 0) break;
+                DebugLogHeader hdr;
+                hdr.type = (u8)PKT_DEBUG_LOG;
+                hdr.clientWallMs = (u32)stamp;
+                hdr.textLen = (u16)n;
+                ENetPacket* out = enet_packet_create(
+                    0, sizeof(hdr) + n, ENET_PACKET_FLAG_RELIABLE);
+                if (!out) break;
+                memcpy(out->data, &hdr, sizeof(hdr));
+                memcpy(out->data + sizeof(hdr), text, n);
+                enet_peer_send(serverPeer_, CH_BULK, out);
+            }
+        }
+#endif
         // Drain + send any queued reliable events on CH_RELIABLE. ENet guarantees
         // delivery + ordering on that channel, so these survive the unreliable-batch
         // loss the WAN sim injects (the reliability proof the death oracle checks).

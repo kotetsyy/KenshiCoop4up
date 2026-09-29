@@ -25,7 +25,12 @@ typedef double         f64;
 // this header stays a definition file. When you bump PROTOCOL_VERSION, add the
 // matching entry at the bottom of that doc. The version is checked at handshake
 // and a mismatch is rejected (no back-compat).
+#ifdef KENSHICOOP_NET_DIAG
+// Private diagnostic build: incompatible with the shipped protocol 59.
+const u16 PROTOCOL_VERSION = 60;
+#else
 const u16 PROTOCOL_VERSION = 59;
+#endif
 
 // RELEASE id - a different axis from PROTOCOL_VERSION, and the two are routinely
 // confused. PROTOCOL_VERSION is the WIRE contract: peers with different values
@@ -101,7 +106,10 @@ enum PacketType {
     PKT_MONEY_DELTA      = 46,// RELIABLE join money-pool delta (join -> host, protocol 52); MoneyDeltaPacket
     PKT_DEED             = 47,// RELIABLE property-ownership row (protocol 54); DeedPacket
     PKT_FIXTURE          = 48,// RELIABLE runtime-fixture identity row (protocol 55); FixturePacket
-    PKT_PLAYER_ROSTER    = 49 // RELIABLE display-name table (host -> all, protocol 56); RosterPacket
+    PKT_PLAYER_ROSTER    = 49, // RELIABLE display-name table (host -> all, protocol 56); RosterPacket
+#ifdef KENSHICOOP_NET_DIAG
+    PKT_DEBUG_LOG        = 250 // private debug-only JOIN -> HOST diagnostic line
+#endif
 };
 
 // One-shot transition events carried on the RELIABLE channel. Continuous state
@@ -1227,6 +1235,18 @@ struct RosterPacket {
     u32 ownerId;   // always 0 - the host is the only author of the roster
     char name[MAX_PLAYERS][HELLO_NAME_MAX + 1]; // index = player id; empty = no such player
 };
+
+#ifdef KENSHICOOP_NET_DIAG
+// Private diagnostic stream. Variable-length [DebugLogHeader][text bytes]
+// on the bulk channel keeps log traffic off reliable game-event ordering.
+// Host derives the player id from the connected ENet peer, never the text.
+enum { DEBUG_LOG_TEXT_MAX = 448 };
+struct DebugLogHeader {
+    u8 type;           // = PKT_DEBUG_LOG
+    u32 clientWallMs;  // join's local timestamp at log emission
+    u16 textLen;       // includes terminating NUL, <= DEBUG_LOG_TEXT_MAX
+};
+#endif
 
 struct FixturePacket {
     u8  type;      // = PKT_FIXTURE
