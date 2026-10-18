@@ -76,10 +76,14 @@
 - **3–4 игрока.** В коде есть (хост + до 3 подключений). В реальных сессиях пока
   не проверено — считайте непротестированным.
 
-Потеря предметов при прямом обмене, разные товары торговцев, рассинхроны
-времени и координат, кровати на втором этаже и боевых анимаций не следует
-считать полностью устранёнными в v0.2.1. Также остаются проблемы окружения,
-экипировки и NPC; исправление торговли не означает исправление всех рассинхронов.
+В v0.2.1 входят принятые исправления забора меди, включая гонку за последнюю
+единицу, удержания персонажа на спальнике после переноса, покупок и продаж
+у торговцев в обе стороны, включая перетаскивание, и общего состояния замков.
+
+Различия процедурной обстановки и предметов окружения, экипировки торговцев,
+периодический рассинхрон NPC, остальные сценарии прямого обмена, времени,
+координат, кроватей на разных этажах и боевых анимаций не объявлены полностью
+устранёнными. Экспериментальные правки краша JOIN и очереди не входят в релиз.
 
 Направления разработки — устранение этих рассинхронов и потерь предметов,
 улучшение диагностики и проверка сценариев подключения, загрузки и передачи
@@ -327,10 +331,14 @@ shared save, streamed to both machines automatically.
 - **3–4 players.** Present in the code (host + up to 3 joins). Not validated in
   real sessions yet — treat it as untested.
 
-New reports of direct-trade item loss, differing merchant stock, time and position
-desynchronization, upstairs beds and combat animations should not be considered
-fully resolved in v0.2.1. Environment, outfit and NPC issues also remain;
-the merchant fix does not resolve every desynchronization.
+v0.2.1 includes the accepted fixes for copper pickup and last-item contention,
+sleeping-bag occupancy after being carried and placed, merchant buy/sell updates
+in both directions including drag transfers, and shared lock state.
+
+Procedural scenery, environment items, merchant outfits, intermittent NPC desync,
+and other direct-trade, time, position, multi-floor-bed and combat-animation
+scenarios are not declared fully resolved. Experimental JOIN-crash and queue
+changes are not included in the release.
 
 Development focuses on resolving these desyncs and item losses, improving
 diagnostics, and checking connection, world-loading and character-handoff
