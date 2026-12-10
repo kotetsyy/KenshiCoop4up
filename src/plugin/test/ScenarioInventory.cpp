@@ -7,6 +7,9 @@
 // Must NOT: change any SCENARIO log string (oracle API, resources/CODE_MAP.md).
 
 #include "ScenarioSupport.h"
+#include "../game/InventoryTransactionBridge.h"
+#include <algorithm>
+#include <cstdlib>
 
 namespace coop {
 namespace {
@@ -1683,158 +1686,90 @@ const float INVDF_RADIUS = 18.0f;
 // own the leader - must still end up with the gear OFF its leader and ON the ground, i.e.
 // conserved. The oracle additionally reads the [wd] APPLY lines for moved>0 and asserts no
 // APPLY-LOST appears. INVDF log contract.
+static bool selectScenarioGear(GameWorld* gw,const unsigned int owner[5],
+                               unsigned int item[5],InvItemEntry* descriptor) {
+    InvItemEntry rows[INV_ITEMS_MAX]; bool truncated=false;
+    if (!engine::containerInventoryAvailable(owner)) return false;
+    unsigned int n=engine::captureContainerContents(gw,owner,rows,INV_ITEMS_MAX,0,&truncated,true);
+    if (truncated || n>=INV_ITEMS_MAX) return false;
+    for (unsigned int pass=0;pass<2;++pass)
+        for (unsigned int type=2;type<=3;++type)
+            for (unsigned int i=0;i<n;++i) {
+                if (rows[i].itemType!=type || (pass==0 && !rows[i].equipped)) continue;
+                return engine::pickScenarioPhysicalItem(gw,owner,rows[i].stringID,type,item,descriptor);
+            }
+    return false;
+}
+
 class InventoryDropFullScenario : public Scenario {
 public:
-    InventoryDropFullScenario()
-        : passed_(false), have_(false), isHost_(false), gearType_(0), step_(0),
-          lastChurnMs_(0), churns_(0), invBase_(0), invAfter_(-1), grndAfter_(-1),
-          invMin_(9999), grndMax_(0) {
-        for (int i = 0; i < 5; ++i) hand_[i] = 0;
-        gearSid_[0] = '\0';
+    InventoryDropFullScenario() : passed_(false),have_(false),complete_(false),dropped_(0),
+        lastChurn_(0),lastSample_(0),churns_(0),actualChurn_(0),bagBase_(0),groundBase_(0) {
+        memset(owner_,0,sizeof(owner_)); memset(item_,0,sizeof(item_));
+        memset(&descriptor_,0,sizeof(descriptor_)); memset(&witness_,0,sizeof(witness_));
+        memset(&final_,0,sizeof(final_));
     }
     virtual const char* name() const { return "inv_dropfull"; }
-
-    virtual void onStart(const ScenarioContext& ctx) {
-        isHost_ = ctx.isHost;
-        // Target the host-owned tab-0 member, deterministic on both clients (same save):
-        // the host owns it and drops, the join mirrors by conservation.
-        have_ = ovlRankContainer(ctx.gw, 0u, hand_);
-        if (have_) have_ = pickGear(ctx.gw);
-        if (have_) {
-            invBase_ = gearCount(ctx.gw);
-            invMin_  = invBase_;
-            grndMax_ = engine::countFreeGroundItemsNear(ctx.gw, hand_, gearSid_, gearType_,
-                                                        INVDF_RADIUS);
-        }
-        char b[240];
-        _snprintf(b, sizeof(b) - 1,
-            "SCENARIO INVDF start role=%s have=%d sid='%s' type=%u invBase=%d "
-            "hand=%u,%u,%u,%u,%u",
-            isHost_ ? "host" : "join", have_ ? 1 : 0,
-            gearSid_[0] ? gearSid_ : "(none)", gearType_, invBase_,
-            hand_[0], hand_[1], hand_[2], hand_[3], hand_[4]);
-        b[sizeof(b) - 1] = '\0'; coop::logLine(b);
-    }
-
-    virtual bool onTick(const ScenarioContext& ctx) {
-        if (!have_ || !gearSid_[0]) {
-            if (ctx.elapsedMs >= 6000) { passed_ = false; return true; }
-            return false;
-        }
-
-        if (isHost_) {
-            // CHURN: keep the inventory snapshot channel busy on the SAME container across
-            // the whole drop window, so the drop intent has to compete with it.
-            if (ctx.elapsedMs >= CHURN_FROM_MS && ctx.elapsedMs < CHURN_TO_MS &&
-                (ctx.elapsedMs - lastChurnMs_ >= CHURN_EVERY_MS)) {
-                lastChurnMs_ = ctx.elapsedMs;
-                char sid[48]; sid[0] = '\0';
-                int n;
-                if ((churns_ & 1) == 0) n = engine::addTestItemsToContainer(ctx.gw, hand_, 1,
-                                                                           sid, sizeof(sid));
-                else                    n = engine::removeTestItemsFromContainer(ctx.gw, hand_, 1);
-                ++churns_;
-                char b[180]; _snprintf(b, sizeof(b) - 1,
-                    "SCENARIO INVDF churn i=%u op=%s n=%d",
-                    churns_, ((churns_ & 1) == 1) ? "add" : "remove", n);
-                b[sizeof(b) - 1] = '\0'; coop::logLine(b);
-            }
-            // DROP (@11s): mid-churn, unequip-to-loose then drop, the real player action.
-            if (step_ == 0 && ctx.elapsedMs >= DROP_MS) {
-                step_ = 1;
-                int dr = engine::dropItemFromInventory(ctx.gw, hand_, gearSid_, gearType_, 1);
-                if (dr == 0) {
-                    int un = engine::unequipItemToLoose(ctx.gw, hand_, gearSid_, gearType_, 1);
-                    if (un > 0) dr = engine::dropItemFromInventory(ctx.gw, hand_, gearSid_,
-                                                                   gearType_, 1);
-                }
-                invAfter_  = gearCount(ctx.gw);
-                grndAfter_ = engine::countFreeGroundItemsNear(ctx.gw, hand_, gearSid_,
-                                                              gearType_, INVDF_RADIUS);
-                char b[200]; _snprintf(b, sizeof(b) - 1,
-                    "SCENARIO INVDF host-dropped n=%d inv=%d ground=%d churns=%u",
-                    dr, invAfter_, grndAfter_, churns_);
-                b[sizeof(b) - 1] = '\0'; coop::logLine(b);
-            }
-        } else {
-            // OBSERVER: the conservation signature is bag LOSES it and ground GAINS it.
-            int inv  = gearCount(ctx.gw);
-            int grnd = engine::countFreeGroundItemsNear(ctx.gw, hand_, gearSid_, gearType_,
-                                                        INVDF_RADIUS);
-            if (inv  < invMin_)  invMin_  = inv;
-            if (grnd > grndMax_) grndMax_ = grnd;
-        }
-
-        if (ctx.elapsedMs >= DURATION_MS) {
-            if (isHost_) {
-                bool dropped = (invAfter_ >= 0) && (invAfter_ <= invBase_ - 1);
-                passed_ = have_ && (invBase_ >= 1) && dropped && (churns_ > 0);
-                char b[240]; _snprintf(b, sizeof(b) - 1,
-                    "SCENARIO INVDF verdict role=host pass=%d sid='%s' invBase=%d "
-                    "invAfter=%d grndAfter=%d churns=%u",
-                    passed_ ? 1 : 0, gearSid_, invBase_, invAfter_, grndAfter_, churns_);
-                b[sizeof(b) - 1] = '\0'; coop::logLine(b);
-            } else {
-                bool leftBag  = (invMin_ <= invBase_ - 1);
-                bool onGround = (grndMax_ >= 1);
-                passed_ = have_ && (invBase_ >= 1) && leftBag && onGround;
-                char b[240]; _snprintf(b, sizeof(b) - 1,
-                    "SCENARIO INVDF verdict role=join pass=%d sid='%s' invBase=%d "
-                    "invMin=%d grndMax=%d conserved=%d",
-                    passed_ ? 1 : 0, gearSid_, invBase_, invMin_, grndMax_,
-                    (leftBag && onGround) ? 1 : 0);
-                b[sizeof(b) - 1] = '\0'; coop::logLine(b);
-            }
-            return true;
-        }
-        return false;
-    }
     virtual bool passed() const { return passed_; }
-
+    virtual void onStart(const ScenarioContext& ctx) {
+        engine::ScenarioItemSample s;
+        have_=ovlRankContainer(ctx.gw,0u,owner_) &&
+            selectScenarioGear(ctx.gw,owner_,item_,&descriptor_) &&
+            engine::sampleScenarioItem(ctx.gw,owner_,0,descriptor_.stringID,descriptor_.itemType,item_,&s);
+        if (have_) { bagBase_=s.bag; groundBase_=s.ground; }
+        char b[320]; _snprintf(b,sizeof(b)-1,
+            "SCENARIO INVDF start role=%s have=%d sid='%s' type=%u invBase=%d hand=%u,%u,%u,%u,%u",
+            ctx.isHost ? "host" : "join",have_ ? 1 : 0,descriptor_.stringID,descriptor_.itemType,bagBase_,
+            owner_[0],owner_[1],owner_[2],owner_[3],owner_[4]);
+        b[sizeof(b)-1]='\0'; coop::logLine(b);
+    }
+    virtual bool onTick(const ScenarioContext& ctx) {
+        if (ctx.isHost && have_) {
+            if (ctx.elapsedMs>=7000 && ctx.elapsedMs<18000 && ctx.elapsedMs-lastChurn_>=700) {
+                lastChurn_=ctx.elapsedMs;
+                char sid[48]; bool add=(churns_&1)==0;
+                int n=add ? engine::addTestItemsToContainer(ctx.gw,owner_,1,sid,sizeof(sid)) :
+                    engine::removeTestItemsFromContainer(ctx.gw,owner_,1);
+                ++churns_; if (n>0) ++actualChurn_;
+                char b[160]; _snprintf(b,sizeof(b)-1,"SCENARIO INVDF churn i=%u op=%s n=%d actualchurn=%u",
+                    churns_,add ? "add" : "remove",n,actualChurn_);
+                b[sizeof(b)-1]='\0'; coop::logLine(b);
+            }
+            if (!dropped_ && ctx.elapsedMs>=11000)
+                dropped_=engine::dropPhysicalItemByHand(ctx.gw,item_,item_);
+        }
+        if (have_ && !witness_.eventId && ctx.queryItemWitness)
+            ctx.queryItemWitness(ctx.gw,2,descriptor_.stringID,descriptor_.itemType,
+                item_,&witness_);
+        if (witness_.eventId) memcpy(item_,witness_.itemHand,sizeof(item_));
+        if (!lastSample_ || ctx.elapsedMs-lastSample_>=500 || ctx.elapsedMs>=26000) {
+            lastSample_=ctx.elapsedMs;
+            complete_=have_ && engine::sampleScenarioItem(ctx.gw,owner_,0,descriptor_.stringID,
+                descriptor_.itemType,item_,&final_);
+            stability_.observe(complete_,final_,ctx.elapsedMs);
+        }
+        if (ctx.elapsedMs<26000) return false;
+        passed_=have_ && witness_.eventId && complete_ && stability_.stable() &&
+            final_.bag==bagBase_-1 && final_.ground==groundBase_+1 && final_.location==1 &&
+            (!ctx.isHost || (dropped_==1 && actualChurn_>=10));
+        char b[640]; _snprintf(b,sizeof(b)-1,
+            "SCENARIO INVDF verdict role=%s pass=%d sid='%s' invBase=%d invAfter=%d grndAfter=%d "
+            "churns=%u actualchurn=%u type=%u bagBase=%d bagFinal=%d groundBase=%d groundFinal=%d "
+            "stable=%d complete=%d stableMs=%lu sampleCount=%u itemHand=%u,%u,%u,%u,%u "
+            "sourceHand=%u,%u,%u,%u,%u dropOwner=%u dropId=%u",
+            ctx.isHost ? "host" : "join",passed_ ? 1 : 0,descriptor_.stringID,bagBase_,final_.bag,final_.ground,
+            actualChurn_,actualChurn_,descriptor_.itemType,bagBase_,final_.bag,groundBase_,final_.ground,
+            stability_.stable() ? 1 : 0,complete_ ? 1 : 0,stability_.stableMs,stability_.sampleCount,
+            item_[0],item_[1],item_[2],item_[3],item_[4],witness_.sourceHand[0],witness_.sourceHand[1],
+            witness_.sourceHand[2],witness_.sourceHand[3],witness_.sourceHand[4],witness_.ownerId,witness_.eventId);
+        b[sizeof(b)-1]='\0'; coop::logLine(b);
+        return true;
+    }
 private:
-    static const unsigned long CHURN_FROM_MS  = 7000;
-    static const unsigned long CHURN_TO_MS    = 18000;
-    static const unsigned long CHURN_EVERY_MS = 700;
-    static const unsigned long DROP_MS        = 11000;
-    static const unsigned long DURATION_MS    = 26000;
-
-    int gearCount(GameWorld* gw) {
-        InvItemEntry it[INV_ITEMS_MAX];
-        unsigned int n = engine::captureContainerContents(gw, hand_, it, INV_ITEMS_MAX, 0);
-        int c = 0;
-        for (unsigned int i = 0; i < n; ++i)
-            if (it[i].itemType == gearType_ && strcmp(it[i].stringID, gearSid_) == 0) ++c;
-        return c;
-    }
-    // First GEAR piece (WEAPON=2 preferred, else ARMOUR=3), preferring an EQUIPPED one -
-    // equipped gear is the case the reconcile could not refabricate, so it is the one the
-    // race actually destroyed. Deterministic across clients (same save).
-    bool pickGear(GameWorld* gw) {
-        InvItemEntry it[INV_ITEMS_MAX];
-        unsigned int n = engine::captureContainerContents(gw, hand_, it, INV_ITEMS_MAX, 0);
-        const unsigned int cats[2] = { 2u, 3u }; // WEAPON, ARMOUR
-        for (unsigned int pass = 0; pass < 2; ++pass)
-            for (unsigned int c = 0; c < 2; ++c)
-                for (unsigned int i = 0; i < n; ++i) {
-                    if (it[i].itemType != cats[c]) continue;
-                    if (pass == 0 && !it[i].equipped) continue;
-                    strncpy(gearSid_, it[i].stringID, sizeof(gearSid_) - 1);
-                    gearSid_[sizeof(gearSid_) - 1] = '\0';
-                    gearType_ = it[i].itemType;
-                    return true;
-                }
-        return false;
-    }
-
-    bool          passed_, have_, isHost_;
-    unsigned int  hand_[5];
-    char          gearSid_[48];
-    unsigned int  gearType_;
-    int           step_;
-    unsigned long lastChurnMs_;
-    unsigned int  churns_;
-    int           invBase_, invAfter_, grndAfter_;
-    int           invMin_, grndMax_;
+    bool passed_,have_,complete_; int dropped_,bagBase_,groundBase_;
+    unsigned long lastChurn_,lastSample_; unsigned int churns_,actualChurn_,owner_[5],item_[5];
+    InvItemEntry descriptor_; engine::ScenarioItemSample final_;
+    engine::ScenarioItemWitness witness_; engine::ScenarioItemStability stability_;
 };
 
 // inv_regear (protocol 47 regression): the ONE-INSTANCE invariant across a full W2
@@ -1855,164 +1790,75 @@ private:
 // WGRP log contract; judged by Test-GearRepickup.
 class InventoryRegearScenario : public Scenario {
 public:
-    explicit InventoryRegearScenario(const char* scenarioName)
-        : passed_(false), have_(false), isHost_(false), gearType_(0), step_(0),
-          dropped_(0), pickedUp_(0), lastTryMs_(0), tries_(0), lastLogMs_(0),
-          grndPeak_(0), grndFinal_(-1), bagFinal_(-1), bagBase_(0),
-          scenarioName_(scenarioName) {
-        for (int i = 0; i < 5; ++i) { r0_[i] = 0; r1_[i] = 0; }
-        gearSid_[0] = '\0';
+    explicit InventoryRegearScenario(const char* scenarioName) : scenarioName_(scenarioName),
+        passed_(false),have_(false),complete_(false),dropped_(0),pickedUp_(0),lastSample_(0),
+        bagBase_(0),sourceBase_(0),groundBase_(0),peak_(0) {
+        memset(r0_,0,sizeof(r0_)); memset(r1_,0,sizeof(r1_)); memset(item_,0,sizeof(item_));
+        memset(after_,0,sizeof(after_)); memset(&descriptor_,0,sizeof(descriptor_));
+        memset(&witness_,0,sizeof(witness_)); memset(&final_,0,sizeof(final_));
     }
     virtual const char* name() const { return scenarioName_; }
-
-    virtual void onStart(const ScenarioContext& ctx) {
-        isHost_ = ctx.isHost;
-        // Both tabs on BOTH clients: the host drops from tab 0 and must later read tab 1's
-        // bag (the container it does NOT own) to prove the item landed there.
-        have_ = ovlRankContainer(ctx.gw, 0u, r0_) && ovlRankContainer(ctx.gw, 1u, r1_);
-        if (have_) have_ = pickGear(ctx.gw);
-        // Tab 1 may already carry the same template (squad members share starting kit), so
-        // the invariant is measured as a DELTA of exactly +1 - "at least one" would accept a
-        // second copy appearing inside the bag.
-        if (have_) bagBase_ = gearCount(ctx.gw, r1_);
-        char b[260]; _snprintf(b, sizeof(b) - 1,
-            "WGRP start role=%s have=%d sid='%s' type=%u bagBase=%d r0=%u,%u,%u,%u,%u r1=%u,%u,%u,%u,%u",
-            isHost_ ? "host" : "join", have_ ? 1 : 0, gearSid_[0] ? gearSid_ : "(none)",
-            gearType_, bagBase_, r0_[0], r0_[1], r0_[2], r0_[3], r0_[4],
-            r1_[0], r1_[1], r1_[2], r1_[3], r1_[4]);
-        b[sizeof(b) - 1] = '\0'; coop::logLine(b);
-    }
-
-    virtual bool onTick(const ScenarioContext& ctx) {
-        if (!have_ || !gearSid_[0]) {
-            if (ctx.elapsedMs >= 6000) { passed_ = false; return true; }
-            return false;
-        }
-
-        if (isHost_ && step_ == 0 && ctx.elapsedMs >= DROP_MS) {
-            step_ = 1;
-            dropped_ = engine::dropItemFromInventory(ctx.gw, r0_, gearSid_, gearType_, 1);
-            if (dropped_ == 0) {
-                int un = engine::unequipItemToLoose(ctx.gw, r0_, gearSid_, gearType_, 1);
-                if (un > 0) dropped_ = engine::dropItemFromInventory(ctx.gw, r0_, gearSid_,
-                                                                    gearType_, 1);
-                if (dropped_ == 0)
-                    dropped_ = engine::dropItemFromInventory(ctx.gw, r0_, gearSid_, gearType_,
-                                                             1, 0, /*allowEquipped*/ true);
-            }
-            char b[180]; _snprintf(b, sizeof(b) - 1,
-                "WGRP host-dropped n=%d ground=%d", dropped_,
-                engine::countFreeGroundItemsNear(ctx.gw, r0_, gearSid_, gearType_, RADIUS));
-            b[sizeof(b) - 1] = '\0'; coop::logLine(b);
-        }
-
-        // JOIN picks the relocated item up into the member it OWNS. Retried: the peer's
-        // conservation relocation has to land first, and it is debounced.
-        if (!isHost_ && pickedUp_ == 0 && ctx.elapsedMs >= PICKUP_MS &&
-            tries_ < MAX_TRIES && (ctx.elapsedMs - lastTryMs_ >= TRY_EVERY_MS)) {
-            lastTryMs_ = ctx.elapsedMs;
-            ++tries_;
-            pickedUp_ = engine::pickupWorldItemIntoInventory(ctx.gw, r1_, gearSid_,
-                                                             gearType_, RADIUS);
-            char b[180]; _snprintf(b, sizeof(b) - 1,
-                "WGRP join-pickup try=%u got=%d ground=%d", tries_, pickedUp_,
-                engine::countFreeGroundItemsNear(ctx.gw, r1_, gearSid_, gearType_, RADIUS));
-            b[sizeof(b) - 1] = '\0'; coop::logLine(b);
-        }
-
-        // The AUTHOR's series is the evidence: its ground count must rise on the drop and
-        // come back to zero once the peer's pickup is honoured.
-        if (isHost_ && (ctx.elapsedMs - lastLogMs_ >= 500 || lastLogMs_ == 0)) {
-            lastLogMs_ = ctx.elapsedMs;
-            int grnd = engine::countFreeGroundItemsNear(ctx.gw, r0_, gearSid_, gearType_, RADIUS);
-            if (grnd > grndPeak_) grndPeak_ = grnd;
-            char b[180]; _snprintf(b, sizeof(b) - 1,
-                "WGRP host t=%lu ground=%d peak=%d bagR1=%d",
-                (unsigned long)ctx.elapsedMs, grnd, grndPeak_, gearCount(ctx.gw, r1_));
-            b[sizeof(b) - 1] = '\0'; coop::logLine(b);
-        }
-
-        unsigned long dur = isHost_ ? HOST_DURATION_MS : JOIN_DURATION_MS;
-        if (ctx.elapsedMs >= dur) {
-            bagFinal_ = gearCount(ctx.gw, r1_);
-            if (isHost_) {
-                grndFinal_ = engine::countFreeGroundItemsNear(ctx.gw, r0_, gearSid_,
-                                                              gearType_, RADIUS);
-                passed_ = (dropped_ > 0) && (grndPeak_ >= 1) && (grndFinal_ == 0) &&
-                          (bagFinal_ == bagBase_ + 1);
-                char b[260]; _snprintf(b, sizeof(b) - 1,
-                    "WGRP verdict role=host pass=%d sid='%s' dropped=%d grndPeak=%d "
-                    "grndFinal=%d bagR1=%d bagBase=%d",
-                    passed_ ? 1 : 0, gearSid_, dropped_, grndPeak_, grndFinal_, bagFinal_,
-                    bagBase_);
-                b[sizeof(b) - 1] = '\0'; coop::logLine(b);
-            } else {
-                passed_ = (pickedUp_ > 0) && (bagFinal_ == bagBase_ + 1);
-                char b[240]; _snprintf(b, sizeof(b) - 1,
-                    "WGRP verdict role=join pass=%d sid='%s' pickedUp=%d tries=%u bagR1=%d bagBase=%d",
-                    passed_ ? 1 : 0, gearSid_, pickedUp_, tries_, bagFinal_, bagBase_);
-                b[sizeof(b) - 1] = '\0'; coop::logLine(b);
-            }
-            return true;
-        }
-        return false;
-    }
     virtual bool passed() const { return passed_; }
-
+    virtual void onStart(const ScenarioContext& ctx) {
+        engine::ScenarioItemSample s;
+        have_=ovlRankContainer(ctx.gw,0u,r0_) && ovlRankContainer(ctx.gw,1u,r1_) &&
+            selectScenarioGear(ctx.gw,r0_,item_,&descriptor_) &&
+            engine::sampleScenarioItem(ctx.gw,r1_,r0_,descriptor_.stringID,descriptor_.itemType,item_,&s);
+        if (have_) { bagBase_=s.bag; sourceBase_=s.source; groundBase_=s.ground; }
+        char b[384]; _snprintf(b,sizeof(b)-1,
+            "WGRP start role=%s have=%d sid='%s' type=%u bagBase=%d r0=%u,%u,%u,%u,%u r1=%u,%u,%u,%u,%u",
+            ctx.isHost ? "host" : "join",have_ ? 1 : 0,descriptor_.stringID,descriptor_.itemType,bagBase_,
+            r0_[0],r0_[1],r0_[2],r0_[3],r0_[4],r1_[0],r1_[1],r1_[2],r1_[3],r1_[4]);
+        b[sizeof(b)-1]='\0'; coop::logLine(b);
+    }
+    virtual bool onTick(const ScenarioContext& ctx) {
+        if (have_ && ctx.isHost && !dropped_ && ctx.elapsedMs>=8000)
+            dropped_=engine::dropPhysicalItemByHand(ctx.gw,item_,item_);
+        if (have_ && !witness_.eventId && ctx.queryItemWitness) {
+            if (ctx.queryItemWitness(ctx.gw,2,descriptor_.stringID,descriptor_.itemType,
+                    item_,&witness_))
+                memcpy(item_,witness_.itemHand,sizeof(item_));
+        }
+        if (!ctx.isHost && witness_.eventId && !pickedUp_ && ctx.elapsedMs>=16000)
+            pickedUp_=engine::pickupPhysicalItemByHand(ctx.gw,r1_,item_,after_);
+        if (!lastSample_ || ctx.elapsedMs-lastSample_>=500 || ctx.elapsedMs>=(ctx.isHost ? 40000u : 30000u)) {
+            lastSample_=ctx.elapsedMs;
+            // Only a recorded successful native before/after transition licenses re-keying.
+            if (ctx.isHost && witness_.eventId)
+                engine::readScenarioItemAfter(ctx.gw,item_,after_);
+            const unsigned int* current=(after_[3] || after_[4]) ? after_ : item_;
+            complete_=have_ && engine::sampleScenarioItem(ctx.gw,r1_,r0_,descriptor_.stringID,
+                descriptor_.itemType,current,&final_);
+            if (complete_ && final_.ground>peak_) peak_=final_.ground;
+            stability_.observe(complete_,final_,ctx.elapsedMs);
+        }
+        if (ctx.elapsedMs<(ctx.isHost ? 40000u : 30000u)) return false;
+        passed_=have_ && complete_ && stability_.stable() && witness_.eventId &&
+            final_.bag==bagBase_+1 && final_.source==sourceBase_-1 && final_.ground==groundBase_ &&
+            final_.location==2 && (ctx.isHost ? dropped_==1 : pickedUp_==1);
+        char b[768]; _snprintf(b,sizeof(b)-1,
+            "WGRP verdict role=%s pass=%d sid='%s' dropped=%d grndPeak=%d grndFinal=%d "
+            "bagR1=%d bagBase=%d pickedUp=%d type=%u bagFinal=%d sourceBase=%d sourceFinal=%d "
+            "groundBase=%d groundFinal=%d stable=%d complete=%d stableMs=%lu sampleCount=%u "
+            "sourceHand=%u,%u,%u,%u,%u itemHand=%u,%u,%u,%u,%u dropOwner=%u dropId=%u "
+            "afterItemHand=%u,%u,%u,%u,%u",
+            ctx.isHost ? "host" : "join",passed_ ? 1 : 0,descriptor_.stringID,dropped_,peak_,final_.ground,
+            final_.bag,bagBase_,pickedUp_,descriptor_.itemType,final_.bag,sourceBase_,final_.source,
+            groundBase_,final_.ground,stability_.stable() ? 1 : 0,complete_ ? 1 : 0,
+            stability_.stableMs,stability_.sampleCount,witness_.sourceHand[0],witness_.sourceHand[1],
+            witness_.sourceHand[2],witness_.sourceHand[3],witness_.sourceHand[4],
+            item_[0],item_[1],item_[2],item_[3],item_[4],witness_.ownerId,witness_.eventId,
+            after_[0],after_[1],after_[2],after_[3],after_[4]);
+        b[sizeof(b)-1]='\0'; coop::logLine(b); return true;
+    }
 private:
-    static const unsigned long DROP_MS          = 8000;
-    static const unsigned long PICKUP_MS        = 16000;
-    static const unsigned long TRY_EVERY_MS     = 1500;
-    static const unsigned int  MAX_TRIES        = 5;
-    static const unsigned long JOIN_DURATION_MS = 30000;
-    // Outlive the join by the author's full re-home window (WD_REHOME_MAX_MS) plus slack:
-    // a refused re-home is retried for that long, and only then may the author retire its
-    // ground copy against the bag it can now read.
-    static const unsigned long HOST_DURATION_MS = 40000;
-    static const float         RADIUS;
-
-    int gearCount(GameWorld* gw, const unsigned int cHand[5]) {
-        InvItemEntry it[INV_ITEMS_MAX];
-        unsigned int n = engine::captureContainerContents(gw, cHand, it, INV_ITEMS_MAX, 0);
-        int c = 0;
-        for (unsigned int i = 0; i < n; ++i)
-            if (it[i].itemType == gearType_ && strcmp(it[i].stringID, gearSid_) == 0) ++c;
-        return c;
-    }
-    // Tab 0's first WEAPON or ARMOUR piece, equipped preferred - deliberately NOT a
-    // container: a backpack is unfabricable by design, so a refused re-home of one has no
-    // convergent end state to assert (the author keeps its ground copy rather than risk
-    // destroying the only instance).
-    bool pickGear(GameWorld* gw) {
-        InvItemEntry it[INV_ITEMS_MAX];
-        unsigned int n = engine::captureContainerContents(gw, r0_, it, INV_ITEMS_MAX, 0);
-        const unsigned int cats[2] = { 2u, 3u };
-        for (unsigned int pass = 0; pass < 2; ++pass)
-            for (unsigned int c = 0; c < 2; ++c)
-                for (unsigned int i = 0; i < n; ++i) {
-                    if (it[i].itemType != cats[c]) continue;
-                    if (pass == 0 && !it[i].equipped) continue;
-                    strncpy(gearSid_, it[i].stringID, sizeof(gearSid_) - 1);
-                    gearSid_[sizeof(gearSid_) - 1] = '\0';
-                    gearType_ = it[i].itemType;
-                    return true;
-                }
-        return false;
-    }
-
-    bool          passed_, have_, isHost_;
-    unsigned int  r0_[5], r1_[5];
-    char          gearSid_[48];
-    unsigned int  gearType_;
-    int           step_;
-    int           dropped_, pickedUp_;
-    unsigned long lastTryMs_;
-    unsigned int  tries_;
-    unsigned long lastLogMs_;
-    int           grndPeak_, grndFinal_, bagFinal_, bagBase_;
-    const char*   scenarioName_;
+    const char* scenarioName_; bool passed_,have_,complete_;
+    int dropped_,pickedUp_; unsigned long lastSample_;
+    int bagBase_,sourceBase_,groundBase_,peak_;
+    unsigned int r0_[5],r1_[5],item_[5],after_[5];
+    InvItemEntry descriptor_; engine::ScenarioItemSample final_;
+    engine::ScenarioItemWitness witness_; engine::ScenarioItemStability stability_;
 };
-const float InventoryRegearScenario::RADIUS = 60.0f;
 
 // inv_nested_bag (protocol 48): items placed INSIDE worn containers must land inside the PEER's
 // copy of the RIGHT container. A worn bag owns a private Inventory that no section of the
@@ -2531,7 +2377,1115 @@ private:
 };
 const float InvDumpAllScenario::RADIUS = 60.0f;
 
+// A world container is a single stock, even when both players take its last unit.
+// Then a join deposits it back and the host adds new stock after the previous loot.
+class CriticalStockScenario : public Scenario {
+public:
+    CriticalStockScenario(const char* scenario = "critical_stock", int kind = 0) :
+        passed_(false), have_(false), step_(0), lastLog_(0), raceOk_(false),
+        depositOk_(false), restockOk_(false), type_(0), base_(0), scenario_(scenario), kind_(kind),
+        seedCount_(kind == 5 ? 2 : 1), pendingUseBlocked_(kind != 6) {
+        memset(r_, 0, sizeof(r_)); memset(chest_, 0, sizeof(chest_)); sid_[0] = 0;
+    }
+    virtual const char* name() const { return scenario_; }
+    virtual void onStart(const ScenarioContext& ctx) {
+        if (ctx.isHost) pendingUseBlocked_ = true;
+        EntityState squad[32];
+        unsigned int ns = engine::captureSquad(ctx.gw, false, squad, 32);
+        bool found[2] = { false, false };
+        for (unsigned int i = 0; i < ns; ++i) {
+            unsigned int hand[5] = { squad[i].hType, squad[i].hContainer,
+                squad[i].hContainerSerial, squad[i].hIndex, squad[i].hSerial };
+            int cls = engine::inventoryOwnerClass(hand);
+            if (cls != 1 && cls != 2) continue;
+            int role = (cls == 1) == ctx.isHost ? 0 : 1;
+            if (!found[role]) { memcpy(r_[role], hand, sizeof(hand)); found[role] = true; }
+        }
+        have_ = found[0] && found[1];
+        engine::ContRead rows[96];
+        unsigned int n = (kind_ == 0 || kind_ == 3) ? engine::enumContainersNear(ctx.gw, 400.0f, rows, 96) :
+                                     engine::enumLootInventoriesNear(ctx.gw, 400.0f, rows, 96, false);
+        unsigned int chosen = n;
+        for (unsigned int i = 0; i < n; ++i)
+            if (rows[i].complete && rows[i].hasInv && rows[i].nEntries > 0 &&
+                (kind_ != 2 || rows[i].isTrader) &&
+                (chosen == n || rows[i].hand[3] < rows[chosen].hand[3]))
+                chosen = i;
+        have_ = have_ && chosen != n;
+        if (chosen != n) {
+            memcpy(chest_, rows[chosen].hand, sizeof(chest_));
+            InvItemEntry items[INV_ITEMS_MAX];
+            unsigned int ni = engine::captureContainerContents(ctx.gw, chest_, items, INV_ITEMS_MAX, 0);
+            if (ni) { strcpy(sid_, items[0].stringID); type_ = items[0].itemType; }
+            else have_ = false;
+        }
+        if (kind_ == 1 || kind_ == 2) {
+            engine::commonTestItemSid(ctx.gw, sid_, sizeof(sid_), &type_);
+            have_ = found[0] && found[1] && sid_[0];
+            if (ctx.isHost && kind_ == 1) {
+                bool picked = engine::pickDownSubject(ctx.gw, chest_);
+                if (!picked && n) { memcpy(chest_, rows[0].hand, sizeof(chest_)); picked = true; }
+                have_ = have_ && picked;
+            }
+            if (ctx.isHost && kind_ == 2) {
+                have_ = have_ && n > 0;
+                if (n) memcpy(chest_, rows[0].hand, sizeof(chest_));
+            }
+            if (!ctx.isHost) memset(chest_, 0, sizeof(chest_));
+        }
+        if (kind_ == 3) {
+            unsigned int pick = n;
+            for (unsigned int i = 0; i < n; ++i)
+                if (rows[i].complete && rows[i].hasInv &&
+                    (rows[i].classType == 4 || rows[i].classType == 6 || rows[i].classType == 10) &&
+                    (pick == n || rows[i].hand[3] < rows[pick].hand[3])) pick = i;
+            have_ = found[0] && found[1] && pick != n;
+            if (pick != n) {
+                memcpy(chest_, rows[pick].hand, sizeof(chest_));
+                engine::ProdRead machine;
+                if (engine::readMachineByHand(chest_, &machine) && machine.outSid[0]) {
+                    strcpy(sid_, machine.outSid); type_ = 4;
+                } else {
+                    engine::commonTestItemSid(ctx.gw, sid_, sizeof(sid_), &type_);
+                }
+                char b[240]; _snprintf(b, sizeof(b)-1,
+                    "CRIT MACHINE hand=%u,%u class=%d name='%s' sid='%s' out='%s'",
+                    chest_[3], chest_[4], rows[pick].classType, rows[pick].name,
+                    rows[pick].sid, sid_);
+                b[sizeof(b)-1] = 0; coop::logLine(b);
+            }
+        }
+        if (kind_ >= 4) {
+            engine::ProdRead machines[48];
+            unsigned int nm = engine::enumMachinesNear(ctx.gw, 100.0f, machines, 48);
+            unsigned int pick = nm;
+            for (unsigned int i = 0; i < nm; ++i) {
+                char b[240]; _snprintf(b, sizeof(b)-1,
+                    "CRIT MACHINE census hand=%u,%u class=%d mine=%.3f inputs=%d name='%s' out='%s'",
+                    machines[i].hand[3], machines[i].hand[4], machines[i].classType,
+                    machines[i].miningLevel, machines[i].nInputs, machines[i].name, machines[i].outSid);
+                b[sizeof(b)-1] = 0; coop::logLine(b);
+                bool eligible = kind_ >= 4 ? machines[i].miningLevel > 0.0f :
+                    (machines[i].classType == 4 && machines[i].miningLevel <= 0.0f &&
+                     machines[i].nInputs > 0);
+                if (eligible && machines[i].complete && machines[i].outSid[0] &&
+                    (pick == nm || machines[i].hand[3] < machines[pick].hand[3])) pick = i;
+            }
+            have_ = found[0] && found[1] && pick != nm;
+            if (pick != nm) {
+                memcpy(chest_, machines[pick].hand, sizeof(chest_));
+                strcpy(sid_, machines[pick].outSid); type_ = 4;
+                char b[240]; _snprintf(b, sizeof(b)-1,
+                    "CRIT MACHINE hand=%u,%u class=%d name='%s' sid='%s' out='%s' buffer=%.3f",
+                    chest_[3], chest_[4], machines[pick].classType, machines[pick].name,
+                    machines[pick].sid, sid_, machines[pick].outAmount);
+                b[sizeof(b)-1] = 0; coop::logLine(b);
+            }
+        }
+        if (have_) {
+            engine::applyContainerContents(ctx.gw, r_[0], 0, 0);
+            engine::applyContainerContents(ctx.gw, r_[1], 0, 0);
+        }
+        char b[180]; _snprintf(b, sizeof(b)-1,
+            "CRIT ANCHOR have=%d containers=%u selected=%u r0=%u,%u r1=%u,%u",
+            have_, n, chosen, r_[0][3], r_[0][4], r_[1][3], r_[1][4]);
+        b[sizeof(b)-1] = 0; coop::logLine(b);
+    }
+    virtual bool onTick(const ScenarioContext& ctx) {
+        if (!have_) { if (ctx.elapsedMs >= 5000) return true; return false; }
+        if (ctx.isHost && step_ == 0 && ctx.elapsedMs >= 2000) {
+            if (kind_ == 1) engine::killSubject(ctx.gw, chest_);
+            engine::applyContainerContents(ctx.gw, chest_, 0, 0);
+            int added = 0;
+            if (kind_ >= 4) {
+                unsigned int operations = 0;
+                for (; operations < 1000 && added < seedCount_; ++operations) {
+                    // Advance only fractional progress; the native operate call
+                    // must create the actual ore through the production callback.
+                    engine::writeMachineByHand(chest_, -1, 0.99999f, false, 0, 0, 0);
+                    if (!engine::operateMachineByHand(ctx.gw, chest_, 1.0f)) break;
+                    added = 0;
+                    InvItemEntry produced[INV_ITEMS_MAX];
+                    unsigned int np = engine::captureContainerContents(ctx.gw, chest_, produced,
+                                                                       INV_ITEMS_MAX, 0);
+                    for (unsigned int i = 0; i < np; ++i)
+                        if (strcmp(produced[i].stringID, sid_) == 0) {
+                            type_ = produced[i].itemType; added += produced[i].quantity;
+                        }
+                }
+                engine::ProdRead after;
+                bool read = engine::readMachineByHand(chest_, &after);
+                char b[180]; _snprintf(b, sizeof(b)-1,
+                    "CRIT PRODUCTION operations=%u physical=%d buffer=%.3f state=%d",
+                    operations, added, read ? after.outAmount : -1.0f,
+                    read ? after.productionState : -1);
+                b[sizeof(b)-1] = 0; coop::logLine(b);
+            } else {
+                added = engine::addItemsToContainerBySid(ctx.gw, chest_, sid_, type_, 1, 0, 0, 0);
+            }
+            char b[160]; _snprintf(b, sizeof(b)-1, "CRIT SEED added=%d sid='%s' type=%u", added, sid_, type_);
+            b[sizeof(b)-1] = 0; coop::logLine(b);
+            baseOf_[0] = count(ctx.gw, r_[0]); baseOf_[1] = count(ctx.gw, r_[1]);
+            base_ = baseOf_[0] + baseOf_[1];
+            step_ = added == seedCount_ ? 1 : -1;
+        }
+        if (!ctx.isHost && step_ == 0) {
+            if ((kind_ == 1 || kind_ == 2) && ctx.elapsedMs >= 6000 && chest_[3] == 0) {
+                Character* chars[128]; EntityState states[128];
+                unsigned int nn = engine::listNpcsWide(ctx.gw, 400.0f, chars, states, 128);
+                for (unsigned int i = 0; i < nn; ++i) {
+                    unsigned int h[5] = { states[i].hType, states[i].hContainer,
+                        states[i].hContainerSerial, states[i].hIndex, states[i].hSerial };
+                    if (engine::inventoryOwnerClass(h) != 0 || count(ctx.gw, h) != 1) continue;
+                    memcpy(chest_, h, sizeof(chest_)); break;
+                }
+            }
+            InvItemEntry items[INV_ITEMS_MAX];
+            unsigned int ni = engine::captureContainerContents(ctx.gw, chest_, items, INV_ITEMS_MAX, 0);
+            if (ctx.elapsedMs >= 6000 && ni == 1 && items[0].quantity == seedCount_) {
+                strcpy(sid_, items[0].stringID); type_ = items[0].itemType; step_ = 1;
+                baseOf_[0] = count(ctx.gw, r_[0]); baseOf_[1] = count(ctx.gw, r_[1]);
+                base_ = baseOf_[0] + baseOf_[1];
+            }
+        }
+        if (step_ == 1 && ctx.elapsedMs >= 10000) {
+            int moved = (kind_ == 5 && ctx.isHost) ? 0 :
+                engine::moveItemBetweenContainers(ctx.gw, chest_, r_[ctx.isHost ? 0 : 1],
+                                                  sid_, type_, 1, false);
+            char b[128]; _snprintf(b, sizeof(b)-1, "CRIT TAKE host=%d moved=%d", ctx.isHost, moved);
+            b[sizeof(b)-1] = 0; coop::logLine(b); step_ = 2;
+            if (kind_ == 6 && !ctx.isHost) {
+                // A real user can immediately drop a speculative pickup before
+                // its authority verdict arrives. It must remain unusable until ACK.
+                if (moved == 1) engine::dropItemFromInventory(ctx.gw, r_[1], sid_, type_, 1);
+                pendingUseBlocked_ = moved == 0 || count(ctx.gw, r_[1]) == baseOf_[1] + 1;
+                char p[128]; _snprintf(p, sizeof(p)-1,
+                    "CRIT PENDING host=0 blocked=%d remaining=%d",
+                    pendingUseBlocked_, count(ctx.gw, r_[1]));
+                p[sizeof(p)-1] = 0; coop::logLine(p);
+            }
+        }
+        if (step_ == 2 && ctx.elapsedMs >= 20000) {
+            raceOk_ = total(ctx.gw) == base_ + seedCount_ &&
+                      count(ctx.gw, chest_) == seedCount_ - 1;
+            int own = ctx.isHost ? 0 : 1;
+            if (count(ctx.gw, r_[own]) == baseOf_[own] + 1)
+                engine::moveItemBetweenContainers(ctx.gw, r_[own], chest_, sid_, type_, 1, false);
+            step_ = 3;
+        }
+        if (step_ == 3 && ctx.elapsedMs >= 30000) {
+            depositOk_ = total(ctx.gw) == base_ + seedCount_ &&
+                         count(ctx.gw, chest_) == seedCount_;
+            if (ctx.isHost) engine::addItemsToContainerBySid(ctx.gw, chest_, sid_, type_, 1, 0, 0, 0);
+            step_ = 4;
+        }
+        if (step_ == 4 && ctx.elapsedMs >= 40000) {
+            restockOk_ = total(ctx.gw) == base_ + seedCount_ + 1 &&
+                         count(ctx.gw, chest_) == seedCount_ + 1;
+            step_ = 5;
+        }
+        if (ctx.elapsedMs - lastLog_ >= 500 && sid_[0]) {
+            lastLog_ = ctx.elapsedMs;
+            char b[180]; _snprintf(b, sizeof(b)-1,
+                "CRIT STOCK host=%d t=%lu step=%d chest=%d r0=%d r1=%d race=%d deposit=%d restock=%d",
+                ctx.isHost, ctx.elapsedMs, step_, count(ctx.gw, chest_), count(ctx.gw, r_[0]),
+                count(ctx.gw, r_[1]), raceOk_, depositOk_, restockOk_);
+            b[sizeof(b)-1] = 0; coop::logLine(b);
+        }
+        if (ctx.elapsedMs >= (ctx.isHost ? 48000UL : 44000UL)) {
+            passed_ = step_ == 5 && raceOk_ && depositOk_ && restockOk_ && pendingUseBlocked_;
+            return true;
+        }
+        return false;
+    }
+    virtual bool passed() const { return passed_; }
+private:
+    int count(GameWorld* gw, const unsigned int hand[5]) {
+        InvItemEntry items[INV_ITEMS_MAX];
+        unsigned int n = engine::captureContainerContents(gw, hand, items, INV_ITEMS_MAX, 0, 0, true);
+        int total = 0;
+        for (unsigned int i = 0; i < n; ++i)
+            if (items[i].itemType == type_ && strcmp(items[i].stringID, sid_) == 0)
+                total += items[i].quantity;
+        return total;
+    }
+    int total(GameWorld* gw) { return count(gw, chest_) + count(gw, r_[0]) + count(gw, r_[1]); }
+    bool passed_, have_; int step_; unsigned long lastLog_;
+    bool raceOk_, depositOk_, restockOk_; unsigned int type_, r_[2][5], chest_[5]; int base_, baseOf_[2]; char sid_[48];
+    const char* scenario_; int kind_, seedCount_;
+    bool pendingUseBlocked_;
+};
+
+// Materialize a shared save-native item after the initial spatial baseline,
+// as a streamed-in town block does. Neither side performed an inventory drop.
+class CriticalGroundScenario : public Scenario {
+public:
+    CriticalGroundScenario() : have_(false), spawned_(false), passed_(false), type_(0),
+        base_(0), last_(0) { memset(hand_, 0, sizeof(hand_)); sid_[0] = 0; }
+    virtual const char* name() const { return "critical_ground"; }
+    virtual void onStart(const ScenarioContext& ctx) {
+        have_ = ovlRankContainer(ctx.gw, 0, hand_) &&
+            engine::commonTestItemSid(ctx.gw, sid_, sizeof(sid_), &type_) > 0;
+        base_ = engine::countFreeGroundItemsNear(ctx.gw, hand_, sid_, type_, 60.0f);
+    }
+    virtual bool onTick(const ScenarioContext& ctx) {
+        if (have_ && !spawned_ && ctx.elapsedMs >= 8000) {
+            EntityState sq[32];
+            unsigned int n = engine::captureSquad(ctx.gw, false, sq, 32);
+            for (unsigned int i = 0; i < n; ++i)
+                if (sq[i].hIndex == hand_[3] && sq[i].hSerial == hand_[4]) {
+                    spawned_ = engine::spawnWorldItemProxy(ctx.gw, sid_, type_, 1,
+                        sq[i].x + 2.0f, sq[i].y, sq[i].z) != 0;
+                    break;
+                }
+        }
+        if (ctx.elapsedMs - last_ >= 500 && spawned_) {
+            last_ = ctx.elapsedMs;
+            int ground = engine::countFreeGroundItemsNear(ctx.gw, hand_, sid_, type_, 60.0f);
+            char b[128]; _snprintf(b, sizeof(b)-1,
+                "CRIT GROUND host=%d t=%lu ground=%d expected=%d", ctx.isHost,
+                ctx.elapsedMs, ground, base_ + 1);
+            b[sizeof(b)-1] = 0; coop::logLine(b);
+            passed_ = ground == base_ + 1;
+        }
+        return ctx.elapsedMs >= (ctx.isHost ? 26000UL : 22000UL);
+    }
+    virtual bool passed() const { return have_ && spawned_ && passed_; }
+private:
+    bool have_, spawned_, passed_; unsigned int type_, hand_[5]; char sid_[48];
+    int base_; unsigned long last_;
+};
+
+class CriticalBagScenario : public Scenario {
+public:
+    CriticalBagScenario(bool take = false, bool hold = false) :
+        have_(false), passed_(false), take_(take), hold_(hold), held_(0),
+        step_(0), auxStep_(0), verdictReleased_(false), auxDropped_(false),
+        type_(0), base_(0), auxBase_(0), moved_(0), last_(0) {
+        memset(r_,0,sizeof(r_)); sid_[0]=bag_[0]=0;
+    }
+    virtual const char* name() const {
+        return hold_ ? "critical_bag_hold" : take_ ? "critical_bag_take" : "critical_bag";
+    }
+    virtual void onStart(const ScenarioContext& ctx) {
+        engine::commonTestItemSid(ctx.gw,sid_,sizeof(sid_),&type_);
+        EntityState squad[32];
+        unsigned int ns=engine::captureSquad(ctx.gw,false,squad,32);
+        bool source=false,destination=false,dstFound=false;
+        for (unsigned int c=0;c<ns;++c) {
+            unsigned int hand[5]={squad[c].hType,squad[c].hContainer,
+                squad[c].hContainerSerial,squad[c].hIndex,squad[c].hSerial};
+            int owner=engine::inventoryOwnerClass(hand);
+            if (owner==(ctx.isHost?2:1) && !dstFound) {
+                memcpy(r_[1],hand,sizeof(hand));dstFound=true;
+                destination=engine::nestedContainerCount(ctx.gw,hand)==0;
+            }
+            if (owner!=(ctx.isHost?1:2) || source) continue;
+            InvItemEntry rows[INV_ITEMS_MAX];
+            unsigned int n=engine::captureContainerContents(ctx.gw,hand,rows,INV_ITEMS_MAX,0);
+            for (unsigned int i=0;i<n;++i)
+                if (engine::isContainerItemType(rows[i].itemType)) {
+                    strcpy(bag_,rows[i].stringID);memcpy(r_[0],hand,sizeof(hand));source=true;break;
+                }
+        }
+        have_=source && dstFound;
+        if (have_ && !destination) {
+            // Fixture preparation only: expose one empty backpack slot on BOTH copies.
+            InvItemEntry old[INV_ITEMS_MAX], keep[INV_ITEMS_MAX];
+            unsigned int n=engine::captureContainerContents(ctx.gw,r_[1],old,INV_ITEMS_MAX,0);
+            unsigned int nk=0;
+            for (unsigned int i=0;i<n;++i)
+                if (!engine::isContainerItemType(old[i].itemType)) keep[nk++]=old[i];
+            engine::applyContainerContents(ctx.gw,r_[1],keep,nk,false);
+            destination=engine::nestedContainerCount(ctx.gw,r_[1])==0;
+        }
+        have_ = have_ && bag_[0] && destination;
+        if (have_ && ctx.isHost) {
+            // Deterministic source fixture: the snapshot explicitly empties its
+            // existing bag before adding the two children being transferred.
+            InvItemEntry parents[INV_ITEMS_MAX];
+            unsigned int n=engine::captureContainerContents(ctx.gw,r_[0],parents,INV_ITEMS_MAX,0);
+            engine::applyContainerContents(ctx.gw,r_[0],parents,n,false);
+        }
+        base_=0;
+        auxBase_ = have_ ? sourceFood(ctx.gw) : 0;
+        char b[128];_snprintf(b,sizeof(b)-1,"CRIT BAG anchor host=%d have=%d bag='%s' base=%d",
+            ctx.isHost,have_,bag_,base_);b[sizeof(b)-1]=0;coop::logLine(b);
+    }
+    virtual bool onTick(const ScenarioContext& ctx) {
+        if(!have_) return ctx.elapsedMs>=5000;
+        if(ctx.isHost && step_==0 && ctx.elapsedMs >= (hold_ ? 8000UL : 10000UL)) {
+            int added=engine::addItemToNestedContainer(ctx.gw,r_[0],sid_,type_,2);
+            step_=added==2?1:-1;
+        }
+        // A second transfer must not publish the other player's cursor-held omission.
+        if (hold_ && !ctx.isHost && auxStep_ == 0 && ctx.elapsedMs >= 8000) {
+            int added = engine::addItemsToContainerBySid(ctx.gw, r_[1],
+                "209-gamedata.base", 4, 1, 10000, "", "");
+            auxStep_ = added == 1 ? 1 : -1;
+        }
+        if (hold_ && !ctx.isHost && auxStep_ == 1 && ctx.elapsedMs >= 16000) {
+            int offered = engine::moveItemBetweenContainers(ctx.gw, r_[1], r_[0],
+                "209-gamedata.base", 4, 1, false);
+            auxStep_ = offered == 1 ? 2 : -1;
+            coop::logLine(offered == 1 ? "CRIT BAG concurrent-offer=1" :
+                                         "CRIT BAG concurrent-offer FAILED");
+        }
+        if (hold_ && ctx.isHost && step_ == 1 && ctx.elapsedMs >= 12000) {
+            held_ = engine::holdInventoryBag(ctx.gw, r_[0], bag_);
+            step_ = held_ ? 3 : -1;
+            coop::logLine(held_ ? "CRIT BAG cursor-held" : "CRIT BAG cursor-remove FAILED");
+        } else if (hold_ && ctx.isHost && step_ == 3 && ctx.elapsedMs >= 20000) {
+            moved_ = engine::putHeldInventoryBag(ctx.gw, r_[1], held_) ? 1 : 0;
+            if (moved_ || engine::putHeldInventoryBag(ctx.gw, r_[0], held_)) held_ = 0;
+            step_ = 2;
+        } else if (!hold_ && (ctx.isHost != take_) && step_ != 2 && ctx.elapsedMs >= 10000) {
+            moved_ = engine::moveItemBetweenContainers(ctx.gw, r_[0], r_[1], bag_, 46, 1, false);
+            step_ = 2;
+        }
+        if (hold_ && ctx.isHost && step_ == 3 && auxStep_ == 0 && ctx.elapsedMs >= 18000) {
+            auxStep_ = 1;
+            // The later full commit must describe native changes made during the hold,
+            // even when periodic inventory streaming is disabled on both players.
+            engine::dropItemFromInventory(ctx.gw, r_[0], "209-gamedata.base", 4, 1);
+            auxDropped_ = sourceFood(ctx.gw) == auxBase_;
+            coop::logLine(auxDropped_ ? "CRIT BAG confirmed-food-drop=1" :
+                                       "CRIT BAG confirmed-food-drop FAILED");
+        }
+        if (hold_ && ctx.isHost && step_ == 2 && ctx.elapsedMs >= 22000) {
+            // Exercise native use, not merely the visible count: an ignored verdict
+            // leaves this confirmed bag permanently reserved on the sending peer.
+            Item* confirmed = engine::holdInventoryBag(ctx.gw, r_[1], bag_);
+            verdictReleased_ = confirmed &&
+                engine::putHeldInventoryBag(ctx.gw, r_[1], confirmed);
+            step_ = 4;
+            coop::logLine(verdictReleased_ ? "CRIT BAG verdict-released=1" :
+                                            "CRIT BAG verdict-released=0");
+        }
+        if(ctx.elapsedMs-last_>=500) {
+            last_=ctx.elapsedMs;
+            int src=engine::nestedContainerCount(ctx.gw,r_[0]);
+            int dst=engine::nestedContainerCount(ctx.gw,r_[1]);
+            int inside=engine::countInNestedContainer(ctx.gw,r_[1],sid_,type_);
+            passed_=src==0 && dst==1 && inside==base_+2 && ((ctx.isHost == take_) || moved_==1) &&
+                    (!hold_ || (sourceFood(ctx.gw) == auxBase_ &&
+                        (ctx.isHost ? verdictReleased_ && auxDropped_ : auxStep_ == 2)));
+            char b[160];_snprintf(b,sizeof(b)-1,
+                "CRIT BAG host=%d t=%lu src=%d dst=%d inside=%d expected=%d moved=%d pass=%d",
+                ctx.isHost,ctx.elapsedMs,src,dst,inside,base_+2,moved_,passed_);
+            b[sizeof(b)-1]=0;coop::logLine(b);
+            if (hold_) {
+                char food[112]; _snprintf(food,sizeof(food)-1,
+                    "CRIT BAG food host=%d actual=%d expected=%d",
+                    ctx.isHost,sourceFood(ctx.gw),auxBase_);
+                food[sizeof(food)-1]=0;coop::logLine(food);
+            }
+        }
+        return ctx.elapsedMs>=(ctx.isHost?30000UL:26000UL);
+    }
+    virtual bool passed() const { return have_ && passed_; }
+private:
+    int sourceFood(GameWorld* gw) const {
+        InvItemEntry rows[INV_ITEMS_MAX];
+        unsigned int n=engine::captureContainerContents(gw,r_[0],rows,INV_ITEMS_MAX,0);
+        int count=0;
+        for (unsigned int i=0;i<n;++i)
+            if (rows[i].itemType==4 && strcmp(rows[i].stringID,"209-gamedata.base")==0)
+                count+=rows[i].quantity;
+        return count;
+    }
+    bool have_,passed_,take_,hold_; Item* held_;
+    int step_,auxStep_;bool verdictReleased_,auxDropped_;
+    unsigned int type_,r_[2][5];char sid_[48],bag_[48];
+    int base_,auxBase_,moved_;unsigned long last_;
+};
+
+// A bag containing a provisional loose-item transfer cannot itself escape
+// before the authority verdict. This uses the real nested inventory's hand.
+class CriticalBagReservationScenario : public Scenario {
+public:
+    CriticalBagReservationScenario() : have_(false), seeded_(false),
+        done_(false), passed_(false), type_(0) {
+        memset(r_,0,sizeof(r_));sid_[0]=bag_[0]=0;
+    }
+    virtual const char* name() const { return "critical_bag_nested_reserved"; }
+    virtual void onStart(const ScenarioContext& ctx) {
+        engine::commonTestItemSid(ctx.gw,sid_,sizeof(sid_),&type_);
+        EntityState squad[32]; bool found[2]={false,false};
+        unsigned int ns=engine::captureSquad(ctx.gw,false,squad,32);
+        for (unsigned int c=0;c<ns;++c) {
+            unsigned int h[5]={squad[c].hType,squad[c].hContainer,
+                squad[c].hContainerSerial,squad[c].hIndex,squad[c].hSerial};
+            int owner=engine::inventoryOwnerClass(h);
+            if (owner!=1 && owner!=2) continue;
+            unsigned int slot=owner==(ctx.isHost?1:2)?0:1;
+            if (found[slot] || engine::nestedContainerCount(ctx.gw,h)!=1) continue;
+            InvItemEntry rows[INV_ITEMS_MAX];
+            unsigned int n=engine::captureContainerContents(ctx.gw,h,rows,INV_ITEMS_MAX,0);
+            for (unsigned int i=0;i<n;++i)
+                if (engine::isContainerItemType(rows[i].itemType) &&
+                    (!bag_[0] || strcmp(bag_,rows[i].stringID)==0)) {
+                    strcpy(bag_,rows[i].stringID);memcpy(r_[slot],h,sizeof(h));
+                    found[slot]=true;break;
+                }
+        }
+        have_=found[0] && found[1] && sid_[0];
+        if (have_) {
+            unsigned int own=ctx.isHost?0:1;
+            InvItemEntry parents[INV_ITEMS_MAX];
+            unsigned int n=engine::captureContainerContents(ctx.gw,r_[own],parents,INV_ITEMS_MAX,0);
+            engine::applyContainerContents(ctx.gw,r_[own],parents,n,false);
+        }
+    }
+    virtual bool onTick(const ScenarioContext& ctx) {
+        if (!have_) return ctx.elapsedMs>=5000;
+        if (!seeded_ && ctx.elapsedMs>=8000) {
+            unsigned int own=ctx.isHost?0:1;
+            int expected=ctx.isHost?2:3;
+            seeded_=engine::addItemToNestedContainer(ctx.gw,r_[own],sid_,type_,expected)==expected;
+            if (!seeded_) { have_=false;return true; }
+        }
+        if (!ctx.isHost && !done_ && ctx.elapsedMs>=12000) {
+            done_=true;
+            bool fixture=engine::countInNestedContainer(ctx.gw,r_[0],sid_,type_)==2 &&
+                         engine::countInNestedContainer(ctx.gw,r_[1],sid_,type_)==3;
+            unsigned int bagHand[5];
+            int took=fixture && engine::inventoryBagHand(ctx.gw,r_[1],bagHand) ?
+                engine::moveItemBetweenContainers(ctx.gw,r_[0],bagHand,sid_,type_,1,false):0;
+            Item* escaped=took==1?engine::holdInventoryBag(ctx.gw,r_[1],bag_):0;
+            bool blocked=took==1 && !escaped;
+            if (escaped) engine::putHeldInventoryBag(ctx.gw,r_[1],escaped);
+            passed_=blocked && engine::nestedContainerCount(ctx.gw,r_[1])==1 &&
+                engine::countInNestedContainer(ctx.gw,r_[1],sid_,type_)==4;
+            char b[128];_snprintf(b,sizeof(b)-1,
+                "CRIT BAG NESTED took=%d bag-remove-blocked=%d contents=%d",
+                took,blocked,engine::countInNestedContainer(ctx.gw,r_[1],sid_,type_));
+            b[sizeof(b)-1]=0;coop::logLine(b);
+        }
+        if (ctx.isHost && ctx.elapsedMs>=18000)
+            passed_=engine::nestedContainerCount(ctx.gw,r_[0])==1 &&
+                    engine::nestedContainerCount(ctx.gw,r_[1])==1 &&
+                    engine::countInNestedContainer(ctx.gw,r_[0],sid_,type_)==1;
+        return ctx.elapsedMs>=20000;
+    }
+    virtual bool passed() const { return have_ && seeded_ && passed_; }
+private:
+    bool have_,seeded_,done_,passed_;unsigned int type_,r_[2][5];char sid_[48],bag_[48];
+};
+
+class CriticalShopsScenario : public Scenario {
+public:
+    explicit CriticalShopsScenario(bool waystation) :
+        waystation_(waystation), have_(false), running_(false), approachMs_(0),
+        last_(0), subjects_(0), shops_(0) {
+        memset(local_,0,sizeof(local_)); memset(canonical_,0,sizeof(canonical_));
+    }
+    virtual const char* name() const {
+        return waystation_ ? "critical_shops_waystation" : "critical_shops_squin";
+    }
+    virtual void onStart(const ScenarioContext& ctx) {
+        have_ = engine::probeShopTown(ctx.gw, waystation_, position_);
+        if (!have_) coop::logLine("CRIT SHOP town-missing");
+    }
+    virtual bool onTick(const ScenarioContext& ctx) {
+        if (!have_) return ctx.elapsedMs >= 5000;
+        // Native relocation/loading pauses the fixture. Town population needs
+        // simulation time, not just rendered frames.
+        if (!running_ && ctx.elapsedMs >= 10000)
+            running_ = engine::writeGameSpeed(ctx.gw, 1.0f, false);
+        const unsigned int required = waystation_ ? 2u : 1u;
+        if (!approachMs_ && ctx.elapsedMs >= 25000) {
+            engine::ContRead rows[96];
+            unsigned int n = engine::enumLootInventoriesNear(ctx.gw, 2000.0f, rows, 96, false);
+            subjects_ = 0;
+            for (unsigned int i = 0; i < n && subjects_ < required; ++i) {
+                if (!rows[i].isTrader) continue;
+                float dx=rows[i].x-position_[0], dz=rows[i].z-position_[2];
+                if (dx*dx+dz*dz > 2000.0f*2000.0f) continue;
+                // Squin's travel shop; guards inherit their platoon's trader flag.
+                if (!waystation_ && strcmp(rows[i].sid,"50388-rebirth.mod") != 0) continue;
+                if (waystation_ && strcmp(rows[i].sid,"44860-rebirth.mod") != 0 &&
+                    strcmp(rows[i].sid,"2244-gamedata.base") != 0) continue;
+                unsigned int wire[5]; memcpy(wire,rows[i].hand,sizeof(wire));
+                if (!ctx.isHost) {
+                    unsigned int proxy[5]; float distance=0;
+                    if (!ctx.pickMintedProxy ||
+                        !ctx.pickMintedProxy(rows[i].hand,proxy,wire,&distance) ||
+                        memcmp(proxy,rows[i].hand,sizeof(proxy)) != 0) continue;
+                }
+                if (waystation_ && wire[3] != 1) continue;
+                bool duplicate=false;
+                for (unsigned int k=0;k<subjects_;++k)
+                    if (canonical_[k][1]==wire[1] && canonical_[k][2]==wire[2]) duplicate=true;
+                if (duplicate) continue;
+                memcpy(local_[subjects_],rows[i].hand,sizeof(wire));
+                memcpy(canonical_[subjects_],wire,sizeof(wire)); ++subjects_;
+            }
+            if (subjects_ == required && engine::probeApproachShop(ctx.gw,local_[0])) {
+                approachMs_=ctx.elapsedMs;
+                engine::writeGameSpeed(ctx.gw,1.0f,true);
+            }
+        }
+        if (approachMs_ && ctx.elapsedMs >= approachMs_+15000 && ctx.elapsedMs-last_>=5000) {
+            last_=ctx.elapsedMs; shops_=0;
+            for (unsigned int i=0;i<subjects_;++i) {
+                unsigned int hash=0,qty=0;
+                bool opened=engine::probeTraderWindow(local_[i],&hash,&qty,ctx.elapsedMs>=40000);
+                if (opened && qty>0) ++shops_;
+                char b[224]; _snprintf(b,sizeof(b)-1,
+                    "CRIT SHOP host=%d t=%lu key=%u,%u,%u,%u,%u open=%d qty=%u hash=%08X",
+                    ctx.isHost,ctx.elapsedMs,canonical_[i][0],canonical_[i][1],
+                    canonical_[i][2],canonical_[i][3],canonical_[i][4],opened,qty,hash);
+                b[sizeof(b)-1]=0;coop::logLine(b);
+            }
+        }
+        return ctx.elapsedMs >= 75000;
+    }
+    virtual bool passed() const {
+        return have_ && approachMs_ && shops_ == (waystation_ ? 2u : 1u);
+    }
+private:
+    bool waystation_,have_,running_; unsigned long approachMs_,last_;
+    unsigned int subjects_,shops_,local_[2][5],canonical_[2][5];
+    float position_[3];
+};
+
+// Reconciliation must not leave a native cursor reservation after a section-level move.
+class SnapshotCursorScenario : public Scenario {
+public:
+    SnapshotCursorScenario() : count_(0), tracked_(INV_ITEMS_MAX), moved_(false),
+        passed_(false) { memset(hand_, 0, sizeof(hand_)); }
+    virtual const char* name() const { return "inv_snapshot_cursor"; }
+    virtual void onStart(const ScenarioContext& ctx) {
+        EntityState squad[32];
+        unsigned int n = engine::captureSquad(ctx.gw, false, squad, 32);
+        for (unsigned int i = 0; i < n && tracked_ == INV_ITEMS_MAX; ++i) {
+            unsigned int h[5] = { squad[i].hType, squad[i].hContainer,
+                squad[i].hContainerSerial, squad[i].hIndex, squad[i].hSerial };
+            if (engine::inventoryOwnerClass(h) != 1) continue;
+            bool truncated = false;
+            count_ = engine::captureContainerContents(ctx.gw, h, before_,
+                INV_ITEMS_MAX, 0, &truncated);
+            if (truncated) continue;
+            for (unsigned int j = 0; j < count_; ++j) {
+                if (!before_[j].equipped || before_[j].quantity != 1 ||
+                    engine::isContainerItemType(before_[j].itemType)) continue;
+                tracked_ = j;
+                memcpy(hand_, h, sizeof(hand_));
+                break;
+            }
+        }
+    }
+    virtual bool onTick(const ScenarioContext& ctx) {
+        if (!moved_ && ctx.elapsedMs >= 8000) {
+            moved_ = true;
+            if (tracked_ != INV_ITEMS_MAX) {
+                InvItemEntry desired[INV_ITEMS_MAX];
+                memcpy(desired, before_, count_ * sizeof(desired[0]));
+                desired[tracked_].equipped = 0;
+                desired[tracked_].section = 0;
+                bool changed = engine::applyContainerContents(ctx.gw, hand_, desired, count_);
+                InvItemEntry actual[INV_ITEMS_MAX];
+                bool truncated = false;
+                unsigned int n = engine::captureContainerContents(ctx.gw, hand_, actual,
+                    INV_ITEMS_MAX, 0, &truncated);
+                int copies = 0;
+                const InvItemEntry& expected = before_[tracked_];
+                for (unsigned int i = 0; i < n; ++i) {
+                    if (actual[i].itemType != expected.itemType ||
+                        strcmp(actual[i].stringID, expected.stringID) != 0 ||
+                        strcmp(actual[i].manufacturer, expected.manufacturer) != 0 ||
+                        strcmp(actual[i].material, expected.material) != 0) continue;
+                    if (!actual[i].equipped && actual[i].quality == expected.quality &&
+                        actual[i].level == expected.level) copies += actual[i].quantity;
+                }
+                bool pending = engine::itemTransferPending(hand_);
+                passed_ = changed && !truncated && copies == 1 && !pending;
+                char b[192];
+                _snprintf(b, sizeof(b) - 1,
+                    "SCENARIO SNAPCUR host=%d changed=%d copies=%d pending=%d sid='%s'",
+                    ctx.isHost ? 1 : 0, changed ? 1 : 0, copies, pending ? 1 : 0,
+                    expected.stringID);
+                b[sizeof(b) - 1] = 0; coop::logLine(b);
+            } else coop::logLine("SCENARIO SNAPCUR prerequisite=missing-worn-item");
+        }
+        return ctx.elapsedMs >= 16000;
+    }
+    virtual bool passed() const { return moved_ && passed_; }
+private:
+    unsigned int hand_[5], count_, tracked_;
+    InvItemEntry before_[INV_ITEMS_MAX];
+    bool moved_, passed_;
+};
+
+// Drives real native shop/cursor entrypoints with hooks enabled. A source-only
+// decrease is not proof: require the same physical commodity at the owned actor,
+// conserved endpoint units, and native wallet effects. No item seeding or packet echo.
+class NativeTransactionWatchScenario : public Scenario {
+public:
+    explicit NativeTransactionWatchScenario(bool extraction,bool stacked=false,bool race=false) :
+        extraction_(extraction),stacked_(stacked),race_(race),have_(false),invoked_(false),passed_(false),
+        attempted_(false),baselineReady_(false),walletPrepared_(false),step_(0),lastMs_(0),selectedAt_(0),boughtObservedAt_(0),
+        samples_(0),stockBefore_(0),actorBefore_(0),peerBefore_(0),load_(0),world_(0),walletBefore_(-1),
+        boughtWallet_(-1),miningOrdered_(false),miningStopped_(false),takeAt_(0),raceReady_(false),bodyObserve_(false),bodyAdmitted_(false) {
+        memset(hand_,0,sizeof(hand_)); memset(actor_,0,sizeof(actor_));
+        memset(&item_,0,sizeof(item_));
+        memset(barrier_,0,sizeof(barrier_));
+        wchar_t bodyFlag[8]={0};
+        bodyObserve_=!extraction_ &&
+            GetEnvironmentVariableW(L"KENSHICOOP_NATIVE_MERCHANT_BODY_OBSERVE",bodyFlag,_countof(bodyFlag))==1 &&
+            bodyFlag[0]==L'1';
+        if (race_) {
+            const DWORD length=GetEnvironmentVariableW(L"KENSHICOOP_NATIVE_TAKE_BARRIER",barrier_,_countof(barrier_));
+            if (!length || length>=_countof(barrier_)-32) barrier_[0]=0;
+        }
+    }
+    virtual const char* name() const {
+        return extraction_ ? (race_?"native_extraction_race_watch":"native_extraction_watch") :
+            (stacked_ ? "native_trade_stack_watch" : "native_trade_watch");
+    }
+    virtual bool requiresPairedWorld() const { return true; }
+    virtual bool readyToStart(const ScenarioContext& ctx) {
+        return ctx.gameplayLive && ctx.pairedWorldReady && ctx.worldToken && ctx.loadId;
+    }
+    virtual void onAdmissionFailed(const ScenarioContext&) {
+        passed_=false;
+        coop::logLine("NATIVE_TX WATCH FAIL current paired world not admitted");
+    }
+    virtual void onStart(const ScenarioContext& ctx) {
+        if (!ctx.worldToken || !ctx.loadId) {
+            coop::logLine("NATIVE_TX WATCH waiting for admitted world/load"); return;
+        }
+        have_=selectClaimedActors(ctx);
+        if (!have_) return;
+        if (!extraction_ && ctx.isHost && !walletPrepared_) {
+            // The save may have only1000 cats while its first commodity costs
+            // more. Fund the real shared purse before the observed baseline;
+            // normal HOST money replication supplies JOIN's matching purse.
+            const int fixtureWallet=500000;
+            int actual=-1;
+            have_=engine::writePlayerWallet(ctx.gw,fixtureWallet) &&
+                engine::readPlayerWallet(ctx.gw,&actual) && actual==fixtureWallet;
+            if (!have_) {
+                coop::logLine("NATIVE_TX WATCH WAIT native fixture purse unavailable");
+                return;
+            }
+            walletPrepared_=true;
+            coop::logLine("NATIVE_TX FIXTURE HOST native shared purse=500000 before baseline");
+        }
+        unsigned int candidates[64][5]; unsigned int count=0;
+        if (extraction_) {
+            engine::ProdRead machines[48];
+            unsigned int n=engine::enumMachinesNear(ctx.gw,100.0f,machines,48);
+            for (unsigned int i=0;i<n;++i)
+                if (machines[i].complete && machines[i].outSid[0])
+                    memcpy(candidates[count++],machines[i].hand,sizeof(hand_));
+            // Produce through the real admitted owner and native mining goal.
+            // An empty mine save is not a stock fixture, and adding test ore
+            // would bypass the production/removal path under investigation.
+            if (ctx.isHost && !miningOrdered_ && count==1) {
+                unsigned int worker[5];int task=0;
+                if (engine::pickMineWorker(ctx.gw,worker,&task))
+                    miningOrdered_=engine::orderMineWorker(ctx.gw,actor_,task);
+                char line[192];_snprintf(line,sizeof(line)-1,
+                    "NATIVE_TX PRODUCTION order=%d actor=%u,%u,%u,%u,%u",
+                    miningOrdered_?1:0,actor_[0],actor_[1],actor_[2],actor_[3],actor_[4]);
+                line[sizeof(line)-1]=0;coop::logLine(line);
+            }
+        } else {
+            count=engine::enumMerchantInventoryHands(ctx.gw,candidates,64);
+            if (!count && ctx.isHost) {
+                engine::ContRead traders[64];
+                unsigned int n=engine::enumLootInventoriesNear(ctx.gw,400.0f,traders,64,false);
+                for (unsigned int i=0;i<n;++i) {
+                    if (!traders[i].isTrader) continue;
+                    unsigned int hash=0,quantity=0;
+                    bool opened=engine::probeTraderWindow(traders[i].hand,&hash,&quantity,true);
+                    char view[224];_snprintf(view,sizeof(view)-1,
+                        "NATIVE_TX SHOP_VIEW trader=%u,%u,%u,%u,%u open=%d qty=%u hash=%u census=%u",
+                        traders[i].hand[0],traders[i].hand[1],traders[i].hand[2],
+                        traders[i].hand[3],traders[i].hand[4],opened?1:0,quantity,hash,count);
+                    view[sizeof(view)-1]=0;coop::logLine(view);
+                    if (opened && quantity) break;
+                }
+            }
+        }
+        if (!count) coop::logLine("NATIVE_TX WATCH WAIT actors=admitted sourceCandidates=0");
+        have_=false;
+        static InvItemEntry rows[INV_SNAPSHOT_ITEMS_MAX];
+        for (unsigned int c=0;c<count && !have_;++c) {
+            bool truncated=false;
+            unsigned int n=engine::captureContainerContents(ctx.gw,candidates[c],rows,
+                INV_SNAPSHOT_ITEMS_MAX,0,&truncated,true);
+            if (!n || truncated) {
+                char wait[224]; _snprintf(wait,sizeof(wait)-1,
+                    "NATIVE_TX WATCH WAIT source=%u,%u,%u,%u,%u entries=%u truncated=%d",
+                    candidates[c][0],candidates[c][1],candidates[c][2],candidates[c][3],candidates[c][4],
+                    n,truncated ? 1 : 0);
+                wait[sizeof(wait)-1]=0; coop::logLine(wait);
+            }
+            if (truncated) continue;
+            for (unsigned int i=0;i<n;++i) {
+                if (rows[i].parentIdx || rows[i].equipped || !rows[i].quantity ||
+                    engine::isContainerItemType(rows[i].itemType)) continue;
+                if (stacked_ && rows[i].quantity<2) continue;
+                item_=rows[i];
+                if (!extraction_) item_.quantity=1; // actual native right-click unit
+                memcpy(hand_,candidates[c],sizeof(hand_)); have_=true; break;
+            }
+        }
+        if (have_ && extraction_ && ctx.isHost && miningOrdered_ && !miningStopped_) {
+            Character* miner=engine::resolveCharByHand(actor_[3],actor_[4],actor_[0],actor_[1],actor_[2]);
+            float x=0,y=0,z=0;
+            if (miner && engine::readPos(miner,&x,&y,&z)) {
+                engine::clearGoals(miner);engine::endAction(miner);
+                miningStopped_=engine::orderMoveTo(miner,x,y,z);
+            }
+            // Keep production out of the subsequent conservation interval.
+            have_=miningStopped_;
+            coop::logLine(miningStopped_?"NATIVE_TX PRODUCTION stopped after actual output":
+                "NATIVE_TX PRODUCTION stop refused; no extraction attempted");
+        }
+        if (have_ && !extraction_) {
+            unsigned int hash=0,quantity=0;
+            have_=engine::probePreparePlayerTrade(ctx.gw,hand_,actor_) &&
+                engine::probeTraderWindow(hand_,&hash,&quantity,true);
+            char view[192];_snprintf(view,sizeof(view)-1,
+                "NATIVE_TX SHOP_VIEW selected=1 open=%d qty=%u hash=%u",
+                have_?1:0,quantity,hash);
+            view[sizeof(view)-1]=0;coop::logLine(view);
+        }
+        if (have_ && !bodyObserve_) {
+            selectedAt_=ctx.elapsedMs;
+            coop::logLine("NATIVE_TX WATCH real native subject selected");
+        } else if (have_) {
+            coop::logLine("NATIVE_BODY PREPARE native subject selected; awaiting initial live binding");
+        }
+        world_=ctx.worldToken; load_=ctx.loadId;
+    }
+    virtual bool onTick(const ScenarioContext& ctx) {
+        if (!ctx.gameplayLive || !ctx.pairedWorldReady) {
+            passed_=false;
+            coop::logLine("NATIVE_TX WATCH FAIL current paired world lost");
+            return true;
+        }
+        const u64 now=GetTickCount64();
+        if (race_ && (!barrier_[0] || (takeAt_ && !attempted_ && now>takeAt_+250))) {
+            passed_=false;coop::logLine("NATIVE_TX WATCH FAIL missing barrier or missed shared contention deadline");
+            return true;
+        }
+        if (!have_) {
+            // Peer-ready precedes the first admitted actor batch/claim. Resolve
+            // real ownership and stock before starting, never infer squad ranks.
+            // At native 1x the actual mine produces its first unit after about
+            // 100 seconds. This wait is preparation, not the conservation leg.
+            const unsigned long prepareLimit=extraction_?150000u:30000u;
+            if (ctx.elapsedMs>=prepareLimit) {
+                coop::logLine("NATIVE_TX WATCH FAIL native actor/stock preparation timed out");
+                return true;
+            }
+            if (lastMs_ && ctx.elapsedMs-lastMs_<500) return false;
+            lastMs_=ctx.elapsedMs;
+            onStart(ctx);
+            return false;
+        }
+        if (ctx.worldToken!=world_ || ctx.loadId!=load_) {
+            passed_=false; coop::logLine("NATIVE_TX WATCH FAIL world/load changed"); return true;
+        }
+        if (bodyObserve_ && !bodyAdmitted_) {
+            // Initial identity admission is fixture preparation, not an observed
+            // trade/body interval. Do not ask the stock checkpoint to certify it.
+            // Once admitted, never use this gate to hide later binding loss:
+            // observeMerchantBody must emit every subsequent opted-in sample.
+            if (ctx.elapsedMs>=30000u) {
+                passed_=false;
+                coop::logLine("NATIVE_BODY PREPARE FAIL initial live merchant binding timed out at 30000ms");
+                return true;
+            }
+            if (lastMs_ && ctx.elapsedMs-lastMs_<500) return false;
+            lastMs_=ctx.elapsedMs;
+            unsigned int bodyCanonical[5]={0};
+            const bool bound=ctx.queryBodyBinding &&
+                ctx.queryBodyBinding(ctx.gw,ctx.worldToken,ctx.loadId,hand_,bodyCanonical);
+            char admission[384];_snprintf(admission,sizeof(admission)-1,
+                "NATIVE_BODY %s world=%I64u load=%u role=%s t=%lu hand=%u,%u,%u,%u,%u "
+                "canonical=%u,%u,%u,%u,%u binding=%d deadlineMs=30000",
+                bound?"ADMIT":"PREPARE",ctx.worldToken,ctx.loadId,ctx.isHost?"HOST":"JOIN",ctx.elapsedMs,
+                hand_[0],hand_[1],hand_[2],hand_[3],hand_[4],
+                bodyCanonical[0],bodyCanonical[1],bodyCanonical[2],bodyCanonical[3],bodyCanonical[4],bound?1:0);
+            admission[sizeof(admission)-1]=0;coop::logLine(admission);
+            if (!bound) return false;
+            bodyAdmitted_=true;
+            selectedAt_=ctx.elapsedMs;
+            coop::logLine("NATIVE_TX WATCH real native subject selected");
+        }
+        if (samples_ && ctx.elapsedMs-lastMs_<500 &&
+            !(race_ && takeAt_ && !attempted_ && now>=takeAt_)) return false;
+        lastMs_=ctx.elapsedMs; ++samples_;
+        const unsigned long observedMs=ctx.elapsedMs-selectedAt_;
+        bool complete=true;
+        u32 actorOwner=MAX_PLAYERS,peerOwner=MAX_PLAYERS;
+        unsigned int canonical[5]={0},peerCanonical[5]={0},sourceCanonical[5]={0};
+        const bool sourceKnown=ctx.queryInventoryRoot && ctx.queryInventoryRoot(hand_,sourceCanonical);
+        const bool actorKnown=ctx.queryClaimedActor && ctx.queryClaimedActor(actor_,&actorOwner,canonical);
+        const bool peerKnown=ctx.queryClaimedActor && ctx.queryClaimedActor(peerActor_,&peerOwner,peerCanonical);
+        complete=sourceKnown && actorKnown && peerKnown &&
+            actorOwner==ctx.localId && peerOwner!=ctx.localId && peerOwner<MAX_PLAYERS;
+        u32 hash=0,actorHash=0,peerHash=0;
+        unsigned int stock=units(ctx.gw,hand_,complete,hash),actor=units(ctx.gw,actor_,complete,actorHash);
+        unsigned int peerUnits=units(ctx.gw,peerActor_,complete,peerHash);
+        int wallet=-1; complete=engine::readPlayerWallet(ctx.gw,&wallet) && complete;
+        engine::ProdRead machine; float output=-1.0f;
+        if (extraction_ && engine::readMachineByHand(hand_,&machine)) output=machine.outAmount;
+        if (race_ && !takeAt_) {
+            if (observedMs>=30000 || (complete && stock!=item_.quantity)) {
+                passed_=false;coop::logLine("NATIVE_TX WATCH FAIL full native baseline barrier timed out or stock changed");
+                return true;
+            }
+            if (!complete) return false;
+            if (!coordinateRace(ctx)) {
+                passed_=false;coop::logLine("NATIVE_TX WATCH FAIL native baseline barrier IO failed");
+                return true;
+            }
+            if (!takeAt_) return false;
+        }
+        const u64 sampleMs=GetTickCount64();
+        char line[1280]; _snprintf(line,sizeof(line)-1,
+            "NATIVE_TX WATCH world=%I64u load=%u role=%s extraction=%d race=%d takeAt=%I64u t=%lu sampleMs=%I64u preparedAt=%lu step=%u attempted=%d invoked=%d "
+            "hand=%u,%u,%u,%u,%u sourceCanonical=%u,%u,%u,%u,%u actor=%u,%u,%u,%u,%u sid=%s qty=%u "
+            "peerActor=%u,%u,%u,%u,%u peerUnits=%u peerHash=%u "
+            "actorOwner=%u actorCanonical=%u,%u,%u,%u,%u peerOwner=%u peerCanonical=%u,%u,%u,%u,%u "
+            "revision=%u hash=%u actorHash=%u stock=%u actorUnits=%u wallet=%d output=%.3f complete=%d",
+            ctx.worldToken,ctx.loadId,ctx.isHost ? "HOST" : "JOIN",extraction_ ? 1 : 0,race_?1:0,takeAt_,
+            ctx.elapsedMs,sampleMs,selectedAt_,step_,attempted_?1:0,invoked_ ? 1 : 0,
+            hand_[0],hand_[1],hand_[2],hand_[3],hand_[4],
+            sourceCanonical[0],sourceCanonical[1],sourceCanonical[2],sourceCanonical[3],sourceCanonical[4],
+            actor_[0],actor_[1],actor_[2],actor_[3],actor_[4],item_.stringID,(unsigned)item_.quantity,
+            peerActor_[0],peerActor_[1],peerActor_[2],peerActor_[3],peerActor_[4],peerUnits,peerHash,
+            actorOwner,canonical[0],canonical[1],canonical[2],canonical[3],canonical[4],
+            peerOwner,peerCanonical[0],peerCanonical[1],peerCanonical[2],peerCanonical[3],peerCanonical[4],
+            engine::inventoryRevision(hand_),hash,actorHash,stock,actor,wallet,
+            output,complete ? 1 : 0);
+        line[sizeof(line)-1]=0; coop::logLine(line);
+        if (bodyObserve_ && samples_<=192) observeMerchantBody(ctx,sampleMs);
+        if (!complete) { passed_=false;return observedMs>=90000; }
+        if (extraction_) {
+            // One actual native stack: sequential stale retry or two real
+            // contenders at the same boot-clock deadline. Never seed ore.
+            if (!baselineReady_) {
+                if (stock!=item_.quantity) {
+                    coop::logLine("NATIVE_TX WATCH FAIL extraction fixture is not one complete physical stack");
+                    return true;
+                }
+                stockBefore_=stock;actorBefore_=actor;peerBefore_=peerUnits;
+                walletBefore_=wallet;baselineReady_=true;
+            }
+            const bool due=race_ ? now>=takeAt_ : observedMs>=(ctx.isHost?10000u:30000u);
+            if (!attempted_ && due) {
+                attempted_=true;
+                const u64 actionMs=GetTickCount64();
+                invoked_=engine::exerciseNativeTransaction(ctx.gw,hand_,actor_,item_,false);
+                char action[192];_snprintf(action,sizeof(action)-1,
+                    "NATIVE_TX ACTION host=%d attempted=1 returned=%d stock=%u actor=%u peer=%u sampleMs=%I64u",
+                    ctx.isHost?1:0,invoked_?1:0,stock,actor,peerUnits,actionMs);
+                action[sizeof(action)-1]=0;coop::logLine(action);
+                if (ctx.isHost && !invoked_ && !race_) {
+                    coop::logLine("NATIVE_TX WATCH FAIL native HOST extraction refused");
+                    return true;
+                }
+                step_=1;
+            } else if (attempted_) {
+                const bool selfWon=actor==actorBefore_+item_.quantity && peerUnits==peerBefore_;
+                const bool peerWon=peerUnits==peerBefore_+item_.quantity && actor==actorBefore_;
+                const bool conserved=stock+item_.quantity==stockBefore_ && wallet==walletBefore_ &&
+                    (race_ ? (selfWon || peerWon) : (ctx.isHost?selfWon:peerWon));
+                if (step_==3 && !conserved) {
+                    passed_=false;coop::logLine("NATIVE_TX WATCH FAIL extraction conservation regressed");
+                    return true;
+                }
+                if (conserved) { passed_=true;step_=3; }
+            }
+            return observedMs>=90000;
+        }
+        if (!attempted_ && observedMs>=(ctx.isHost ? 10000u : 30000u)) {
+            stockBefore_=stock; actorBefore_=actor; walletBefore_=wallet;attempted_=true;
+            invoked_=engine::exerciseNativeTransaction(ctx.gw,hand_,actor_,item_,true);
+            if (!invoked_) {
+                coop::logLine("NATIVE_TX WATCH FAIL real native entrypoint refused/unavailable");
+                return true;
+            }
+            step_=1;
+        } else if (step_==1 && stock+item_.quantity==stockBefore_ &&
+                   actor==actorBefore_+item_.quantity &&
+                   wallet<walletBefore_) {
+            // Keep the real purchase long enough to cross the normal snapshot
+            // settle window. The paired oracle still requires actual peer
+            // stock, receiver contents and payment before accepting the sale.
+            if (!boughtObservedAt_) boughtObservedAt_=observedMs;
+            if (observedMs-boughtObservedAt_<5000) return false;
+            // Sell the actual purchased commodity through the same native body.
+            // A pending checkpoint or unavailable physical stack is not success.
+            if (!engine::inventoryCheckpointReady(engine::transactionInventory(actor_))) return false;
+            boughtWallet_=wallet;
+            if (!engine::exerciseNativeTransaction(ctx.gw,actor_,hand_,item_,true)) {
+                coop::logLine("NATIVE_TX WATCH FAIL native sale refused/unavailable"); return true;
+            }
+            step_=2;
+        } else if (step_==2 && stock==stockBefore_ && actor==actorBefore_ &&
+                   wallet>boughtWallet_) { passed_=true; step_=3; }
+        return observedMs>=90000;
+    }
+    virtual bool passed() const { return passed_; }
+private:
+    static const unsigned int MAX_SQUAD=32;
+    void observeMerchantBody(const ScenarioContext& ctx,u64 sampleMs) {
+        static engine::PersonalEquipmentRead body;
+        unsigned int canonical[5]={0};
+        const bool bound=ctx.queryBodyBinding &&
+            ctx.queryBodyBinding(ctx.gw,ctx.worldToken,ctx.loadId,hand_,canonical);
+        engine::observePersonalEquipment(ctx.gw,hand_,&body);
+        char line[1024];
+        _snprintf(line,sizeof(line)-1,
+            "NATIVE_BODY SAMPLE world=%I64u load=%u role=%s sampleMs=%I64u "
+            "hand=%u,%u,%u,%u,%u canonical=%u,%u,%u,%u,%u binding=%d bindingWorld=%I64u bindingLoad=%u "
+            "readable=%d complete=%d truncated=%d count=%u scope=wornHeld",
+            ctx.worldToken,ctx.loadId,ctx.isHost?"HOST":"JOIN",sampleMs,
+            body.hand[0],body.hand[1],body.hand[2],body.hand[3],body.hand[4],
+            canonical[0],canonical[1],canonical[2],canonical[3],canonical[4],
+            bound?1:0,bound?ctx.worldToken:0,bound?ctx.loadId:0,
+            body.readable?1:0,body.complete?1:0,body.truncated?1:0,body.count);
+        line[sizeof(line)-1]=0;coop::logLine(line);
+        for (unsigned int i=0;i<body.count && i<engine::PERSONAL_EQUIPMENT_MAX;++i) {
+            const InvItemEntry& item=body.items[i];
+            const unsigned int* native=body.itemHands[i];
+            _snprintf(line,sizeof(line)-1,
+                "NATIVE_BODY ITEM world=%I64u load=%u role=%s sampleMs=%I64u index=%u "
+                "native=%u,%u,%u,%u,%u slot=%u section=%u sid='%s' type=%u qty=%u condition=%u grade=%u material='%s' manufacturer='%s' locked=%u",
+                ctx.worldToken,ctx.loadId,ctx.isHost?"HOST":"JOIN",sampleMs,i,
+                native[0],native[1],native[2],native[3],native[4],
+                (unsigned)item.slot,(unsigned)item.section,item.stringID,item.itemType,
+                (unsigned)item.quantity,(unsigned)item.quality,(unsigned)item.level,item.material,item.manufacturer,(unsigned)item.locked);
+            line[sizeof(line)-1]=0;coop::logLine(line);
+        }
+    }
+    bool selectClaimedActors(const ScenarioContext& ctx) {
+        if (!ctx.queryClaimedActor) return false;
+        EntityState squad[MAX_SQUAD];
+        const unsigned n=engine::captureSquad(ctx.gw,false,squad,MAX_SQUAD);
+        if (!n || n>=MAX_SQUAD) return false;
+        const u32 owners[2]={ctx.localId,ctx.isHost?1u:0u};
+        unsigned int canonical[2][5]={{0},{0}};
+        bool found[2]={false,false};
+        for (unsigned i=0;i<n;++i) {
+            const EntityState& s=squad[i];
+            unsigned int local[5]={s.hType,s.hContainer,s.hContainerSerial,s.hIndex,s.hSerial};
+            unsigned int key[5];u32 owner=MAX_PLAYERS;
+            if (!ctx.queryClaimedActor(local,&owner,key)) {
+                char wait[192]; _snprintf(wait,sizeof(wait)-1,
+                    "NATIVE_TX WATCH WAIT actorClaim=unresolved hand=%u,%u,%u,%u,%u",
+                    local[0],local[1],local[2],local[3],local[4]);
+                wait[sizeof(wait)-1]=0; coop::logLine(wait);
+                continue;
+            }
+            for (unsigned side=0;side<2;++side) {
+                if (owner!=owners[side] || (found[side] &&
+                    !std::lexicographical_compare(key,key+5,canonical[side],canonical[side]+5))) continue;
+                memcpy(side?peerActor_:actor_,local,sizeof(local));
+                memcpy(canonical[side],key,sizeof(key));found[side]=true;
+            }
+        }
+        if (!found[0] || !found[1]) {
+            char wait[160]; _snprintf(wait,sizeof(wait)-1,
+                "NATIVE_TX WATCH WAIT roster=%u ownAdmitted=%d peerAdmitted=%d",
+                n,found[0] ? 1 : 0,found[1] ? 1 : 0);
+            wait[sizeof(wait)-1]=0; coop::logLine(wait);
+        }
+        return found[0] && found[1];
+    }
+    bool coordinateRace(const ScenarioContext& ctx) {
+        wchar_t own[1100]={0},peer[1100]={0},deadline[1100]={0};
+        _snwprintf(own,_countof(own)-1,L"%s.%s.ready",barrier_,ctx.isHost?L"host":L"join");
+        _snwprintf(peer,_countof(peer)-1,L"%s.%s.ready",barrier_,ctx.isHost?L"join":L"host");
+        _snwprintf(deadline,_countof(deadline)-1,L"%s.deadline",barrier_);
+        // Scheduling only: markers are emitted after real complete stock/actor
+        // baselines. The paired oracle independently verifies both native calls.
+        if (!raceReady_) {
+            HANDLE ready=CreateFileW(own,GENERIC_WRITE,0,0,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,0);
+            if (ready==INVALID_HANDLE_VALUE) return false;
+            if (!CloseHandle(ready)) return false;
+            raceReady_=true;
+            coop::logLine(ctx.isHost?"NATIVE_TX RACE_READY role=HOST":"NATIVE_TX RACE_READY role=JOIN");
+        }
+        if (GetFileAttributesW(peer)==INVALID_FILE_ATTRIBUTES) {
+            return GetLastError()==ERROR_FILE_NOT_FOUND;
+        }
+        if (ctx.isHost) {
+            HANDLE file=CreateFileW(deadline,GENERIC_WRITE,0,0,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,0);
+            if (file!=INVALID_HANDLE_VALUE) {
+                char text[32]={0}; DWORD written=0;
+                const int length=_snprintf(text,sizeof(text)-1,"%I64u",GetTickCount64()+5000);
+                const bool ok=length>0 && WriteFile(file,text,length,&written,0) && written==(DWORD)length;
+                const bool closed=CloseHandle(file)!=0;
+                if (!ok || !closed) return false;
+            } else if (GetLastError()!=ERROR_FILE_EXISTS) return false;
+        }
+        HANDLE file=CreateFileW(deadline,GENERIC_READ,FILE_SHARE_READ,0,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,0);
+        if (file==INVALID_HANDLE_VALUE) {
+            const DWORD error=GetLastError();
+            return error==ERROR_FILE_NOT_FOUND || error==ERROR_SHARING_VIOLATION;
+        }
+        char text[32]={0}; DWORD read=0;
+        const bool ok=ReadFile(file,text,sizeof(text)-1,&read,0)!=0;
+        const bool closed=CloseHandle(file)!=0;
+        if (!ok || !closed || !read) return false;
+        char* end=0; const u64 value=_strtoui64(text,&end,10);
+        if (!value || !end || *end || value>0x7fffffffffffffffULL) return false;
+        takeAt_=value;
+        return true;
+    }
+    unsigned int units(GameWorld* gw,const unsigned int hand[5],bool& complete,u32& hash) {
+        static InvItemEntry rows[INV_SNAPSHOT_ITEMS_MAX]; bool truncated=false;
+        unsigned int n=engine::captureContainerContents(gw,hand,rows,INV_SNAPSHOT_ITEMS_MAX,&hash,&truncated,true);
+        if (truncated || !engine::transactionInventory(hand)) complete=false;
+        unsigned int result=0;
+        for (unsigned int i=0;i<n;++i)
+            if (rows[i].itemType==item_.itemType && rows[i].quality==item_.quality &&
+                rows[i].level==item_.level && !strcmp(rows[i].stringID,item_.stringID) &&
+                !strcmp(rows[i].manufacturer,item_.manufacturer) &&
+                !strcmp(rows[i].material,item_.material)) result+=rows[i].quantity;
+        return result;
+    }
+    bool extraction_,stacked_,race_,have_,invoked_,passed_,attempted_,baselineReady_,walletPrepared_;
+    unsigned int step_; unsigned long lastMs_,selectedAt_,boughtObservedAt_;
+    unsigned int hand_[5],actor_[5],peerActor_[5],samples_,stockBefore_,actorBefore_,peerBefore_,load_;
+    u64 world_;
+    int walletBefore_,boughtWallet_; InvItemEntry item_;
+    bool miningOrdered_,miningStopped_;
+    u64 takeAt_;
+    bool raceReady_,bodyObserve_,bodyAdmitted_;
+    wchar_t barrier_[1024];
+};
+
 Scenario* makeInventoryScenario(const std::string& name) {
+    if (name == "native_trade_watch") return new NativeTransactionWatchScenario(false);
+    if (name == "native_trade_stack_watch") return new NativeTransactionWatchScenario(false,true);
+    if (name == "native_extraction_watch") return new NativeTransactionWatchScenario(true);
+    if (name == "native_extraction_race_watch") return new NativeTransactionWatchScenario(true,false,true);
+    if (name == "inv_snapshot_cursor") return new SnapshotCursorScenario();
+    if (name == "critical_stock") return new CriticalStockScenario();
+    if (name == "critical_ground") return new CriticalGroundScenario();
+    if (name == "critical_bag") return new CriticalBagScenario();
+    if (name == "critical_bag_take") return new CriticalBagScenario(true);
+    if (name == "critical_bag_hold") return new CriticalBagScenario(false, true);
+    if (name == "critical_bag_nested_reserved") return new CriticalBagReservationScenario();
+    if (name == "critical_npc") return new CriticalStockScenario("critical_npc", 1);
+    if (name == "critical_vendor") return new CriticalStockScenario("critical_vendor", 2);
+    if (name == "critical_workstation") return new CriticalStockScenario("critical_workstation", 3);
+    if (name == "critical_ore") return new CriticalStockScenario("critical_ore", 4);
+    if (name == "critical_ore_split") return new CriticalStockScenario("critical_ore_split", 5);
+    if (name == "critical_ore_pending") return new CriticalStockScenario("critical_ore_pending", 6);
+    if (name == "critical_shops_squin") return new CriticalShopsScenario(false);
+    if (name == "critical_shops_waystation") return new CriticalShopsScenario(true);
     // Same scenario twice: the plain run proves the round trip converges, and the
     // _refuse run drives it with the first re-home refused (KENSHICOOP_WD_REFUSE_REHOME),
     // which is the only deterministic way to exercise the retry + verify-then-destroy

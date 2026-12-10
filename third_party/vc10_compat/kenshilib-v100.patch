@@ -1,0 +1,135 @@
+diff --git a/KenshiLib/Include/kenshi/Building/Building.h b/KenshiLib/Include/kenshi/Building/Building.h
+index fd1087f..01c8e9b 100644
+--- a/KenshiLib/Include/kenshi/Building/Building.h
++++ b/KenshiLib/Include/kenshi/Building/Building.h
+@@ -11,6 +11,8 @@
+ #include <kenshi/PhysicsCollection.h>
+ #include <kenshi/PhysicsActual.h>
+ 
++#ifndef KENSHILIB_BUILDING_DESIGNATION
++#define KENSHILIB_BUILDING_DESIGNATION
+ enum BuildingDesignation
+ {
+     BD_NONE,
+@@ -26,6 +28,7 @@ enum BuildingDesignation
+     BD_SLAVE_STORAGE,
+     BD_RESIDENTIAL_SMALL
+ };
++#endif
+ 
+ enum BuildingClassType
+ {
+diff --git a/KenshiLib/Include/kenshi/Building/CraftingBuilding.h b/KenshiLib/Include/kenshi/Building/CraftingBuilding.h
+index 59c8737..e4c901e 100644
+--- a/KenshiLib/Include/kenshi/Building/CraftingBuilding.h
++++ b/KenshiLib/Include/kenshi/Building/CraftingBuilding.h
+@@ -7,7 +7,14 @@
+ class InventoryLayout;
+ class Faction;
+ class DatapanelGUI;
+-class CraftingItem;
++// Examples_deps only forward-declares this, but CraftingBuilding stores
++// deque<CraftingItem> by value. A dummy complete type is enough to compile;
++// KenshiCoop only takes addresses of CraftingBuilding virtuals.
++class CraftingItem
++{
++public:
++    char _pad[256];
++};
+ 
+ // TODO move?
+ class GameDataGroup
+diff --git a/KenshiLib/Include/kenshi/Platoon.h b/KenshiLib/Include/kenshi/Platoon.h
+index 75eaa5f..e7a1311 100644
+--- a/KenshiLib/Include/kenshi/Platoon.h
++++ b/KenshiLib/Include/kenshi/Platoon.h
+@@ -28,6 +28,8 @@ class AreaBiomeGroup;
+ class AreaSector;
+ 
+ // TODO move?
++#ifndef KENSHILIB_BUILDING_DESIGNATION
++#define KENSHILIB_BUILDING_DESIGNATION
+ enum BuildingDesignation
+ {
+     BD_NONE,
+@@ -43,6 +45,7 @@ enum BuildingDesignation
+     BD_SLAVE_STORAGE,
+     BD_RESIDENTIAL_SMALL
+ };
++#endif
+ 
+ enum BuildingFunction;
+ 
+diff --git a/KenshiLib/Include/kenshi/AI/AI.h b/KenshiLib/Include/kenshi/AI/AI.h
+--- a/KenshiLib/Include/kenshi/AI/AI.h
++++ b/KenshiLib/Include/kenshi/AI/AI.h
+@@ -45,7 +45,7 @@
+ class Inventory;
+ class CharStats;
+ class MedicalSystem;
+-class CharacterMessage;
++enum CharacterMessage;
+ class TradingInfo;
+ 
+ // TODO move?
+diff --git a/KenshiLib/Include/kenshi/AI/AITaskSystem.h b/KenshiLib/Include/kenshi/AI/AITaskSystem.h
+--- a/KenshiLib/Include/kenshi/AI/AITaskSystem.h
++++ b/KenshiLib/Include/kenshi/AI/AITaskSystem.h
+@@ -84,6 +84,8 @@
+ };
+ 
+ // TODO move?
++#ifndef KENSHILIB_TASK_PRIORITY
++#define KENSHILIB_TASK_PRIORITY
+ enum taskPriority
+ {
+     TP_JUST_ACTION,
+@@ -93,6 +95,7 @@ enum taskPriority
+     TP_OBEDIENCE,
+     TP_MAX_SIZE
+ };
++#endif
+ 
+ class OrdersReceiver : public Ogre::GeneralAllocatedObject
+ {
+diff --git a/KenshiLib/Include/kenshi/Tasker.h b/KenshiLib/Include/kenshi/Tasker.h
+--- a/KenshiLib/Include/kenshi/Tasker.h
++++ b/KenshiLib/Include/kenshi/Tasker.h
+@@ -8,6 +8,8 @@
+ class AI;
+ 
+ // TODO move?
++#ifndef KENSHILIB_TASK_PRIORITY
++#define KENSHILIB_TASK_PRIORITY
+ enum taskPriority
+ {
+     TP_JUST_ACTION,
+@@ -17,6 +19,7 @@ enum taskPriority
+     TP_OBEDIENCE,
+     TP_MAX_SIZE
+ };
++#endif
+ 
+ // TODO move?
+ class TaskStateData
+diff --git a/KenshiLib/Include/kenshi/NavMesh.h b/KenshiLib/Include/kenshi/NavMesh.h
+--- a/KenshiLib/Include/kenshi/NavMesh.h
++++ b/KenshiLib/Include/kenshi/NavMesh.h
+@@ -27,13 +27,13 @@
+     struct Node
+     {
+         T value; // 0x0 Member
+-        MessageQueue<T>::Node* next; // 0x8 Member
++        typename MessageQueue<T>::Node* next; // 0x8 Member
+         // no_addr void Node(struct HavokCharacterMessage * const & _a1);// public missing arg names
+     };
+     int s; // 0x0 Member
+-    MessageQueue<T>::Node* root; // 0x8 Member
+-    MessageQueue<T>::Node* split; // 0x10 Member
+-    MessageQueue<T>::Node* back; // 0x18 Member
++    typename MessageQueue<T>::Node* root; // 0x8 Member
++    typename MessageQueue<T>::Node* split; // 0x10 Member
++    typename MessageQueue<T>::Node* back; // 0x18 Member
+     boost::shared_mutex mutex; // 0x20 Member
+     // no_addr void MessageQueue<HavokCharacterMessage *>(const class MessageQueue<HavokCharacterMessage *> & _a1);// public missing arg names
+     // no_addr void MessageQueue<HavokCharacterMessage *>();// public

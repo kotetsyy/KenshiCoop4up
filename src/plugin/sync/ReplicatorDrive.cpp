@@ -16,6 +16,319 @@
 
 namespace coop {
 
+#ifdef KENSHICOOP_NET_DIAG
+namespace {
+// Shared with the focused episode: reserve 8 of the existing 128 normal
+// groups, 8/body and 8/window. Release still has its separate 32-group budget.
+struct PlacementBudget {
+    unsigned int total, ordinaryNormal, releases, windowLines, ordinaryWindow;
+    unsigned long windowMs;
+    void window(unsigned long now) {
+        if (now - windowMs >= 1000) {
+            windowMs = now; windowLines = ordinaryWindow = 0;
+        }
+    }
+};
+static PlacementBudget placementBudget = {};
+
+#ifdef KENSHICOOP_HARNESS
+// One actual non-squad thrown episode/process. Identity only: never retain a
+// Character*. A read resolves again and proves the local binding before use.
+struct NativeEpisode {
+    bool selected, active, next;
+    const void* scope;
+    const void* world;
+    u32 load, key[5], local[5], eventId;
+    unsigned int mask;
+    unsigned long started, drive, operation, landingDrive, landingInvocation;
+    void retire() {
+        active = next = false;
+        memset(key,0,sizeof(key)); memset(local,0,sizeof(local));
+        source=SourceCapture(); scope=world=0;
+    }
+    SourceCapture source;
+    bool matches(const EntityState& e) const {
+        const u32 k[5] = {e.hType,e.hContainer,e.hContainerSerial,e.hIndex,e.hSerial};
+        return active && !memcmp(key,k,sizeof(key));
+    }
+    void guard(const void* owner, const void* gameWorld, u32 loadId) {
+        if (active && (scope != owner || world != gameWorld ||
+            load != loadId || nowMs()-started > 10000)) retire();
+    }
+    void enter(const void* owner, const void* gameWorld, u32 loadId) {
+        ++drive;
+        guard(owner,gameWorld,loadId);
+    }
+    void select(const void* owner, const void* gameWorld, u32 loadId,
+                const u32* k, Character* c, const SourceCapture& accepted) {
+        if (selected || !c) return;
+        unsigned int hand[5] = {};
+        if (!engine::readObjectHand(reinterpret_cast<RootObject*>(c),hand)) return;
+        selected = active = true; scope = owner; world = gameWorld; load = loadId;
+        memcpy(key,k,sizeof(key)); memcpy(local,hand,sizeof(local));
+        source = accepted; started = nowMs();
+    }
+    // Stages: first thrown pre/post, landing pre/post, next-drive, down
+    // pre/post, HOST thrown-entry. Each bit can consume one group only.
+    bool read(const void* owner, const void* gameWorld, u32 loadId,
+              unsigned int stage, const char* path, Character* c,
+              const EntityState& sample, bool haveSample, const EntityInterp& interp,
+              const InterpConfig& cfg, int decisions, bool requested,
+              float rx, float ry, float rz, int park=-1, int raw=-1,
+              int visual=-1, int havok=-1, int restore=-1) {
+        guard(owner,gameWorld,loadId);
+        if (!matches(sample) || stage >= 8 || (mask & (1u<<stage))) return false;
+        unsigned int hand[5] = {};
+        const SourceCapture& accepted = interp.source();
+        if (!c || !engine::readObjectHand(reinterpret_cast<RootObject*>(c),hand) ||
+            memcmp(local,hand,sizeof(local)) ||
+            (source.valid() && !source.sameSource(accepted))) {
+            retire(); return false;
+        }
+        if (!source.valid() && accepted.valid()) source=accepted;
+        if ((stage==1 || stage==3 || stage==6) && !(mask & (1u<<(stage-1))))
+            return false; // never an orphan readback
+        const unsigned long now = nowMs();
+        placementBudget.window(now);
+        const unsigned int need = stage==0 || stage==2 || stage==5 ? 2 : 1;
+        if (placementBudget.total+need > 128 ||
+            placementBudget.windowLines+need > 16) return false;
+        if (stage==0 || stage==2 || stage==5 || stage==7) ++operation;
+        if (stage==2) landingInvocation=operation;
+        float x=0,y=0,z=0;
+        const bool pose = engine::readPose(c,&x,&y,&z,0);
+        engine::DriveProbe pr = {};
+        const bool probe = engine::readDriveProbe(c,&pr);
+        engine::CarryRead carry = {};
+        const bool carryRead = engine::readCarry(c,&carry) && carry.valid;
+        engine::FurnitureRead furniture = {};
+        const bool furnitureRead = engine::readFurniture(c,&furniture) && furniture.valid;
+        EntityState latest = {};
+        const bool haveLatest = interp.latest(cfg,&latest,0,0,0);
+        char b[2048];
+        _snprintf(b,sizeof(b)-1,
+            "[npc-placement] now=%lu key=%u,%u,%u,%u,%u local=1:%u,%u,%u,%u,%u "
+            "path=%s phase=%s episode=1 invocation=%lu drive=%lu landingDrive=%lu landingInvocation=%lu "
+            "eventKnown=%d eventId=%u source=%d owner=%u world=%I64u incarnation=%I64u "
+            "epoch=%u sequence=%I64u captureMs=%u samplePresent=%d "
+            "sample=%.2f,%.2f,%.2f body=%u latest=%d:%.2f,%.2f,%.2f "
+            "requested=%d:%.2f,%.2f,%.2f native=%d:%.2f,%.2f,%.2f "
+            "probe=%d mv=%.2f,%.2f,%.2f hk=%d:%.2f,%.2f,%.2f "
+            "ragRootRaw=%d:%.2f,%.2f,%.2f localBody=%u decisions=%d "
+            "carry=%d:%d furniture=%d:%d park=%d raw=%d vis=%d hkset=%d restore=%d "
+            "left=%u",
+            now,key[0],key[1],key[2],key[3],key[4],
+            hand[0],hand[1],hand[2],hand[3],hand[4],path,
+            stage==4?"next-drive":(stage==7?"entry":(stage==1||stage==3||stage==6?"readback":"pre")),
+            operation,drive,landingDrive,landingInvocation,eventId?1:0,eventId,accepted.valid()?1:0,
+            accepted.ownerId,accepted.world,accepted.incarnation,accepted.epoch,
+            accepted.sequence,accepted.captureMs,haveSample?1:0,
+            sample.x,sample.y,sample.z,sample.bodyState,haveLatest?1:0,latest.x,latest.y,latest.z,
+            requested?1:0,rx,ry,rz,pose?1:0,x,y,z,probe?1:0,pr.mvX,pr.mvY,pr.mvZ,
+            pr.haveHk?1:0,pr.hkX*10.0f,pr.hkY*10.0f,pr.hkZ*10.0f,
+            pr.haveRagdollRoot?1:0,pr.ragX,pr.ragY,pr.ragZ,
+            (unsigned)engine::readBodyState(c),decisions,carryRead?1:0,
+            carryRead&&carry.beingCarried?1:0,furnitureRead?1:0,
+            furnitureRead?furniture.kind:-1,park,raw,visual,havok,restore,
+            127-placementBudget.total);
+        b[sizeof(b)-1]=0; coop::logLine(b);
+        engine::logPoseObservation(path,sample,c);
+        ++placementBudget.total; ++placementBudget.windowLines; mask |= 1u<<stage;
+        if (stage==3) { next=true; landingDrive=drive; }
+        if (stage==4) next=false;
+        return true;
+    }
+};
+static NativeEpisode nativeEpisode = {};
+#endif
+
+// Read-only Harness placement evidence. All clocks/poses come from existing
+// guarded APIs; mappedStamp is NOT a receipt time (Interp::push stores ring time).
+// Fixed 16-body storage; 128 observation groups/process, 16 groups/s, 16/body.
+// Each group is placement + native pose + native motion. A pre reserves its
+// post. Stale release reserves 32 more groups (4/body, once/receipt, >=1 s apart).
+// mappedStamp labels the NEWEST stream entry, never a sampled bracket or the
+// unstamped SPAWN_INFO. sample+latest+mode+delay expose retained-history use.
+// A far pre -> near readback at an interp request implicates this exact call;
+// a change already present at entry/pre belongs between drive writes (compare
+// census/native logs). An unchanged readback followed by a later move is only
+// compatible with deferred completion, not proof of which queued writer won.
+class NpcPlacementProbe {
+    struct Slot {
+        Character* actor;
+        u32 key[5];
+        unsigned long seen, logMs, readMs, releaseMs, releaseReceipt;
+        unsigned int lines, releaseLines;
+        bool haveRead, haveObserve, large, pending;
+        float x, y, z, ox, oy, oz, nx, ny, nz, rx, ry, rz;
+        int mode, observeMode;
+        const char* path;
+    };
+    bool enabled_;
+    Character* actor_;
+    const EntityState& sample_;
+    const EntityInterp& interp_;
+    const InterpConfig& cfg_;
+    unsigned long ingest_;
+    u32 owner_;
+public:
+    NpcPlacementProbe(bool enabled, Character* actor, const EntityState& sample,
+                      const EntityInterp& interp, const InterpConfig& cfg,
+                      unsigned long ingest, u32 owner)
+        : enabled_(enabled), actor_(actor), sample_(sample), interp_(interp),
+          cfg_(cfg), ingest_(ingest), owner_(owner) {}
+
+    // phase=0: drive entry, no placement requested; -1/+1: immediately before/
+    // after the named call; 2: stale release, no write. A post is only an
+    // immediate read-back, NOT proof of native completion. Later records expose
+    // deferred/external moves. force retains bounded rest-order submissions.
+    bool read(const char* path, int phase, float rx, float ry, float rz,
+              bool force = false) {
+        if (!enabled_) return false;
+        static Slot slots[16] = {};
+        unsigned int& total = placementBudget.total;
+        unsigned int& ordinaryNormal = placementBudget.ordinaryNormal;
+        unsigned int& releases = placementBudget.releases;
+        unsigned int& windowLines = placementBudget.windowLines;
+        const unsigned long now = nowMs();
+        placementBudget.window(now);
+#ifdef KENSHICOOP_HARNESS
+        const unsigned int normalLimit = 120, bodyLimit = 8;
+        if (placementBudget.ordinaryWindow >= 8) return false;
+#else
+        const unsigned int normalLimit = 128, bodyLimit = 16;
+#endif
+        if (phase == 2 ? releases >= 32 : ordinaryNormal >= normalLimit) return false;
+        const u32 key[5] = { sample_.hType, sample_.hContainer,
+                            sample_.hContainerSerial, sample_.hIndex, sample_.hSerial };
+#ifdef KENSHICOOP_HARNESS
+        unsigned int n = 16;
+        for (unsigned int i = 0; i < 16; ++i) {
+            if (slots[i].actor == actor_ && !memcmp(slots[i].key, key, sizeof(key))) {
+                n = i; break;
+            }
+            if (!slots[i].actor && n == 16) n = i;
+        }
+        // Do not recycle a binding's quota: the episode may select it later.
+        if (n == 16) return false;
+        Slot& s = slots[n];
+        if (!s.actor) {
+            s.actor = actor_; memcpy(s.key, key, sizeof(key));
+        }
+#else
+        unsigned int n = 0;
+        for (unsigned int i = 0; i < 16; ++i) {
+            if (slots[i].actor == actor_ && !memcmp(slots[i].key,key,sizeof(key))) {
+                n=i; break;
+            }
+            if (!slots[i].actor ||
+                (slots[n].actor && now-slots[i].seen > now-slots[n].seen)) n=i;
+        }
+        Slot& s=slots[n];
+        if (s.actor != actor_ || memcmp(s.key,key,sizeof(key))) {
+            memset(&s,0,sizeof(s)); s.actor=actor_; memcpy(s.key,key,sizeof(key));
+        }
+#endif
+        s.seen = now;
+        if (phase == 2 && (s.releaseLines >= 4 ||
+            (s.releaseLines && (s.releaseReceipt==ingest_ || now-s.releaseMs<1000))))
+            return false;
+        float x = 0, y = 0, z = 0;
+        const bool pose = engine::readPose(actor_, &x, &y, &z, 0);
+        EntityState newest = {};
+        const bool latest = interp_.latest(cfg_, &newest, 0, 0, 0);
+        const int mode = interp_.lastMode();
+        const float between = pose && s.haveRead ? dist3(x,y,z,s.x,s.y,s.z) : 0;
+        const bool large = (pose && dist3(x,y,z,rx,ry,rz) >= 64.0f) ||
+            (latest && dist3(sample_.x,sample_.y,sample_.z,
+                             newest.x,newest.y,newest.z) >= 64.0f);
+        bool emit = false;
+        if (phase == 2) {
+            emit = windowLines < 16;
+        } else if (phase == 0) {
+            const bool moved = pose && s.haveObserve &&
+                dist3(x,y,z,s.ox,s.oy,s.oz) >= 64.0f;
+            const bool sourceJump = latest && s.haveObserve &&
+                dist3(newest.x,newest.y,newest.z,s.nx,s.ny,s.nz) >= 64.0f;
+            emit = moved || sourceJump ||
+                (large && (!s.haveObserve || !s.large || mode != s.observeMode)) ||
+                (!large && s.haveObserve && s.large);
+            s.haveObserve = pose && latest; s.large = large; s.observeMode = mode;
+            s.ox=x; s.oy=y; s.oz=z;
+            s.nx=newest.x; s.ny=newest.y; s.nz=newest.z;
+        } else if (phase < 0) {
+            const bool targetJump = !s.path || dist3(rx,ry,rz,s.rx,s.ry,s.rz) >= 64.0f;
+            const bool changed = targetJump || strcmp(s.path,path) || mode != s.mode;
+            emit = force || (large && changed) || between >= 64.0f;
+            // Throttle path flaps, never a large native/target jump or mode edge.
+            if (!force && s.logMs && now - s.logMs < 250 && between < 64.0f &&
+                !targetJump && mode == s.mode) emit = false;
+            s.path=path; s.mode=mode; s.rx=rx; s.ry=ry; s.rz=rz;
+            s.pending = false;
+        } else {
+            // Even an unchanged repeated request can complete a deferred move.
+            // Its priorRead is the immediate pre-call pose, so retain a large
+            // read-back step even if that pre was coalesced.
+            emit = s.pending || (between >= 64.0f && windowLines < 16 && s.lines < bodyLimit);
+            s.pending = false;
+        }
+        if (phase <= 0) {
+            const unsigned int need = phase < 0 ? 2 : 1;
+            emit = emit && (phase==2 || ordinaryNormal + need <= normalLimit) &&
+                windowLines + need <= 16 && (phase==2 || s.lines + need <= bodyLimit);
+#ifdef KENSHICOOP_HARNESS
+            emit = emit && placementBudget.ordinaryWindow + need <= 8;
+#endif
+            if (phase < 0) s.pending = emit;
+        }
+        if (emit) {
+            unsigned int local[5] = {};
+            const bool hand = engine::readObjectHand(
+                reinterpret_cast<RootObject*>(actor_), local);
+            engine::DriveProbe pr = {};
+            const bool probe = engine::readDriveProbe(actor_, &pr);
+            char b[1200];
+            _snprintf(b,sizeof(b)-1,
+                "[npc-placement] now=%lu key=%u,%u,%u,%u,%u local=%d:%u,%u,%u,%u,%u "
+                "owner=%u path=%s phase=%s mappedStamp=%lu mappedAge=%ld ingestAge=%ld "
+                "mode=%d delay=%lu seg=%lu maxSeg=%lu samples=%d task=%u body=%u "
+                "sample=%.2f,%.2f,%.2f latest=%d:%.2f,%.2f,%.2f "
+                "requested=%d:%.2f,%.2f,%.2f native=%d:%.2f,%.2f,%.2f "
+                "priorRead=%d:%lu:%.2f,%.2f,%.2f between=%.2f "
+                "probe=%d mv=%.2f,%.2f,%.2f hk=%d:%.2f,%.2f,%.2f left=%u bodyLeft=%u",
+                now,key[0],key[1],key[2],key[3],key[4],
+                hand?1:0,local[0],local[1],local[2],local[3],local[4],
+                owner_,path,phase==2?"release":(phase==0?"entry":(phase<0?"pre":"readback")),
+                interp_.lastArrivalMs(),(long)(now-interp_.lastArrivalMs()),
+                (long)(now-ingest_),mode,interp_.lastDelayMs(),interp_.lastSegMs(),
+                interp_.maxSegMs(),interp_.samples(),sample_.task,sample_.bodyState,
+                sample_.x,sample_.y,sample_.z,latest?1:0,newest.x,newest.y,newest.z,
+                phase==-1 || phase==1?1:0,rx,ry,rz,pose?1:0,x,y,z,
+                s.haveRead?1:0,s.readMs,s.x,s.y,s.z,between,
+                probe?1:0,pr.mvX,pr.mvY,pr.mvZ,probe&&pr.haveHk?1:0,
+                pr.hkX*10.0f,pr.hkY*10.0f,pr.hkZ*10.0f,
+                phase==2?31-releases:127-total,phase==2?3-s.releaseLines:15-s.lines);
+            b[sizeof(b)-1]=0; coop::logLine(b);
+            // Existing guarded observer adds native task/subject, fixture floor,
+            // rendered pose and motion; none proves a submitted order settled.
+            engine::logPoseObservation(path, sample_, actor_);
+            ++windowLines;
+            ++placementBudget.ordinaryWindow;
+            if (phase == 2) {
+                ++releases; ++s.releaseLines; s.releaseMs=now; s.releaseReceipt=ingest_;
+            }
+            else { ++total; ++ordinaryNormal; ++s.lines; }
+            if (phase < 0) s.logMs=now;
+        }
+        if (phase != 0) {
+            s.haveRead=pose; s.readMs=now; s.x=x; s.y=y; s.z=z;
+        }
+        return emit;
+    }
+};
+} // namespace
+#endif
+
 void Replicator::logHardSnap(Character* c, const EntityState& out, const char* kind,
                              float gap, float srcVel, float gate, bool hadDest) {
     // Throttle to ~4 lines/s so a snap storm (the thing under investigation)
@@ -69,10 +382,23 @@ void Replicator::logSquadFreeze(Character* c, const EntityState& out, const Driv
     (void)haveActual;
 }
 
-void Replicator::settleDroppedBody(const Key& k, Character* who,
+void Replicator::settleDroppedBody(GameWorld* gw, const Key& k, Character* who,
                                    bool havePose, float x, float y, float z, float heading,
                                    const char* why) {
+    (void)gw; // Current context is consumed only by the Harness observation.
     Driven& d = targets_[k];
+#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
+    EntityState episodeSample = {};
+    const bool episodeSamplePresent = d.interp.latest(cfg_,&episodeSample,0,0,0);
+    episodeSample.hType=k.t; episodeSample.hContainer=k.c;
+    episodeSample.hContainerSerial=k.cs; episodeSample.hIndex=k.i; episodeSample.hSerial=k.s;
+    const bool landing = why && (!strcmp(why,"landing") || !strcmp(why,"thrown-land"));
+    // decisions bits: death, KO, downApplied, carriedDown, crawl carve-out.
+    const int episodeDecisions = (d.deathLatched?1:0) | (d.koLatched?2:0) |
+        (d.downApplied?4:0) | (d.carriedDown?8:0);
+    if (landing) nativeEpisode.read(this,gw,readyLoadIdOut_,2,"landing-settle",who,episodeSample,
+        episodeSamplePresent,d.interp,cfg_,episodeDecisions,havePose,x,y,z);
+#endif
     d.interp.clear();
     d.parked = false;
     d.haveDest = false;
@@ -124,6 +450,12 @@ void Replicator::settleDroppedBody(const Key& k, Character* who,
               pr.haveHk ? 1 : 0, pr.mvX, pr.mvY, pr.mvZ,
               pr.hkX * 10.0f, pr.hkY * 10.0f, pr.hkZ * 10.0f);
     b[sizeof(b) - 1] = '\0'; coop::logLine(b);
+#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
+    if (landing) nativeEpisode.read(this,gw,readyLoadIdOut_,3,"landing-settle",who,episodeSample,
+        episodeSamplePresent,d.interp,cfg_,episodeDecisions,pose,px,py,pz,
+        who&&pose?parkOk:-1,who&&pose?rawOk:-1,who&&pose?visOk:-1,
+        who&&pose?hkOk:-1,who&&!downish?restOk:-1);
+#endif
 }
 
 void Replicator::beginThrown(const Key& k) {
@@ -138,6 +470,13 @@ void Replicator::beginThrown(const Key& k) {
 }
 
 void Replicator::clearThrown(const Key& k, const char* why) {
+#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
+    const u32 observedKey[5]={k.t,k.c,k.cs,k.i,k.s};
+    if (nativeEpisode.active && !memcmp(nativeEpisode.key,observedKey,sizeof(observedKey)) &&
+        (!why || (strcmp(why,"landing") && strcmp(why,"rest") && strcmp(why,"timeout") &&
+            (strcmp(why,"safety") || !nativeEpisode.next))))
+        nativeEpisode.retire();
+#endif
     if (thrown_.erase(k) == 0) return;
     char b[112];
     _snprintf(b, sizeof(b) - 1, "[carry] THROWN END hand=%u,%u why=%s",
@@ -165,6 +504,24 @@ void Replicator::tickThrown(GameWorld* gw, NetLink& net, u32 ownerId) {
         // outside - "SETTLE thrown-land xyz=0.0,0.0,0.0 park=0 raw=0 vis=0" and
         // then a LANDING broadcast carrying those zeros to the peer.
         Character* who = resolveEventChar(k);
+#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
+        if (!nativeEpisode.selected && who && !ownHands_.count(k) &&
+            !pinOwned_.count(k) && !engine::isLocalPlayerChar(gw,who)) {
+            std::map<Key,Driven>::const_iterator observed = targets_.find(k);
+            EntityInterp absent; // HOST need not have an accepted peer stream.
+            const EntityInterp& interp=observed!=targets_.end()?observed->second.interp:absent;
+            const u32 hand[5]={k.t,k.c,k.cs,k.i,k.s};
+            nativeEpisode.select(this,gw,readyLoadIdOut_,hand,who,interp.source());
+            if (isHostRole()) {
+                EntityState sample = {};
+                const bool haveSample=interp.latest(cfg_,&sample,0,0,0);
+                sample.hType=k.t; sample.hContainer=k.c; sample.hContainerSerial=k.cs;
+                sample.hIndex=k.i; sample.hSerial=k.s;
+                nativeEpisode.read(this,gw,readyLoadIdOut_,7,"host-thrown-entry",who,sample,haveSample,
+                    interp,cfg_,0,false,0,0,0);
+            }
+        }
+#endif
         if (who) {
             engine::CarryRead cr;
             if (engine::readCarry(who, &cr) && cr.valid && cr.beingCarried) {
@@ -175,7 +532,7 @@ void Replicator::tickThrown(GameWorld* gw, NetLink& net, u32 ownerId) {
             if (!coop::bodyIsDown(bs) && (bs & BODY_DEAD) == 0) {
                 // Stood up mid-flight: snap mesh to nametag and restore walk
                 // Havok or the model stays at the drop while the tag runs.
-                settleDroppedBody(k, who, false, 0, 0, 0, 0, "thrown-up");
+                settleDroppedBody(gw, k, who, false, 0, 0, 0, 0, "thrown-up");
                 if (who) engine::restoreMovement(who);
                 done.push_back(std::make_pair(k, "revive"));
                 continue;
@@ -198,7 +555,7 @@ void Replicator::tickThrown(GameWorld* gw, NetLink& net, u32 ownerId) {
         bool safety  = (now - ts.startMs) >= SAFETY_MS;
         if (!isHostRole()) {
             if (safety) {
-                settleDroppedBody(k, who, pose, x, y, z, h, "thrown-safety");
+                settleDroppedBody(gw, k, who, pose, x, y, z, h, "thrown-safety");
                 done.push_back(std::make_pair(k, "safety"));
             }
             continue;
@@ -215,7 +572,12 @@ void Replicator::tickThrown(GameWorld* gw, NetLink& net, u32 ownerId) {
             ev.x = x; ev.y = y; ev.z = z; ev.heading = h; ev.poseValid = 1;
         }
         net.queueEvent(ev);
-        settleDroppedBody(k, who, pose, x, y, z, h, "thrown-land");
+#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
+        const u32 episodeKey[5]={k.t,k.c,k.cs,k.i,k.s};
+        if (nativeEpisode.active && !memcmp(nativeEpisode.key,episodeKey,sizeof(episodeKey)))
+            nativeEpisode.eventId=ev.eventId; // actual authored LANDING only
+#endif
+        settleDroppedBody(gw, k, who, pose, x, y, z, h, "thrown-land");
         {
             char b[176];
             _snprintf(b, sizeof(b) - 1,
@@ -233,6 +595,37 @@ void Replicator::tickThrown(GameWorld* gw, NetLink& net, u32 ownerId) {
 void Replicator::applyTargets(GameWorld* gw) {
     (void)gw;
     unsigned long now = nowMs();
+#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
+    nativeEpisode.enter(this,gw,readyLoadIdOut_);
+    // Deliberately before sample/ownership/authority early-outs: landing clears
+    // the ring, and HOST never drives its own thrown NPC. No engine-tick claim.
+    if (nativeEpisode.active) {
+        Key key; key.t=nativeEpisode.key[0]; key.c=nativeEpisode.key[1];
+        key.cs=nativeEpisode.key[2]; key.i=nativeEpisode.key[3]; key.s=nativeEpisode.key[4];
+        std::map<Key,Driven>::const_iterator found=targets_.find(key);
+        Character* actor=resolveEventChar(key);
+        unsigned int hand[5] = {};
+        if (ownHands_.count(key) || pinOwned_.count(key) || !actor ||
+            !engine::readObjectHand(reinterpret_cast<RootObject*>(actor),hand) ||
+            memcmp(hand,nativeEpisode.local,sizeof(hand))) nativeEpisode.retire();
+        else if (found==targets_.end()) {
+            // HOST has no driven record until its landing SETTLE creates one.
+            if (!thrown_.count(key)) nativeEpisode.retire();
+        } else if (nativeEpisode.source.valid() &&
+            !nativeEpisode.source.sameSource(found->second.interp.source()))
+            nativeEpisode.retire();
+        else if (nativeEpisode.next && nativeEpisode.drive>nativeEpisode.landingDrive) {
+            const Driven& d=found->second;
+            EntityState sample = {};
+            const bool haveSample=d.interp.latest(cfg_,&sample,0,0,0);
+            sample.hType=key.t; sample.hContainer=key.c; sample.hContainerSerial=key.cs;
+            sample.hIndex=key.i; sample.hSerial=key.s;
+            nativeEpisode.read(this,gw,readyLoadIdOut_,4,"landing-next-drive",actor,sample,
+                haveSample,d.interp,cfg_,(d.deathLatched?1:0)|(d.koLatched?2:0)|
+                (d.downApplied?4:0)|(d.carriedDown?8:0),false,0,0,0);
+        }
+    }
+#endif
     // Rebuild the AI-suspend set from scratch each tick: only NPCs we drive this
     // tick stay suspended; anything we stop driving (stale/suppressed) is dropped
     // here so its AI resumes. Safe to rebuild now - the periodicUpdate detour only
@@ -261,6 +654,21 @@ void Replicator::applyTargets(GameWorld* gw) {
     // re-containers world NPCs) so it never hides a body we are driving.
     drivenChars_.clear();
     starveHeldNow_ = 0; // per-tick starved-hold census (stat line)
+#ifdef KENSHICOOP_NET_DIAG
+    // Bounded, read-only probe for the private turn-teleport investigation.
+    // A stream reversal can coincide with three different placements: the
+    // delayed interpolated pose, CharMovement::pos and the Havok/mesh body.
+    // Keep just the last direction per peer PC; no wire fields or traffic.
+    struct TurnProbe {
+        Key key;
+        bool used;
+        unsigned long seenMs, sourceStamp, directionMs, turnMs, nextLogMs;
+        float vx, vy, vz, mx, my, mz;
+        float priorMx, priorMy, priorMz;
+        unsigned int linesLeft;
+    };
+    static TurnProbe turns[32] = { 0 }; // main thread; bounded even with many PCs
+#endif
     // Own-squad positions, for scoping the smoothness/march oracles to the
     // historical near-bubble population (Phase 2). The mid tier drives bodies
     // far outside it, where Kenshi throttles offscreen character updates -
@@ -270,6 +678,16 @@ void Replicator::applyTargets(GameWorld* gw) {
     static EntityState oracleSquad[16]; // main-thread only
     unsigned int oracleSquadN = engine::captureSquad(gw, false, oracleSquad, 16);
     for (std::map<Key, Driven>::iterator it = targets_.begin(); it != targets_.end(); ++it) {
+        bool nativePickup=false;
+        if (isHostRole())
+            for (std::map<TransferId,WorldPickup>::const_iterator pickup=worldPickups_.begin();
+                 pickup!=worldPickups_.end();++pickup)
+                if (keyForInvLocalHand(&pickup->second.request.dType)==it->first) { nativePickup=true;break; }
+        if (nativePickup) {
+            Character* actor=resolveEventChar(it->first);
+            if (actor) { drivenChars_.insert(actor);drivenSeen_[actor]=now;canonicalOf_[actor]=it->first; }
+            continue; // native PICKUP owns drive and is excluded from rebuilt AI suspend
+        }
         // Thrown ragdoll: host sim is the pose authority (even for a join-owned
         // PC). Host skips apply (local physics). Join puppets newest host pose
         // onto the local body, including ownHands_, until landing settle.
@@ -277,22 +695,46 @@ void Replicator::applyTargets(GameWorld* gw) {
             if (isHostRole()) continue;
             Driven& d = it->second;
             EntityState out;
-            if (!d.interp.latest(&out, 0, 0, 0)) continue;
-            Character* c = engine::resolve(out);
-            if (!c) {
-                std::map<Key, Character*>::iterator pit = proxyByKey_.find(it->first);
-                if (pit != proxyByKey_.end()) c = pit->second;
-            }
+            if (!d.interp.latest(cfg_, &out, 0, 0, 0)) continue;
+            Character* c = resolveEventChar(it->first);
             if (!c) continue;
+#ifdef KENSHICOOP_NET_DIAG
+            NpcPlacementProbe placement(
+                mintedBodies_.count(c) != 0 && !ownHands_.count(it->first) &&
+                !pinOwned_.count(it->first) && !engine::isLocalPlayerChar(gw,c),
+                c, out, d.interp, cfg_, d.lastSeenMs, d.streamOwner);
+            placement.read("thrown-entry", 0, out.x,out.y,out.z);
+            placement.read("thrown-raw-vis-hk-newest", -1, out.x,out.y,out.z);
+#endif
+#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
+            if (!ownHands_.count(it->first) && !pinOwned_.count(it->first) &&
+                !engine::isLocalPlayerChar(gw,c)) {
+                const u32 hand[5]={out.hType,out.hContainer,out.hContainerSerial,out.hIndex,out.hSerial};
+                nativeEpisode.select(this,gw,readyLoadIdOut_,hand,c,d.interp.source());
+            }
+            nativeEpisode.read(this,gw,readyLoadIdOut_,0,"thrown-raw-vis-hk-newest",c,out,true,d.interp,cfg_,
+                (d.deathLatched?1:0)|(d.koLatched?2:0)|(d.downApplied?4:0)|
+                (d.carriedDown?8:0),true,out.x,out.y,out.z);
+            const int episodeRaw=engine::applyRaw(c,out)?1:0;
+            const int episodeVis=engine::teleportVisual(c,out.x,out.y,out.z,out.heading)?1:0;
+            const int episodeHk=engine::applyHavokPos(c,out.x,out.y,out.z)?1:0;
+            nativeEpisode.read(this,gw,readyLoadIdOut_,1,"thrown-raw-vis-hk-newest",c,out,true,d.interp,cfg_,
+                (d.deathLatched?1:0)|(d.koLatched?2:0)|(d.downApplied?4:0)|
+                (d.carriedDown?8:0),true,out.x,out.y,out.z,-1,episodeRaw,episodeVis,episodeHk);
+#else
             engine::applyRaw(c, out);
             engine::teleportVisual(c, out.x, out.y, out.z, out.heading);
             engine::applyHavokPos(c, out.x, out.y, out.z);
+#endif
+#ifdef KENSHICOOP_NET_DIAG
+            placement.read("thrown-raw-vis-hk-newest", 1, out.x,out.y,out.z);
+#endif
             bool pktDown = coop::bodyIsDown(out.bodyState) ||
                            ((out.bodyState & BODY_DEAD) != 0);
             unsigned short lbs = engine::readBodyState(c);
             // Never force the KO timer on a body we OWN (the Unconscious GUI
             // is that character's medical). Pose-only puppet while thrown.
-            bool own = ownHands_.find(it->first) != ownHands_.end();
+            bool own = ownHands_.count(it->first) || pinOwned_.count(it->first);
             if (!own) {
                 if (pktDown) {
                     if (!coop::bodyIsDown(lbs)) engine::knockDown(c, true);
@@ -359,7 +801,7 @@ void Replicator::applyTargets(GameWorld* gw) {
             d.haveActual = false; d.parked = false; d.fresh = false;
             if (starveHoldMs_ > 0 && d.lastSeenMs != 0 &&
                 (now - d.lastSeenMs) <= cfg_.staleMs + starveHoldMs_ &&
-                d.interp.latest(&out, 0, 0, 0)) {
+                d.interp.latest(cfg_, &out, 0, 0, 0)) {
                 Character* c = engine::resolve(out);
                 if (!c && (spawnSync_ || recruitSync_)) {
                     std::map<Key, Character*>::iterator pit =
@@ -368,6 +810,36 @@ void Replicator::applyTargets(GameWorld* gw) {
                 }
                 if (c) {
                     if (dmgGuard_) engine::addDamageGuard(c);
+#ifdef KENSHICOOP_NET_DIAG
+                    NpcPlacementProbe placement(
+                        !engine::isLocalPlayerChar(gw,c) && proxyByKey_.count(it->first) != 0,
+                        c, out, d.interp, cfg_, d.lastSeenMs, d.streamOwner);
+                    if (placement.read("stale-release",2,out.x,out.y,out.z)) {
+                        std::map<Key,CensusPos>::const_iterator row=censusPos_.find(it->first);
+                        std::map<Key,u32>::const_iterator source=censusSource_.find(it->first);
+                        const u32 author=source!=censusSource_.end()?source->second:OWNER_ID_ALL;
+                        std::map<Key,CensusFix>::const_iterator fix=censusFix_.find(it->first);
+                        float nx=0,ny=0,nz=0;
+                        const bool native=engine::readPos(c,&nx,&ny,&nz);
+                        char line[960];
+                        _snprintf(line,sizeof(line)-1,
+                            "[npc-release-scope] now=%lu key=%u,%u,%u,%u,%u world=%p load=%u localId=%u cellAuth=%d streamOwner=%u row=%d author=%u authorFresh=%d rowAuthority=%u nativeAuthority=%u censusFresh=%d driveDest=%d:%.2f,%.2f,%.2f halted=%d detached=%d censusDest=%d:%.2f,%.2f walkAge=%lu frozen=%d freezeEnabled=%d",
+                            now,it->first.t,it->first.c,it->first.cs,it->first.i,it->first.s,
+                            (void*)gw,readyLoadIdOut_,localId_,cellAuth_?1:0,d.streamOwner,
+                            row!=censusPos_.end()?1:0,author,
+                            npcCensusLedger_.fresh(author,now)?1:0,
+                            row!=censusPos_.end()?authorityFor(gw,row->second.x,row->second.z):OWNER_ID_ALL,
+                            native?authorityFor(gw,nx,nz):OWNER_ID_ALL,
+                            censusRadius_>0 && censusRecvMs_ && now-censusRecvMs_<=5000?1:0,
+                            d.haveDest?1:0,d.dx,d.dy,d.dz,d.walkHalted?1:0,d.detached?1:0,
+                            fix!=censusFix_.end()&&fix->second.haveDest?1:0,
+                            fix!=censusFix_.end()?fix->second.dx:0,
+                            fix!=censusFix_.end()?fix->second.dz:0,
+                            fix!=censusFix_.end()&&fix->second.walkMs?now-fix->second.walkMs:0,
+                            censusFrozen_.count(it->first)?1:0,censusFreezeAi_?1:0);
+                        line[sizeof(line)-1]=0; coop::logLine(line);
+                    }
+#endif
                     if (engine::isLocalPlayerChar(gw, c)) {
                         // Squad-class: full park. drivenChars_ membership also
                         // keeps host-authority suppression off the body.
@@ -455,6 +927,9 @@ void Replicator::applyTargets(GameWorld* gw) {
                     it->first.t, it->first.c, it->first.cs, it->first.i,
                     it->first.s, (void*)c);
                 sb[sizeof(sb) - 1] = '\0'; coop::logLine(sb);
+#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
+                if (nativeEpisode.matches(out)) nativeEpisode.retire();
+#endif
                 proxyByKey_.erase(it->first);
                 spawnReq_.erase(it->first);   // allow a fresh REQ/mint cycle
                 lifeSet(it->first, LIFE_UNKNOWN, "drive-stale");
@@ -605,8 +1080,9 @@ void Replicator::applyTargets(GameWorld* gw) {
         if (dmgGuard_ && !(out.bodyState & BODY_DEAD) && !d.deathLatched &&
             (engine::readBodyState(c) & BODY_DEAD)) {
             if (engine::vetoLocalDeath(c)) {
-                char b[128]; _snprintf(b, sizeof(b) - 1,
-                    "[death] veto hand=%u,%u", out.hIndex, out.hSerial);
+                char b[240]; _snprintf(b, sizeof(b) - 1,
+                    "[death] veto hand=%u,%u wire5=%u,%u,%u,%u,%u",
+                    out.hIndex, out.hSerial, it->first.t, it->first.c, it->first.cs, it->first.i, it->first.s);
                 b[sizeof(b) - 1] = '\0'; coop::logLine(b);
             }
         }
@@ -639,6 +1115,11 @@ void Replicator::applyTargets(GameWorld* gw) {
         //     host locomotion so it still animates. Grounded engine-walk + real
         //     sit/idle poses for NPCs arrive in Stage 5 (AI quiet-in-place).
         bool isSquad = engine::isLocalPlayerChar(gw, c);
+#ifdef KENSHICOOP_NET_DIAG
+        NpcPlacementProbe placement(!isSquad && proxyByKey_.count(it->first) != 0,
+            c, out, d.interp, cfg_, d.lastSeenMs, d.streamOwner);
+        placement.read("drive-entry", 0, out.x, out.y, out.z);
+#endif
 
         // Join-dealt authoritative damage (protocol 45). The guard suppressed our
         // player-squad melee on this driven copy (cosmetic); drain the damage it
@@ -839,6 +1320,41 @@ void Replicator::applyTargets(GameWorld* gw) {
             bool haveFr = engine::readFurniture(c, &lfr);
             int localKind = (haveFr && lfr.valid) ? lfr.kind : 0;
             if (localKind == 3 && !chainSync_) localKind = 0;
+            // A carry-to-bed transfer is authored by the carrier, not by the
+            // passenger's stale pre-drop stream. Complete this one-shot handoff
+            // before either fast-exit or the missing-bit self-heal can eject it.
+            std::map<Key, CarryPlacement>::iterator placement = carryPlacements_.find(keyOf(out));
+            if (placement != carryPlacements_.end() && placement->second.local &&
+                placement->second.released) {
+                CarryPlacement& cp = placement->second;
+                // Only the owner's source-scoped ENTER acknowledgment consumes
+                // a handoff; BODY_IN_BED cannot identify its particular bed.
+                if (localKind != 1) {
+                    carryPlacements_.erase(placement);
+                } else {
+                    bool sameFixture = !cp.pending;
+                    if (cp.pending) {
+                        sameFixture = true;
+                        for (int fi = 0; fi < 5; ++fi)
+                            if (cp.furn[fi] != lfr.furn[fi]) sameFixture = false;
+                    }
+                    if (sameFixture) {
+                        if (!cp.pending) {
+                            PendFurnEnter pe; pe.occ = keyOf(out); pe.kind = 1;
+                            for (int fi = 0; fi < 5; ++fi) {
+                                pe.furn[fi] = lfr.furn[fi]; cp.furn[fi] = lfr.furn[fi];
+                            }
+                            furnPeerPend_.push_back(pe); cp.pending = true;
+                            coop::logLine("[furn] CARRY-BED handoff queued once");
+                        }
+                        if (aiSuspend_) engine::addAiSuspend(c);
+                        d.furnNoSeeTick = 0; d.parked = false; d.haveDest = false;
+                        if (haveActual) { d.haveActual = true; d.lx = ax; d.ly = ay; d.lz = az; }
+                        continue;
+                    }
+                    carryPlacements_.erase(placement);
+                }
+            }
             // Jail put-to-work desync spike (KENSHICOOP_JAIL_PROBE, read-only):
             // the DRIVEN view of a peer-owned captive (the host's copy of the
             // join's jailed PC). streamKind is what the owner reports;
@@ -975,10 +1491,8 @@ void Replicator::applyTargets(GameWorld* gw) {
                            : engine::applyFurniture(gw, c, 0, 3, true))
                         : engine::enterFurnitureNearPos(
                             gw, c, streamKind, out.x, out.y, out.z, FURN_MATCH_DIST);
-                    // Drop the in-progress escape/attack action so the body doesn't
-                    // finish breaking out before the suspend takes hold. endAction is
-                    // SEH-guarded (same call the rest-park path uses).
-                    engine::endAction(c);
+                    // applyFurniture cancels the previous job before native attach.
+                    // Never endAction after entering: that can end the new bed action.
                     char b[160]; _snprintf(b, sizeof(b) - 1,
                         "[furn] HEAL ENTER occ=%u,%u kind=%d ok=%d",
                         out.hIndex, out.hSerial, streamKind, ok ? 1 : 0);
@@ -1119,9 +1633,28 @@ void Replicator::applyTargets(GameWorld* gw) {
             // so co-locate it with the host's down position when it has drifted.
             // Teleport (not walk) - a limp body has no gait to preserve.
             if (haveActual && dist3(ax, ay, az, out.x, out.y, out.z) > 2.0f) {
+#ifdef KENSHICOOP_NET_DIAG
+                placement.read("down-raw-vis-hk-interp", -1, out.x,out.y,out.z);
+#endif
+#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
+                const int episodeDecisions=(d.deathLatched?1:0)|(d.koLatched?2:0)|
+                    (d.downApplied?4:0)|(d.carriedDown?8:0)|(crawling?16:0)|
+                    (coop::bodyIsDown(localBs)?32:0);
+                nativeEpisode.read(this,gw,readyLoadIdOut_,5,"down-raw-vis-hk-interp",c,out,true,d.interp,cfg_,
+                    episodeDecisions,true,out.x,out.y,out.z);
+                const int episodeRaw=engine::applyRaw(c,out)?1:0;
+                const int episodeVis=engine::teleportVisual(c,out.x,out.y,out.z,out.heading)?1:0;
+                const int episodeHk=engine::applyHavokPos(c,out.x,out.y,out.z)?1:0;
+                nativeEpisode.read(this,gw,readyLoadIdOut_,6,"down-raw-vis-hk-interp",c,out,true,d.interp,cfg_,
+                    episodeDecisions,true,out.x,out.y,out.z,-1,episodeRaw,episodeVis,episodeHk);
+#else
                 engine::applyRaw(c, out);
                 engine::teleportVisual(c, out.x, out.y, out.z, out.heading);
                 engine::applyHavokPos(c, out.x, out.y, out.z);
+#endif
+#ifdef KENSHICOOP_NET_DIAG
+                placement.read("down-raw-vis-hk-interp", 1, out.x,out.y,out.z);
+#endif
             }
             d.downApplied = true;
             d.parked = false; d.haveDest = false;
@@ -1138,9 +1671,15 @@ void Replicator::applyTargets(GameWorld* gw) {
             // Carry/ragdoll tore the walk capsule; without restore the nametag
             // (CharMovement) runs and the mesh stays at the last drop.
             engine::restoreMovement(c);
+#ifdef KENSHICOOP_NET_DIAG
+            placement.read("revive-raw-vis-hk-interp", -1, out.x,out.y,out.z);
+#endif
             engine::applyRaw(c, out);
             engine::teleportVisual(c, out.x, out.y, out.z, out.heading);
             engine::applyHavokPos(c, out.x, out.y, out.z);
+#ifdef KENSHICOOP_NET_DIAG
+            placement.read("revive-raw-vis-hk-interp", 1, out.x,out.y,out.z);
+#endif
             d.visFollowMs = now + 4000;
         }
 
@@ -1214,6 +1753,116 @@ void Replicator::applyTargets(GameWorld* gw) {
         // graded bands (leave / walk-converge / logged teleport). Combatants skip the
         // AI-suspend path below (their AI must run to animate), reached only via this
         // early `continue`.
+        // Extend the opt-in npc-pair evidence at the actual dispatch sites. Fixed
+        // storage and hard budgets keep native diagnostics bounded for long runs.
+        static int pairTrace = -1;
+        if (pairTrace < 0) {
+            const char* v = getenv("KENSHICOOP_NPC_PAIR_TRACE");
+            pairTrace = (v && v[0] == '1') ? 1 : 0;
+        }
+        // Keep this iteration's combat eligibility after the disarm branch clears
+        // combatArmed; the opt-out must not read even diagnostic episode state.
+        const bool traceCombatEpisode = pairTrace && !isSquad && d.combatArmed;
+        auto traceNpc = [&](const char* path, int result, bool force) {
+            if (!pairTrace || isSquad) return;
+            if (!proxyByKey_.count(it->first) && !traceCombatEpisode &&
+                !coop::taskIsCombat(out.task)) return;
+            struct Pending { Character* actor; unsigned long tick; };
+            static Pending pending[32] = {};
+            Pending* actorPending = 0;
+            Pending* emptyPending = 0;
+            for (unsigned int n=0; n<32; ++n) {
+                if (pending[n].actor == c) { actorPending=&pending[n]; break; }
+                if (!pending[n].actor && !emptyPending) emptyPending=&pending[n];
+            }
+            const bool snapPost = !strcmp(path,"combat-snap-post");
+            Pending* consumePending = 0;
+            if (snapPost) {
+                // Coalesce repeated snaps without losing an older, unadmitted
+                // next-drive marker, and never rename the snap-post itself.
+                if (!actorPending && emptyPending) {
+                    emptyPending->actor=c; emptyPending->tick=now;
+                }
+            } else if (!force && actorPending && now != actorPending->tick) {
+                path="combat-snap-next-drive"; force=true;
+                consumePending=actorPending;
+            }
+            struct Slot {
+                Character* actor; unsigned long tick; unsigned int count;
+                const char* path; unsigned short task;
+            };
+            static Slot slots[256] = {};
+            static unsigned int total = 0;
+            if (total >= 2048) return;
+            Slot* slot = 0;
+            Slot* empty = 0;
+            for (unsigned int n = 0; n < 256; ++n) {
+                if (slots[n].actor == c && !strcmp(slots[n].path, path)) {
+                    slot = &slots[n]; break;
+                }
+                // Routine paths cannot occupy the 128 operation-only slots.
+                if (!slots[n].actor && !empty && (force || n < 128))
+                    empty = &slots[n];
+            }
+            if (!slot) slot = empty;
+            if (!slot || slot->count >= 24) return;
+            const bool transition = slot->actor && slot->task != out.task;
+            const bool important = force || transition;
+            // Within the unchanged 2048/24 caps, leave the upper half for
+            // operations and task transitions, not endless rest/suspend repeats.
+            if (!important && (total >= 1024 || slot->count >= 12)) return;
+            if (!force && slot->actor && !transition &&
+                now - slot->tick < 1000) return;
+            slot->actor = c; slot->tick = now; slot->path = path;
+            slot->task = out.task; ++slot->count; ++total;
+            if (consumePending) consumePending->actor=0;
+            engine::CombatRead cr = {};
+            engine::DriveProbe pr = {};
+            unsigned int h[5] = {};
+            bool read = engine::readCombat(c, &cr);
+            bool probe = engine::readDriveProbe(c, &pr);
+            ObjectHand localHand;
+            if (engine::charHandOf(c, localHand)) localHand.toObjOrder(h);
+            EntityState newest = {};
+            bool latest = d.interp.latest(cfg_, &newest, 0, 0, 0);
+            char b[1400];
+            _snprintf(b, sizeof(b)-1,
+                "[npc-pair-life] now=%lu sample=%lu age=%lu owner=%u path=%s r=%d key=%u,%u,%u,%u,%u local=%u,%u,%u,%u,%u task=%u raw=%u target=%u,%u,%u,%u,%u read=%d native=%d,%d,%d,%d,%d,%d ntarget=%u,%u,%u,%u,%u armed=%d orders=%u seen=%lu hold=%lu orderAge=%lu snapAge=%lu over=%lu parked=%d applied=%d issued=%u trusted=%d driven=%d suspendAdd=%d poseRead=%d actual=%d pos=%.2f,%.2f,%.2f samplePos=%.2f,%.2f,%.2f latest=%d:%.2f,%.2f,%.2f mv=%.2f,%.2f,%.2f hk=%.2f,%.2f,%.2f seg=%lu speed=%.2f teleport=%d",
+                now, d.interp.lastArrivalMs(), now-d.lastSeenMs, d.streamOwner,
+                path, result, it->first.t,it->first.c,it->first.cs,it->first.i,it->first.s,
+                h[0],h[1],h[2],h[3],h[4],out.task,out.rawTask,
+                out.sType,out.sContainer,out.sContainerSerial,out.sIndex,out.sSerial,
+                read?1:0,cr.inCombat?1:0,cr.modeActive?1:0,cr.underMelee?1:0,
+                cr.ranged?1:0,cr.waiting?1:0,cr.swordState,
+                cr.target[0],cr.target[1],cr.target[2],cr.target[3],cr.target[4],
+                d.combatArmed?1:0,d.combatOrders,d.combatSeenTick,now-d.combatSeenTick,
+                now-d.combatTick,now-d.combatSnapTick,d.combatOverTick,
+                d.parked?1:0,d.taskApplied?1:0,d.issuedTask,d.trusted?1:0,
+                drivenChars_.count(c)?1:0, aiSuspend_ && !strcmp(path,"suspend-add")?1:0,
+                probe?1:0,haveActual?1:0,ax,ay,az,out.x,out.y,out.z,
+                latest?1:0,newest.x,newest.y,newest.z,pr.mvX,pr.mvY,pr.mvZ,
+                pr.hkX,pr.hkY,pr.hkZ,d.interp.lastSegMs(),out.cSpeed,teleportEdge?1:0);
+            b[sizeof(b)-1] = '\0'; coop::logLine(b);
+            // Companion stays small; canonical target comes from the untouched
+            // newest stream, whereas target above is the selected local order.
+            Key opponent; opponent.t=newest.sType; opponent.c=newest.sContainer;
+            opponent.cs=newest.sContainerSerial; opponent.i=newest.sIndex; opponent.s=newest.sSerial;
+            Character* tc = latest && coop::taskIsCombat(newest.task) ? resolveEventChar(opponent) : 0;
+            float tx=0,ty=0,tz=0,px=0,py=0,pz=0,pelvis=0;
+            int idle=-1,crouch=-1,task=-1;
+            bool targetPose=tc && engine::readPose(tc,&tx,&ty,&tz,0);
+            bool nativePose=engine::readPose(c,&px,&py,&pz,0);
+            bool taskRead=engine::readPoseState(c,&pelvis,&idle,&crouch,&task);
+            _snprintf(b,sizeof(b)-1,
+                "[npc-pair-detail] now=%lu sample=%lu path=%s key=%u,%u,%u,%u,%u source=interp newestTask=%u,%u wireTarget=%u,%u,%u,%u,%u opponentPose=%d:%.2f,%.2f,%.2f nativePose=%d:%.2f,%.2f,%.2f delta=%.2f,%.2f,%.2f nativeTask=%d:%d moving=%d haveDest=%d soft=%.2f snap=%.2f big=%.2f convergeMs=%lu disarmMs=%lu",
+                now,d.interp.lastArrivalMs(),path,it->first.t,it->first.c,it->first.cs,it->first.i,it->first.s,
+                newest.task,newest.rawTask,opponent.t,opponent.c,opponent.cs,opponent.i,opponent.s,
+                targetPose?1:0,tx,ty,tz,nativePose?1:0,px,py,pz,
+                px-out.x,py-out.y,pz-out.z,taskRead?1:0,task,pr.curMoving?1:0,
+                d.haveDest?1:0,combatSoftDist_,combatSnapDist_,combatBigSnapDist_,
+                combatConvergeMs_,(unsigned long)COMBAT_DISARM_MS);
+            b[sizeof(b)-1]=0; coop::logLine(b);
+        };
         if (coop::taskIsCombat(out.task)) {
             // The streamed SUBJECT is the target's hand in the PEER's key space.
             // A body this client minted as a proxy lives under a different local
@@ -1257,6 +1906,7 @@ void Replicator::applyTargets(GameWorld* gw) {
             }
             bool hostWaiting = coop::taskIsCombatWait(out.task);
             d.combatSeenTick = now; // feeds the disarm debounce below
+            traceNpc("combat-seen-refresh", 0, false);
             // Do NOT separateIntoMyOwnSquad here. Re-containering the body
             // breaks the streamed hand: resolve() misses, a proxy mints on
             // top of the original, and suppressNpc hides the first copy -
@@ -1329,6 +1979,8 @@ void Replicator::applyTargets(GameWorld* gw) {
                 // wrongTgt driver - a snap back doesn't fix the cause, the local
                 // AI just re-locks the wrong enemy). Throttled by the same re-issue
                 // backoff, so this is not a per-frame clearGoals thrash.
+                traceNpc(wrongLocalTgt ? "order-pre-clear-wrong" :
+                         (breakSeat ? "order-pre-order" : "order-pre-goal"), 0, true);
                 if (wrongLocalTgt) engine::clearGoals(c);
                 int r = engine::applyCombat(c, out, breakSeat);
                 if (breakSeat && r == 2) {
@@ -1352,6 +2004,8 @@ void Replicator::applyTargets(GameWorld* gw) {
                 if (d.combatOrders < 1000000u) ++d.combatOrders;
                 ++combatOrder_;
                 d.combatTgtIdx = out.sIndex; d.combatTgtSer = out.sSerial;
+                traceNpc(breakSeat ? "order-post-order" : "order-post-goal", r, true);
+                if (fr != -2) traceNpc("force-post", fr, true);
                 { char b[192]; _snprintf(b, sizeof(b) - 1,
                     "[combat] order hand=%u,%u tgt=%u,%u localFight=%d r=%d wait=%d n=%u%s%s",
                     out.hIndex, out.hSerial, out.sIndex, out.sSerial,
@@ -1385,7 +2039,7 @@ void Replicator::applyTargets(GameWorld* gw) {
                 // never warp. Same 2-sample estimate the locomotion gate uses.
                 float srcVel = 0.0f;
                 { EntityState nn; float cvx = 0.0f, cvy = 0.0f, cvz = 0.0f;
-                  if (d.interp.latest(&nn, &cvx, &cvy, &cvz))
+                  if (d.interp.latest(cfg_, &nn, &cvx, &cvy, &cvz))
                       srcVel = std::sqrt(cvx * cvx + cvy * cvy + cvz * cvz); }
                 // Convergence-first correction (2026-07-16 smoothness pass). A
                 // correctly-engaged fight owns its footwork up to the churn ceiling
@@ -1426,7 +2080,15 @@ void Replicator::applyTargets(GameWorld* gw) {
                 // fighting 211-306 u away, closing only one 3 s snap at a time.
                 if (trueLeave &&
                     (srcTeleport || (now - d.combatSnapTick) >= COMBAT_SNAP_COOL_MS)) {
-                    engine::applyRaw(c, out);
+                    traceNpc("combat-snap-pre", 0, true);
+#ifdef KENSHICOOP_NET_DIAG
+                    placement.read("combat-raw-interp", -1, out.x,out.y,out.z);
+#endif
+                    bool placed = engine::applyRaw(c, out);
+#ifdef KENSHICOOP_NET_DIAG
+                    placement.read("combat-raw-interp", 1, out.x,out.y,out.z);
+#endif
+                    traceNpc("combat-snap-post", placed?1:0, true);
                     // Whatever the local AI was doing, it decided it at the OLD place:
                     // the goal outlives the teleport and walks the copy straight back,
                     // which is what turned one displacement into a standing one.
@@ -1444,7 +2106,7 @@ void Replicator::applyTargets(GameWorld* gw) {
                         arming ? 1 : 0, hostWaiting ? 1 : 0,
                         d.interp.lastSegMs(), d.combatSnapCount);
                       b[sizeof(b) - 1] = '\0'; coop::logLine(b); }
-                } else if (!correctFight && drift > leaveBand) {
+                } else if (!arming && !correctFight && drift > leaveBand) {
                     // Fast catch-up slide: speed scales with drift (~1 s to close),
                     // clamped so a big gap glides quickly without a teleport. walkTo
                     // floors sub-1 speeds to RUN, so small converges stay a walk.
@@ -1468,7 +2130,15 @@ void Replicator::applyTargets(GameWorld* gw) {
                         float cap = base * 2.5f;
                         if (cap < combatSlideMax_) cap = combatSlideMax_;
                         if (spd > cap) spd = cap;
-                        engine::walkTo(c, out.x, out.y, out.z, spd);
+                        traceNpc("combat-walk-pre", 0, true);
+#ifdef KENSHICOOP_NET_DIAG
+                        placement.read("combat-walk-interp", -1, out.x,out.y,out.z);
+#endif
+                        bool walked = engine::walkTo(c, out.x, out.y, out.z, spd);
+#ifdef KENSHICOOP_NET_DIAG
+                        placement.read("combat-walk-interp", 1, out.x,out.y,out.z);
+#endif
+                        traceNpc("combat-walk-post", walked?1:0, true);
                         ++combatSoftWalk_;
                         if (drift > combatSnapDist_) ++combatSlide_;
                         d.haveDest = true; d.dx = out.x; d.dy = out.y; d.dz = out.z;
@@ -1478,6 +2148,7 @@ void Replicator::applyTargets(GameWorld* gw) {
                     // next genuine drift re-issues a fresh walk (and so a body that
                     // exits combat doesn't inherit a stale combat destination).
                     d.haveDest = false;
+                    traceNpc(correctFight ? "combat-native-footwork" : "combat-converged", 0, false);
                 }
             }
             d.parked = false;
@@ -1506,6 +2177,10 @@ void Replicator::applyTargets(GameWorld* gw) {
         // (clearGoals), re-armed it next batch (another order), and the AI reset
         // wandered it until the snap teleported it - the crowd artifact's second
         // driver, alongside the waiting-stance re-issue loop.
+        // Continued received NONE is not packet loss. Native05's valid-target
+        // attack survived fresh host NONE/raw141 samples for the entire 4 s hold.
+        // Reuse the ordinary task-removal deglitch window once a newer receipt
+        // confirms it; a single NONE followed by silence retains the old allowance.
         // The hold is a bet that the fight is still on, and it costs a body that
         // is driven by nothing at all for as long as it lasts: no order, no
         // converge band, no park. A copy whose local AI picks its own enemy in
@@ -1519,7 +2194,10 @@ void Replicator::applyTargets(GameWorld* gw) {
         if (d.combatArmed) {
             float heldDrift = haveActual
                 ? dist3(ax, ay, az, out.x, out.y, out.z) : 0.0f;
-            if ((now - d.combatSeenTick) < COMBAT_DISARM_MS &&
+            const bool hostCleared = !isSquad && out.task == TASK_NONE &&
+                combatClearConfirmed(now, d.combatSeenTick, d.lastSeenMs,
+                                     TASK_CLEAR_MS);
+            if (!hostCleared && (now - d.combatSeenTick) < COMBAT_DISARM_MS &&
                 heldDrift <= combatBigSnapDist_) {
                 if (isSquad) {
                     engine::applyRaw(c, out);
@@ -1529,6 +2207,7 @@ void Replicator::applyTargets(GameWorld* gw) {
                 if (haveActual) { d.haveActual = true; d.lx = ax; d.ly = ay; d.lz = az; }
                 if (isSquad && heldDrift > 6.0f)
                     logSquadFreeze(c, out, d, "combat-hold", haveActual, ax, ay, az, now, heldDrift);
+                traceNpc("combat-hold-no-suspend", 0, false);
                 continue;
             }
             if (heldDrift > combatBigSnapDist_) {
@@ -1537,10 +2216,12 @@ void Replicator::applyTargets(GameWorld* gw) {
                     out.hIndex, out.hSerial, heldDrift, now - d.combatSeenTick);
                 b[sizeof(b) - 1] = '\0'; coop::logLine(b);
             }
+            traceNpc("combat-disarm-pre-clear", 0, true);
             d.combatArmed = false;
             d.combatOrders = 0;
             d.combatTgtIdx = 0; d.combatTgtSer = 0;
             engine::clearGoals(c); // drop the stale attack goal before re-parking
+            traceNpc("combat-disarm-post-clear", 0, true);
         }
 
         // ---- Carried-body sync (protocol 18): carrier self-heal ----------------
@@ -1568,7 +2249,10 @@ void Replicator::applyTargets(GameWorld* gw) {
                 // matched and the heal below re-applied a carry that was already
                 // correct - session 19:54 logs a successful HEAL PICKUP every
                 // 1.5 s for the whole time a body was carried.
-                unsigned int wantI = out.sIndex, wantS = out.sSerial;
+                unsigned int want[5] = { out.sType, out.sContainer, out.sContainerSerial,
+                                         out.sIndex, out.sSerial };
+                const bool carryReleased = d.carryReleaseOwner == d.streamOwner &&
+                    !memcmp(d.carryReleasedBody, want, sizeof(want));
                 {
                     Key sk0; sk0.t = out.sType; sk0.c = out.sContainer;
                     sk0.cs = out.sContainerSerial; sk0.i = out.sIndex;
@@ -1576,19 +2260,19 @@ void Replicator::applyTargets(GameWorld* gw) {
                     Character* sc0 = resolveEventChar(sk0);
                     ObjectHand lh0;
                     if (sc0 && engine::charHandOf(sc0, lh0)) {
-                        wantI = lh0.index; wantS = lh0.serial;
+                        lh0.toObjOrder(want);
                     }
                 }
-                bool carryingRight = haveCr && lcr.carrying &&
-                                     lcr.carried[3] == wantI &&
-                                     lcr.carried[4] == wantS;
+                bool carryingRight = haveCr && lcr.valid && lcr.carrying;
+                for (int ci = 0; ci < 5 && carryingRight; ++ci)
+                    if (lcr.carried[ci] != want[ci]) carryingRight = false;
                 if (haveCr && lcr.carrying) {
                     d.hadCarry = true;
                     for (int ci = 0; ci < 5; ++ci) d.lastCarried[ci] = lcr.carried[ci];
                 } else {
                     d.hadCarry = false;
                 }
-                if (haveCr && !carryingRight &&
+                if (haveCr && !carryingRight && !carryReleased &&
                     (now - d.carryHealTick) >= CARRY_HEAL_MS) {
                     d.carryHealTick = now;
                     unsigned int ch[5] = { out.sType, out.sContainer,
@@ -1631,14 +2315,26 @@ void Replicator::applyTargets(GameWorld* gw) {
                         float drift = dist3(ax, ay, az, out.x, out.y, out.z);
                         if (drift > COMBAT_SNAP_DIST &&
                             (now - d.combatSnapTick) >= COMBAT_SNAP_COOL_MS) {
+#ifdef KENSHICOOP_NET_DIAG
+                            placement.read("carry-raw-interp", -1, out.x,out.y,out.z);
+#endif
                             engine::applyRaw(c, out);
+#ifdef KENSHICOOP_NET_DIAG
+                            placement.read("carry-raw-interp", 1, out.x,out.y,out.z);
+#endif
                             d.combatSnapTick = now;
                             { char b[128]; _snprintf(b, sizeof(b) - 1,
                                 "[carry] npc snap hand=%u,%u drift=%.1f",
                                 out.hIndex, out.hSerial, drift);
                               b[sizeof(b) - 1] = '\0'; coop::logLine(b); }
                         } else if (drift > COMBAT_SOFT_DIST) {
+#ifdef KENSHICOOP_NET_DIAG
+                            placement.read("carry-walk-interp", -1, out.x,out.y,out.z);
+#endif
                             engine::walkTo(c, out.x, out.y, out.z, 0.0f);
+#ifdef KENSHICOOP_NET_DIAG
+                            placement.read("carry-walk-interp", 1, out.x,out.y,out.z);
+#endif
                         }
                     }
                     d.parked = false; d.haveDest = false;
@@ -1656,16 +2352,23 @@ void Replicator::applyTargets(GameWorld* gw) {
                         d.carryNoSeeTick = 0;
                         unsigned int ch[5];
                         for (int ci = 0; ci < 5; ++ci) ch[ci] = lcr.carried[ci];
+                        Key pk; pk.t = ch[0]; pk.c = ch[1]; pk.cs = ch[2];
+                        pk.i = ch[3]; pk.s = ch[4];
+                        Character* who = engine::resolveCharByHand(
+                            ch[3], ch[4], ch[0], ch[1], ch[2]);
                         bool ok = engine::applyDrop(c, true);
                         char b[144]; _snprintf(b, sizeof(b) - 1,
                             "[carry] HEAL DROP carrier=%u,%u ok=%d",
                             out.hIndex, out.hSerial, ok ? 1 : 0);
                         b[sizeof(b) - 1] = '\0'; coop::logLine(b);
-                        Key pk; pk.t = ch[0]; pk.c = ch[1]; pk.cs = ch[2];
-                        pk.i = ch[3]; pk.s = ch[4];
-                        Character* who = engine::resolveCharByHand(
-                            ch[3], ch[4], ch[0], ch[1], ch[2]);
-                        settleDroppedBody(pk, who, false, 0, 0, 0, 0, "heal");
+                        const Key& wirePassenger = ownedWireKey(pk);
+                        if (&wirePassenger != &pk) pk = wirePassenger;
+                        else if (who) {
+                            std::map<Character*, Key>::const_iterator canonical =
+                                canonicalOf_.find(who);
+                            if (canonical != canonicalOf_.end()) pk = canonical->second;
+                        }
+                        settleDroppedBody(gw, pk, who, false, 0, 0, 0, 0, "heal");
                         beginThrown(pk);
                     }
                 } else {
@@ -1684,8 +2387,28 @@ void Replicator::applyTargets(GameWorld* gw) {
         // divergence) rather than replicate animation data. Logged, not acted on.
         if (!isSquad) {
             int localKey = engine::readTaskKey(c);
+            if (auditRows_ && (d.poseObserveTick == 0 || now - d.poseObserveTick >= 500)) {
+                d.poseObserveTick = now;
+                engine::logPoseObservation("DRIVE", out, c);
+            }
             ++gateSamples_;
             bool agree = (localKey == (int)out.rawTask);
+            if (agree && out.task != TASK_NONE && !coop::taskIsCarry(out.task) &&
+                !coop::taskIsCombat(out.task)) {
+                Key sk; sk.t = out.sType; sk.c = out.sContainer;
+                sk.cs = out.sContainerSerial; sk.i = out.sIndex; sk.s = out.sSerial;
+                unsigned int subject[5] = { sk.t, sk.c, sk.cs, sk.i, sk.s };
+                if (engine::isBuildSiteTask((int)out.task))
+                    localHandForBuildKey(sk, subject);
+                else
+                    agree = localHandForPoseFixtureKey(sk,d.streamOwner,subject)>=0;
+                ObjectHand localSubject;
+                agree = agree && engine::readTaskSubject(c, localSubject) &&
+                        localSubject.type == subject[0] &&
+                        localSubject.container == subject[1] &&
+                        localSubject.containerSerial == subject[2] &&
+                        localSubject.index == subject[3] && localSubject.serial == subject[4];
+            }
             if (agree) ++gateAgree_;
             if (!agree && (now - gateLogTick_) > 2000) {
                 gateLogTick_ = now;
@@ -1769,7 +2492,7 @@ void Replicator::applyTargets(GameWorld* gw) {
         // far the body trails the true host position.
         EntityState newest;
         float vx = 0.0f, vy = 0.0f, vz = 0.0f;
-        bool haveNewest = d.interp.latest(&newest, &vx, &vy, &vz);
+        bool haveNewest = d.interp.latest(cfg_, &newest, &vx, &vy, &vz);
         float gapNewest = (haveActual && haveNewest)
                               ? dist3(ax, ay, az, newest.x, newest.y, newest.z) : 0.0f;
 
@@ -1804,12 +2527,11 @@ void Replicator::applyTargets(GameWorld* gw) {
         // walk-hold and the lead point both scale with it, so a sparsely
         // sampled walker neither flips to rest between samples nor reaches
         // its lead point and idles waiting for the next one. Cadence = the
-        // LARGER of the newest segment and the smoothed inter-arrival EMA:
-        // the newest segment alone reads ~50 ms whenever the 1 Hz census
-        // rebuild reshuffles the rotation and a hand lands two slices in a
-        // row (run 105155: mid bodies misclassified as near-tier, dragging
-        // their sparse-stream rendering into the near gates).
-        unsigned long segMs = d.interp.lastSegMs();
+        // LARGER of the largest retained capture gap and the interval EMA.
+        // A 100 Hz sender emits short mid-slice bursts between rotation gaps;
+        // neither the last short segment nor its packet-weighted EMA captures
+        // that drought. Eviction removes this history on dense promotion.
+        unsigned long segMs = d.interp.maxSegMs();
         {
             unsigned long avgMs = (unsigned long)d.interp.avgInterval();
             if (avgMs > segMs) segMs = avgMs;
@@ -1818,6 +2540,76 @@ void Replicator::applyTargets(GameWorld* gw) {
         if (segMs * 5 > moveHold) moveHold = segMs * 5; // survive sample droughts
         if (moveHold > 5000) moveHold = 5000;
         float vlen = std::sqrt(vx * vx + vy * vy + vz * vz);
+#ifdef KENSHICOOP_NET_DIAG
+        TurnProbe* turn = 0;
+        if (isSquad && haveNewest) {
+            unsigned int slot = 0;
+            for (unsigned int ti = 0; ti < sizeof(turns) / sizeof(turns[0]); ++ti) {
+                if (turns[ti].used &&
+                    turns[ti].key.t == it->first.t &&
+                    turns[ti].key.c == it->first.c &&
+                    turns[ti].key.cs == it->first.cs &&
+                    turns[ti].key.i == it->first.i &&
+                    turns[ti].key.s == it->first.s) {
+                    slot = ti; break;
+                }
+                if (!turns[ti].used ||
+                    (turns[slot].used && (now - turns[ti].seenMs) >
+                                         (now - turns[slot].seenMs))) slot = ti;
+            }
+            turn = &turns[slot];
+            if (!turn->used ||
+                turn->key.t != it->first.t || turn->key.c != it->first.c ||
+                turn->key.cs != it->first.cs || turn->key.i != it->first.i ||
+                turn->key.s != it->first.s) {
+                memset(turn, 0, sizeof(*turn));
+                turn->key = it->first;
+                turn->used = true;
+            }
+            turn->seenMs = now;
+            // lastArrivalMs is currently the mapped sender stamp in push(), not
+            // the packet's receipt time. Compare it only to detect a NEW segment.
+            unsigned long stamp = d.interp.lastArrivalMs();
+            if (stamp != turn->sourceStamp) {
+                float mlen = std::sqrt(newest.cMotionX * newest.cMotionX +
+                                       newest.cMotionY * newest.cMotionY +
+                                       newest.cMotionZ * newest.cMotionZ);
+                float oldMlen = std::sqrt(turn->mx * turn->mx + turn->my * turn->my +
+                                          turn->mz * turn->mz);
+                float oldVlen = std::sqrt(turn->vx * turn->vx + turn->vy * turn->vy +
+                                          turn->vz * turn->vz);
+                float motionDot = newest.cMotionX * turn->mx +
+                                  newest.cMotionY * turn->my +
+                                  newest.cMotionZ * turn->mz;
+                float velocityDot = vx * turn->vx + vy * turn->vy + vz * turn->vz;
+                bool reversed = (mlen > 0.1f && oldMlen > 0.1f &&
+                                 motionDot < -0.5f * mlen * oldMlen) ||
+                                (vlen > 8.0f && oldVlen > 8.0f &&
+                                 velocityDot < -0.5f * vlen * oldVlen);
+                if (reversed && newest.cSpeed > 8.0f &&
+                    turn->directionMs != 0 && (now - turn->directionMs) < 1000 &&
+                    (turn->turnMs == 0 || (now - turn->turnMs) >= 1500)) {
+                    turn->turnMs = now;
+                    turn->nextLogMs = now;
+                    turn->linesLeft = 6; // at most 600 ms / reversal
+                    turn->priorMx = turn->mx;
+                    turn->priorMy = turn->my;
+                    turn->priorMz = turn->mz;
+                }
+                if (mlen > 0.1f) {
+                    turn->mx = newest.cMotionX;
+                    turn->my = newest.cMotionY;
+                    turn->mz = newest.cMotionZ;
+                    turn->directionMs = now;
+                }
+                if (vlen > 8.0f) {
+                    turn->vx = vx; turn->vy = vy; turn->vz = vz;
+                    turn->directionMs = now;
+                }
+                turn->sourceStamp = stamp;
+            }
+        }
+#endif
         if (vlen > d.velPeak) d.velPeak = vlen;
         else                  d.velPeak *= 0.99f; // ~1 s half-life at 75 fps
         if (haveNewest && vlen > NPC_MOVE_VEL) d.moveSeenMs = now;
@@ -1911,7 +2703,11 @@ void Replicator::applyTargets(GameWorld* gw) {
         // trailed farther). Movers stay driven - the anti-zombie fix - and
         // the release also skips the AI suspend below, so the local AI can
         // idle the body naturally between host movements.
-            if (!isSquad && midTier && !npcMoving) {
+        // Sparse cadence is not a native release: held intents must first reach
+        // applyRest's sustained-NONE debounce.
+            if (!isSquad && midTier && !npcMoving &&
+                (out.task == TASK_NONE || coop::taskIsCarry(out.task) || coop::taskIsCombat(out.task)) &&
+                !d.taskApplied && d.issuedTask == TASK_NONE) {
                 drivenChars_.erase(c);
                 drivenSeen_.erase(c); // wide pass may census-park it again
                 d.parked = false; d.haveDest = false;
@@ -1919,6 +2715,7 @@ void Replicator::applyTargets(GameWorld* gw) {
                 if (haveActual) { d.haveActual = true; d.lx = ax; d.ly = ay; d.lz = az; }
                 lifeSet(it->first, LIFE_PARKED, "mid-rest");
                 debugMark(c, 2, lifeName(LIFE_PARKED));
+                traceNpc("mid-rest-release-no-suspend", 0, traceCombatEpisode);
                 continue;
             }
 
@@ -1962,6 +2759,7 @@ void Replicator::applyTargets(GameWorld* gw) {
         // own), so this never quiets a locally-controlled character; the set is
         // rebuilt every tick, so it self-clears the instant ownership flips back.
         if (aiSuspend_) engine::addAiSuspend(c);
+        traceNpc(aiSuspend_ ? "suspend-add" : "drive-no-suspend", 0, traceCombatEpisode);
 
         // Re-arm rest-pose reproduction whenever the body is genuinely moving, so
         // the next time it stops we re-evaluate the host's (possibly new) task.
@@ -1977,7 +2775,13 @@ void Replicator::applyTargets(GameWorld* gw) {
             if (!isSquad && haveNewest &&
                 (d.taskApplied || d.issuedTask != TASK_NONE)) {
                 float spd = (out.cSpeed > 1.0f) ? out.cSpeed : 12.0f;
+#ifdef KENSHICOOP_NET_DIAG
+                placement.read("seat-break-walk-newest", -1, newest.x,newest.y,newest.z);
+#endif
                 engine::walkTo(c, newest.x, newest.y, newest.z, spd);
+#ifdef KENSHICOOP_NET_DIAG
+                placement.read("seat-break-walk-newest", 1, newest.x,newest.y,newest.z);
+#endif
                 d.haveDest = true; d.dx = newest.x; d.dy = newest.y; d.dz = newest.z;
                 char b[112]; _snprintf(b, sizeof(b) - 1,
                     "[interp] seat-break hand=%u,%u task=%u",
@@ -2047,7 +2851,13 @@ void Replicator::applyTargets(GameWorld* gw) {
         if (genuinelyMoving && haveActual && gapNewest > snapGate && snapOk) {
             // Fell behind / source warped: hard-snap to the true position
             // (no-halt teleport keeps the clip phase advancing).
+#ifdef KENSHICOOP_NET_DIAG
+            placement.read("snap-raw-newest", -1, newest.x,newest.y,newest.z);
+#endif
             engine::applyRaw(c, newest);
+#ifdef KENSHICOOP_NET_DIAG
+            placement.read("snap-raw-newest", 1, newest.x,newest.y,newest.z);
+#endif
             if (isSquad) {
                 if (!engine::hasPhysicsBody(c)) engine::restoreMovement(c);
                 engine::teleportVisual(c, newest.x, newest.y, newest.z, newest.heading);
@@ -2120,7 +2930,13 @@ void Replicator::applyTargets(GameWorld* gw) {
             // reconciliation teleports, which cost gap 0.25 -> 2.22 u and failed
             // the smoothness gate (run 20260805_164254). A body the local AI is
             // suspended on does not consume a desired motion.
+#ifdef KENSHICOOP_NET_DIAG
+            placement.read("crawl-raw-interp", -1, out.x,out.y,out.z);
+#endif
             engine::applyRaw(c, out);
+#ifdef KENSHICOOP_NET_DIAG
+            placement.read("crawl-raw-interp", 1, out.x,out.y,out.z);
+#endif
             // 3. The MOTION, mirrored at BOTH layers, because they answer to
             // different consumers. applyMotion's CharMovement fields drive an
             // upright copy's walk/run selection; a crawler's clip instead advances
@@ -2169,12 +2985,33 @@ void Replicator::applyTargets(GameWorld* gw) {
             // builds speed (zeroFrac 0.388 -> 0.474 on leader_move). Waiting for a
             // metre of target movement is the hysteresis.
             bool sourceMoving = vlen > NPC_MOVE_VEL;
+#ifdef KENSHICOOP_NET_DIAG
+            static unsigned long turnWindowMs = 0;
+            static unsigned int turnWindowLines = 0;
+            if ((now - turnWindowMs) >= 1000) {
+                turnWindowMs = now;
+                turnWindowLines = 0;
+            }
+            bool turnLog = turn && turn->linesLeft != 0 &&
+                           (now - turn->turnMs) <= 600 &&
+                           now >= turn->nextLogMs && turnWindowLines < 8;
+            engine::DriveProbe turnBefore;
+            bool turnPreOk = turnLog && engine::readDriveProbe(c, &turnBefore);
+            float turnPreH = 0.0f;
+            if (turnLog) engine::readPose(c, 0, 0, 0, &turnPreH);
+#endif
             if (moved > REISSUE_DIST) {
                 float spd = out.cSpeed + gapNewest * catchupK_;
                 float base = (out.cSpeed > 1.0f) ? out.cSpeed : 12.0f;
                 float cap = base * 2.5f;
                 if (spd > cap) spd = cap;
+#ifdef KENSHICOOP_NET_DIAG
+                placement.read("walk-lead-newest", -1, tx,ty,tz);
+#endif
                 engine::walkTo(c, tx, ty, tz, spd);
+#ifdef KENSHICOOP_NET_DIAG
+                placement.read("walk-lead-newest", 1, tx,ty,tz);
+#endif
                 if (isSquad) ++walkReissueSquad_;
                 else         ++walkReissueNpc_;
                 d.haveDest = true; d.dx = tx; d.dy = ty; d.dz = tz;
@@ -2233,7 +3070,9 @@ void Replicator::applyTargets(GameWorld* gw) {
                 // above for clip/pathing. applyPhysMotion feeds Havok velocity
                 // so the mesh is not a frozen run-pose slide.
                 if (!engine::hasPhysicsBody(c)) engine::restoreMovement(c);
-                engine::applyRaw(c, out);
+                traceNpc("drive-raw-pre", 0, false);
+                bool placed = engine::applyRaw(c, out);
+                traceNpc("drive-raw-post", placed?1:0, false);
                 if (d.visFollowMs != 0 && now < d.visFollowMs) {
                     engine::teleportVisual(c, out.x, out.y, out.z, out.heading);
                     engine::applyHavokPos(c, out.x, out.y, out.z);
@@ -2243,6 +3082,53 @@ void Replicator::applyTargets(GameWorld* gw) {
                 engine::applyPhysMotion(c, out.cMotionX, out.cMotionY, out.cMotionZ,
                                         out.cSpeed);
             }
+#ifdef KENSHICOOP_NET_DIAG
+            if (turnLog) {
+                engine::DriveProbe turnAfter;
+                bool postOk = engine::readDriveProbe(c, &turnAfter);
+                float postX = 0.0f, postY = 0.0f, postZ = 0.0f, postH = 0.0f;
+                bool poseOk = engine::readPose(c, &postX, &postY, &postZ, &postH);
+                char b[640];
+                _snprintf(b, sizeof(b) - 1,
+                    "[drive] turn hand=%u,%u dt=%lu mode=%d delay=%lu age=%lu "
+                    "reissue=%d halted=%d vis=%d raw=%.1f,%.1f,%.1f/%.2f "
+                    "latest=%.1f,%.1f,%.1f/%.2f srcV=%.1f,%.1f,%.1f "
+                    "mot=%.2f,%.2f,%.2f prior=%.2f,%.2f,%.2f "
+                    "pre=%d:%.1f,%.1f,%.1f/%.2f hk=%d:%.1f,%.1f,%.1f "
+                    "post=%d:%.1f,%.1f,%.1f/%.2f hk=%d:%.1f,%.1f,%.1f "
+                    "hkvel=%.1f,%.1f,%.1f moving=%d",
+                    out.hIndex, out.hSerial, now - turn->turnMs,
+                    d.interp.lastMode(), d.interp.lastDelayMs(),
+                    now - d.interp.lastArrivalMs(),
+                    moved > REISSUE_DIST ? 1 : 0, d.walkHalted ? 1 : 0,
+                    (d.visFollowMs != 0 && now < d.visFollowMs) ? 1 : 0,
+                    out.x, out.y, out.z, out.heading,
+                    newest.x, newest.y, newest.z, newest.heading,
+                    vx, vy, vz, out.cMotionX, out.cMotionY, out.cMotionZ,
+                    turn->priorMx, turn->priorMy, turn->priorMz,
+                    turnPreOk ? 1 : 0,
+                    turnPreOk ? turnBefore.mvX : ax,
+                    turnPreOk ? turnBefore.mvY : ay,
+                    turnPreOk ? turnBefore.mvZ : az, turnPreH,
+                    turnPreOk && turnBefore.haveHk ? 1 : 0,
+                    turnPreOk && turnBefore.haveHk ? turnBefore.hkX * 10.0f : 0.0f,
+                    turnPreOk && turnBefore.haveHk ? turnBefore.hkY * 10.0f : 0.0f,
+                    turnPreOk && turnBefore.haveHk ? turnBefore.hkZ * 10.0f : 0.0f,
+                    poseOk ? 1 : 0, postX, postY, postZ, postH,
+                    postOk && turnAfter.haveHk ? 1 : 0,
+                    postOk && turnAfter.haveHk ? turnAfter.hkX * 10.0f : 0.0f,
+                    postOk && turnAfter.haveHk ? turnAfter.hkY * 10.0f : 0.0f,
+                    postOk && turnAfter.haveHk ? turnAfter.hkZ * 10.0f : 0.0f,
+                    postOk && turnAfter.haveHk ? turnAfter.hkVelX * 10.0f : 0.0f,
+                    postOk && turnAfter.haveHk ? turnAfter.hkVelY * 10.0f : 0.0f,
+                    postOk && turnAfter.haveHk ? turnAfter.hkVelZ * 10.0f : 0.0f,
+                    postOk && turnAfter.curMoving ? 1 : 0);
+                b[sizeof(b) - 1] = '\0'; coop::logLine(b);
+                ++turnWindowLines;
+                --turn->linesLeft;
+                turn->nextLogMs = now + 100;
+            }
+#endif
             if (isSquad && haveActual) {
                 float step = d.haveActual ? dist3(ax, ay, az, d.lx, d.ly, d.lz) : 1.0f;
                 if (step < 0.25f && gapNewest > 6.0f)
@@ -2260,7 +3146,9 @@ void Replicator::applyTargets(GameWorld* gw) {
             // Stamp the rest-entry edge before applyRest, so a march frame in the
             // engine's post-endAction settle can be told apart from a later relapse.
             if (d.walkBranchPrev || d.restEnterMs == 0) d.restEnterMs = now;
-            applyRest(c, d, out, haveActual, ax, ay, az, now, isSquad);
+            traceNpc("rest-apply-pre", 0, traceCombatEpisode);
+            applyRest(gw, c, d, out, haveActual, ax, ay, az, now, isSquad);
+            traceNpc("rest-apply-post", 0, traceCombatEpisode);
             d.haveDest = false;
         }
         // A crawler that STOPS must stop reporting motion, or the clip keeps
@@ -2542,7 +3430,17 @@ void Replicator::ageOutStaleTargets(unsigned long now) {
     for (std::map<Key, Driven>::iterator it = targets_.begin(); it != targets_.end(); ) {
         Driven& d = it->second;
         bool stale   = (d.lastSeenMs == 0) || (now - d.lastSeenMs > TARGET_STALE_MS);
-        bool latched = d.deathLatched || d.koLatched;
+        // A successful census/mint correction can precede any real entity
+        // sample. Keep that binding's empty inclusive floor until a newer
+        // sample arrives or its source retires; it is not a fabricated stream.
+        bool latched = d.deathLatched || d.koLatched ||
+            (d.interp.empty() && d.interp.source().valid());
+#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
+        if (stale && !latched && nativeEpisode.active) {
+            const u32 key[5]={it->first.t,it->first.c,it->first.cs,it->first.i,it->first.s};
+            if (!memcmp(key,nativeEpisode.key,sizeof(key))) nativeEpisode.retire();
+        }
+#endif
         if (stale && !latched) targets_.erase(it++);
         else ++it;
     }
@@ -2555,6 +3453,9 @@ void Replicator::ageOutStaleTargets(unsigned long now) {
 }
 
 void Replicator::sweepCarries(GameWorld* gw) {
+#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
+    nativeEpisode.retire(); // real peer/scope teardown, not LANDING completion
+#endif
     thrown_.clear();
     if (!carrySync_ && !furnSync_) return;
     // The departed peer's stream will never author its drop/exit edges, so any
@@ -2569,6 +3470,9 @@ void Replicator::sweepCarries(GameWorld* gw) {
         const Key& k = it->first;
         if (ownHands_.find(k) != ownHands_.end()) continue;
         Character* c = engine::resolveCharByHand(k.i, k.s, k.t, k.c, k.cs);
+        unsigned int pickupActor[5];
+        if (c && engine::readObjectHand(reinterpret_cast<RootObject*>(c),pickupActor) &&
+            engine::environmentPickupActorPending(pickupActor)) continue;
         Driven& d = it->second;
         if (carrySync_) {
             unsigned int ch[5] = { 0, 0, 0, 0, 0 };
@@ -2615,7 +3519,7 @@ void Replicator::sweepCarries(GameWorld* gw) {
     for (unsigned int pi = 0; pi < passengers.size(); ++pi) {
         const Key& pk = passengers[pi];
         Character* who = engine::resolveCharByHand(pk.i, pk.s, pk.t, pk.c, pk.cs);
-        settleDroppedBody(pk, who, false, 0, 0, 0, 0, "sweep");
+        settleDroppedBody(gw, pk, who, false, 0, 0, 0, 0, "sweep");
     }
     // Owned / still-local passengers whose carrier Character* never resolved:
     // still flagged beingCarried, but no living body is carrying them.
@@ -2645,32 +3549,39 @@ void Replicator::sweepCarries(GameWorld* gw) {
             }
             if (held) continue;
             Key pk; pk.i = h[0]; pk.s = h[1]; pk.t = h[2]; pk.c = h[3]; pk.cs = h[4];
-            settleDroppedBody(pk, pcs[i], false, 0, 0, 0, 0, "sweep-orphan");
+            settleDroppedBody(gw, pk, pcs[i], false, 0, 0, 0, 0, "sweep-orphan");
         }
     }
 }
 
-void Replicator::applyRest(Character* c, Driven& d, const EntityState& out,
+void Replicator::applyRest(GameWorld* gw, Character* c, Driven& d, const EntityState& out,
                            bool haveActual, float ax, float ay, float az,
                            unsigned long now, bool isSquad) {
-    // Re-arm only when the host adopts a genuinely NEW non-NONE rest pose (stood up
-    // then sat somewhere else). Crucially we IGNORE transient host->NONE frames: the
-    // host capture intermittently reads currentAction==NONE for an otherwise-seated
-    // NPC (transition frames), and re-arming on those tore the committed sit back
-    // down to a standing park every few frames -> the body oscillated sit/stand and
-    // mostly rendered standing. Holding through NONE keeps the seated pose sticky;
-    // genuine stand-up is caught by the movement re-arm in applyTargets.
+#ifdef KENSHICOOP_NET_DIAG
+    NpcPlacementProbe placement(!isSquad && proxyByKey_.count(keyOf(out)) != 0,
+        c, out, d.interp, cfg_, d.lastSeenMs, d.streamOwner);
+#endif
+    // A pose intent is (author, task, full subject hand). An authority handoff
+    // can reuse the same remote hand for a different native fixture.
+    // Task changes can also occur without a walking edge.
+    // Ignore transient NONE until the sustained-clear detector below fires.
     // Carried-body sync (protocol 18): TASK_CARRY_BODY is a SYNTHETIC marker
     // (the carry self-heal in applyTargets owns it), not an engine task - never
     // inject it as a pose. A stationary carrier just parks like a task-less body
     // (the engine's own carry attach keeps the shoulder animation running).
     bool syntheticCarry = coop::taskIsCarry(out.task);
-    if (!syntheticCarry && out.task != TASK_NONE && out.task != d.issuedTask) {
+    Key poseSubject; poseSubject.t = out.sType; poseSubject.c = out.sContainer;
+    poseSubject.cs = out.sContainerSerial; poseSubject.i = out.sIndex; poseSubject.s = out.sSerial;
+    if (!syntheticCarry && out.task != TASK_NONE &&
+        (d.streamOwner != d.issuedPoseOwner || out.task != d.issuedTask || !(poseSubject == d.issuedPoseSubject))) {
         { char b[96]; _snprintf(b, sizeof(b) - 1,
             "[pose] rest re-arm task %u -> %u", (unsigned)d.issuedTask,
             (unsigned)out.task); b[sizeof(b) - 1] = '\0'; coop::logLine(b); }
         d.taskApplied = false; d.taskBad = false; d.taskRetries = 0;
         d.issuedTask = out.task;
+        d.issuedPoseSubject = poseSubject;
+        d.issuedPoseOwner = d.streamOwner;
+        d.fixtureXlateLogged = false;
     }
     // Debounced task-clear (job removal). The re-arm above deliberately IGNORES
     // host->NONE frames so a transient capture blip can't tear down a committed sit/
@@ -2688,6 +3599,10 @@ void Replicator::applyRest(Character* c, Driven& d, const EntityState& out,
             { char b[112]; _snprintf(b, sizeof(b) - 1,
                 "[pose] task-clear hand=%u,%u was=%u", out.hIndex, out.hSerial,
                 (unsigned)d.issuedTask); b[sizeof(b) - 1] = '\0'; coop::logLine(b); }
+            // clearAllAIGoals does not remove a player-rank pose order. Flush
+            // it once at the current authoritative position before idle-parking.
+            engine::orderMoveTo(c, out.x, out.y, out.z);
+            d.parked = false;
             d.taskApplied = false; d.taskBad = false; d.taskRetries = 0;
             d.issuedTask = TASK_NONE; d.taskNoneTick = 0;
         }
@@ -2721,8 +3636,14 @@ void Replicator::applyRest(Character* c, Driven& d, const EntityState& out,
         // (default-on) already quiets the town-AI re-tasker for them.
         bool chained = (out.bodyState & BODY_CHAINED) != 0;
         if (!d.detached && !noDetach_ && !isSquad && !chained) {
-            d.detached = engine::detachFromTownAI(c);
+#ifdef KENSHICOOP_NET_DIAG
+            placement.read("rest-detach", -1, out.x,out.y,out.z);
+#endif
+            d.detached = engine::detachFromTownAI(gw,c);
             if (d.detached) ++detachUses_;
+#ifdef KENSHICOOP_NET_DIAG
+            placement.read("rest-detach", 1, out.x,out.y,out.z);
+#endif
         }
         // A construction site arrives in the PLACER's key space (its runtime hand
         // differs per client - see buildKeyForLocalHand). Map it to the hand that
@@ -2745,22 +3666,17 @@ void Replicator::applyRest(Character* c, Driven& d, const EntityState& out,
                 siteUnresolved = true;
             }
         } else {
-            // A MINE is a runtime object too, for a different reason: each
-            // client instantiates its own building for a terrain resource node,
-            // so the miner's subject hand means nothing here (applyTaskOrder
-            // returned 1 and latched taskBad - the body parked with no mining
-            // animation, which is the reported bug). Translate through the
-            // protocol-55 pairing when we have one.
-            //
-            // Unlike the build-site branch this NEVER latches "unresolved":
-            // only container/machine fixtures are announced, so a seat or bed
-            // subject is simply absent from the map and must keep going with
-            // its save-stable hand, exactly as before.
+            // Pose descriptors are author-scoped. Never resolve an unpaired
+            // runtime subject through a colliding raw hand from another process.
             Key sk; sk.t = out.sType; sk.c = out.sContainer;
             sk.cs = out.sContainerSerial; sk.i = out.sIndex; sk.s = out.sSerial;
             unsigned int lh[5];
-            if (localHandForFixtureKey(sk, lh) &&
-                (lh[3] != out.sIndex || lh[4] != out.sSerial)) {
+            const int pairing=localHandForPoseFixtureKey(sk,d.streamOwner,lh);
+            if (pairing<0) siteUnresolved=true;
+            if (pairing>0 &&
+                (lh[0] != out.sType || lh[1] != out.sContainer ||
+                 lh[2] != out.sContainerSerial || lh[3] != out.sIndex ||
+                 lh[4] != out.sSerial)) {
                 xlated = out;
                 xlated.sType = lh[0]; xlated.sContainer = lh[1];
                 xlated.sContainerSerial = lh[2];
@@ -2794,7 +3710,13 @@ void Replicator::applyRest(Character* c, Driven& d, const EntityState& out,
                 d.taskBad ? 1 : 0);
             b[sizeof(b) - 1] = '\0'; coop::logLine(b);
         } else {
+#ifdef KENSHICOOP_NET_DIAG
+            placement.read("rest-order-submit", -1, out.x,out.y,out.z, true);
+#endif
             int r = engine::applyTaskOrder(c, *posed);
+#ifdef KENSHICOOP_NET_DIAG
+            placement.read("rest-order-submit", 1, out.x,out.y,out.z);
+#endif
             ++sitOrders_;
             d.taskTick = now;
             { char b[208]; _snprintf(b, sizeof(b) - 1,
@@ -2804,7 +3726,7 @@ void Replicator::applyRest(Character* c, Driven& d, const EntityState& out,
                 out.sIndex, out.sSerial, d.detached ? 1 : 0, r,
                 d.taskRetries);
               b[sizeof(b) - 1] = '\0'; coop::logLine(b); }
-            if (r == 2) { d.taskApplied = true; d.taskRetries = 0; } // posed at the fixture
+            if (r == 2) { d.taskApplied = true; d.taskRetries = 0; } // submitted, not proof of settled fixture use
             else if (r == 1) d.taskBad = true; // fixture not loaded here -> park
             else if (r == 3) {
                 // Far fixture: usually the interp target lagging a snap-into-fixture
@@ -2840,6 +3762,9 @@ void Replicator::applyRest(Character* c, Driven& d, const EntityState& out,
     }
     if (d.taskApplied) {
         d.parked = false; // the engine holds the seated/idle pose; don't fight it
+        // Native work orders choose their own facing on each process. Keep the
+        // author's heading without resetting the held task or its animation.
+        engine::faceWorkPose(c, out);
         // NOTE: do NOT AI-suspend a held bed pose. The engine's decision layer
         // (Character::periodicUpdate) is what plays/maintains the lie-down sleep
         // clip; suspending it leaves the body placed in the bed but STANDING on
@@ -2873,9 +3798,21 @@ void Replicator::applyRest(Character* c, Driven& d, const EntityState& out,
     float gapOut = haveActual ? dist3(ax, ay, az, out.x, out.y, out.z) : 0.0f;
     if (!d.parked) {
         engine::endAction(c); // stop the residual walk -> idle (not march in place)
+#ifdef KENSHICOOP_NET_DIAG
+        placement.read("rest-park-interp", -1, out.x,out.y,out.z);
+#endif
         if (engine::park(c, out.x, out.y, out.z, out.heading)) d.parked = true;
+#ifdef KENSHICOOP_NET_DIAG
+        placement.read("rest-park-interp", 1, out.x,out.y,out.z);
+#endif
     } else if (gapOut > REPARK_DIST) {
+#ifdef KENSHICOOP_NET_DIAG
+        placement.read("rest-raw-interp", -1, out.x,out.y,out.z);
+#endif
         engine::applyRaw(c, out);
+#ifdef KENSHICOOP_NET_DIAG
+        placement.read("rest-raw-interp", 1, out.x,out.y,out.z);
+#endif
     }
     // I11: endAction once is not enough for every stander - some RE-ACQUIRE a
     // walk action after settling and march again. Re-quiet only when the body

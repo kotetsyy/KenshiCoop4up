@@ -18,6 +18,32 @@ namespace coop {
 namespace engine {
 
 // ---- Protocol 21: runtime-spawn proxy replication ---------------------------
+// Same opt-in as npc-pair; no extra native reads unless a bounded event is
+// admitted. Spawn events retain the local full hand so rekey logs can join them.
+static void tracePairNative(Character* c, const char* path,
+                            float x, float y, float z, int result) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char* v = getenv("KENSHICOOP_NPC_PAIR_TRACE");
+        enabled = (v && v[0]=='1') ? 1 : 0;
+    }
+    if (!enabled) return;
+    static unsigned int count = 0;
+    if (count >= 256) return;
+    ++count;
+    unsigned int h[5] = {};
+    readObjectHand(static_cast<RootObject*>(c),h);
+    float px=0,py=0,pz=0;
+    bool pose = readPose(c,&px,&py,&pz,0);
+    DriveProbe pr = {};
+    bool probe = readDriveProbe(c,&pr);
+    char b[640];
+    _snprintf(b,sizeof(b)-1,
+        "[npc-pair-native] now=%lu path=%s r=%d local=%u,%u,%u,%u,%u source=spawn-info requested=%.2f,%.2f,%.2f pose=%d:%.2f,%.2f,%.2f probe=%d mv=%.2f,%.2f,%.2f hk=%.2f,%.2f,%.2f",
+        GetTickCount(),path,result,h[0],h[1],h[2],h[3],h[4],x,y,z,
+        pose?1:0,px,py,pz,probe?1:0,pr.mvX,pr.mvY,pr.mvZ,pr.hkX,pr.hkY,pr.hkZ);
+    b[sizeof(b)-1]=0; coop::logLine(b);
+}
 
 // SEH shims: the public entry points below hold std::string locals (destructors
 // forbid __try in the same frame, the loadSave pattern), so the raw engine
@@ -91,6 +117,74 @@ bool describeCharacter(Character* c, char* charSid, unsigned int charSidLen,
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
+}
+
+namespace {
+typedef bool (__fastcall* MerchantCheckFn)(const Character*);
+typedef void (__fastcall* MerchantHomeFn)(Ownerships*, const hand&, SquadType);
+static bool readMerchantHomeSeh(Character* c, unsigned int outHome[5],
+                                char* outSquadSid, unsigned int maxSid,
+                                MerchantCheckFn isTrader) {
+    __try {
+        if (!c || !outHome || !isTrader || !isTrader(c) || !g_getPlatoonFn) return false;
+        ActivePlatoon* ap = g_getPlatoonFn(c);
+        if (!ap || !ap->me) return false;
+        const hand& h = ap->me->ownerships._homeBuilding;
+        if (h.type != BUILDING || !h.index) return false;
+        GameData* squad = ap->me->squadTemplate;
+        if (!squad || squad->stringID.empty() || squad->stringID.size() >= maxSid)
+            return false;
+        memcpy(outSquadSid,squad->stringID.c_str(),squad->stringID.size()+1);
+        outHome[0]=h.type; outHome[1]=h.container; outHome[2]=h.containerSerial;
+        outHome[3]=h.index; outHome[4]=h.serial;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+static bool merchantHomeMatches(const hand& h,const unsigned int home[5]) {
+    return (unsigned int)h.type == home[0] && h.container == home[1] &&
+        h.containerSerial == home[2] && h.index == home[3] && h.serial == home[4];
+}
+static bool bindMerchantHomeSeh(Character* c, const unsigned int home[5],
+                                GameData* squad, MerchantHomeFn setHome,
+                                MerchantCheckFn isTrader) {
+    __try {
+        if (!c || !home || home[0] != BUILDING || !home[3] || !g_getPlatoonFn ||
+            !squad || !setHome || !isTrader) return false;
+        RootObject* building = resolveObjectByHand(home);
+        if (!building) return false;
+        ActivePlatoon* ap = g_getPlatoonFn(c);
+        if (!ap || !ap->me) return false;
+        // Native isATrader reads the platoon's template, not the character SID
+        // or squad role. Borrow the actual host template; never edit shared data.
+        ap->me->squadTemplate = squad;
+        Ownerships& ownership = ap->me->ownerships;
+        if (!merchantHomeMatches(ownership._homeBuilding,home))
+            setHome(&ownership,building->getHandle(),ap->me->squadType);
+        return merchantHomeMatches(ownership._homeBuilding,home) && isTrader(c);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+}
+
+bool readMerchantHome(Character* c, unsigned int outHome[5],
+                      char* outSquadSid, unsigned int maxSid) {
+    if (!outHome || !outSquadSid || !maxSid) return false;
+    memset(outHome,0,5*sizeof(unsigned int)); outSquadSid[0]=0;
+    static MerchantCheckFn isTrader =
+        (MerchantCheckFn)KenshiLib::GetRealAddress(&Character::isATrader);
+    return readMerchantHomeSeh(c,outHome,outSquadSid,maxSid,isTrader);
+}
+
+bool bindMerchantHome(GameWorld* gw, Character* c, const unsigned int home[5],
+                      const char* squadSid) {
+    if (!gw || !squadSid || !squadSid[0]) return false;
+    GameData* squad=findItemTemplateImpl(gw,squadSid,(unsigned int)SQUAD_TEMPLATE);
+    if (!squad) squad=findItemTemplateImpl(gw,squadSid,(unsigned int)UNIQUE_SQUAD_TEMPLATE);
+    if (!squad) return false;
+    static MerchantHomeFn setHome =
+        (MerchantHomeFn)KenshiLib::GetRealAddress(&Ownerships::setHomeBuilding);
+    static MerchantCheckFn isTrader =
+        (MerchantCheckFn)KenshiLib::GetRealAddress(&Character::isATrader);
+    return bindMerchantHomeSeh(c,home,squad,setHome,isTrader);
 }
 
 // SEH-guarded (join, mint duplicate guard 2026-07-11): return a world NPC with
@@ -189,7 +283,8 @@ Character* adoptCandidateNear(GameWorld* gw, const char* charSid,
 
 Character* spawnProxyNpc(GameWorld* gw, const char* charSid, const char* facSid,
                          float x, float y, float z, float heading, float age) {
-    if (!gw || !gw->theFactory || !g_createCharFn || !charSid || !charSid[0]) return 0;
+    if (!gw || !gw->theFactory || !g_createCharFn || !g_destroyObjFn ||
+        !charSid || !charSid[0]) return 0;
     // Creature-size sync (protocol 39): animals scale body size by age, so the
     // proxy must be CREATED at the host's age or it spawns full-grown (the
     // 2026-07-12 "giant goats" session). A non-finite or <= 0 wire value means
@@ -230,11 +325,22 @@ Character* spawnProxyNpc(GameWorld* gw, const char* charSid, const char* facSid,
     }
     // Land exactly on the host transform, facing the host heading (createChar
     // grounds/settles on its own); the stream drives it from here.
-    park(c, x, y, z, heading);
+    tracePairNative(c,"spawn-created-pre-park",x,y,z,0);
+    bool parked = park(c, x, y, z, heading);
+    tracePairNative(c,"spawn-post-park",x,y,z,parked?1:0);
+    if (!parked) {
+        // Creation/registration is not proof of placement. Do not bind or
+        // commit a capture floor for a body that never landed on the source.
+        if (!despawnProxyNpc(gw,c))
+            coop::logLine("[spawn] proxy placement FAILED; native cleanup FAILED");
+        return 0;
+    }
     // Quiet its local AI immediately: the host stream is the sole task
     // authority for a proxy (AI-suspend re-asserts this every driven tick).
-    detachFromTownAI(c);
+    detachFromTownAI(gw,c);
+    tracePairNative(c,"spawn-post-detach",x,y,z,0);
     clearGoals(c);
+    tracePairNative(c,"spawn-post-clear",x,y,z,0);
     return c;
 }
 
@@ -262,7 +368,7 @@ unsigned int spawnRuntimeSquad(GameWorld* gw, unsigned int count,
         if (!c) continue;
         // Detach from town-AI so the town scheduler doesn't immediately re-task
         // the squad away (the same quieting the duel/craft scenes rely on).
-        detachFromTownAI(c);
+        detachFromTownAI(gw,c);
         unsigned int h[5] = { 0, 0, 0, 0, 0 };
         bool haveHand = readObjectHand(static_cast<RootObject*>(c), h);
         if (outHands) {
@@ -891,8 +997,8 @@ bool setupDuelScene(GameWorld* gw) {
     Character* b = fac ? spawnCharInFaction(gw, 5.0f,  2.0f, fac)
                        : spawnNpcInFront(gw, 5.0f,  2.0f);
     if (!a || !b) { coop::logLine("SETUP(duel): duelist spawn FAILED"); return false; }
-    detachFromTownAI(a);
-    detachFromTownAI(b);
+    detachFromTownAI(gw,a);
+    detachFromTownAI(gw,b);
     g_haveDuel = readObjectHand(static_cast<RootObject*>(a), g_duelHandA) &&
                  readObjectHand(static_cast<RootObject*>(b), g_duelHandB);
     {
@@ -1094,7 +1200,7 @@ bool setupCraftScene(GameWorld* gw) {
         // that SHARES a faction platoon gets re-containered there (hand 14->1,..),
         // breaking the host<->join hand pairing the pose oracle relies on. Baking it
         // pre-separated makes that runtime detach a no-op, so the hand stays stable.
-        bool det = detachFromTownAI(npc);
+        bool det = detachFromTownAI(gw,npc);
         coop::logLine(det ? "SETUP: worker detached into own platoon (stable hand)"
                           : "SETUP: worker detach skipped/failed");
         // GOAL, not player order: addGoal hands intent to the NPC's own AI without
@@ -1189,7 +1295,7 @@ bool setupDownScene(GameWorld* gw) {
     Character* npc = fac ? spawnCharInFaction(gw, 4.0f, 0.0f, fac)
                          : spawnNpcInFront(gw, 4.0f, 0.0f);
     if (!npc) { coop::logLine("SETUP(down): NPC spawn FAILED"); return false; }
-    bool det = detachFromTownAI(npc);
+    bool det = detachFromTownAI(gw,npc);
     coop::logLine(det ? "SETUP(down): subject detached into own platoon (stable hand)"
                       : "SETUP(down): subject detach skipped/failed");
     g_haveDownHand = readObjectHand(static_cast<RootObject*>(npc), g_downHand);
@@ -1228,7 +1334,7 @@ bool setupSquadScene(GameWorld* gw) {
     coop::logLine(rb ? "SETUP(squad): recruited B into player squad"
                      : "SETUP(squad): recruit B FAILED");
     // Separate B into its OWN player platoon -> a SECOND squad tab (distinct container).
-    bool sep = b && detachFromTownAI(b);
+    bool sep = b && detachFromTownAI(gw,b);
     coop::logLine(sep ? "SETUP(squad): separated B into its own platoon (tab 2)"
                       : "SETUP(squad): separate B FAILED");
 
@@ -1253,6 +1359,24 @@ bool setupSquadScene(GameWorld* gw) {
         coop::logLine("SETUP(squad): member dump faulted");
     }
     return ra || rb;
+}
+
+bool validateJoinSquadClaim(GameWorld* gw, Character* actor,
+                           unsigned playerId, unsigned playerCount) {
+    if (!gw || !actor || playerCount<2 || playerCount>MAX_PLAYERS ||
+        playerId==0 || playerId>=playerCount) return false;
+    __try {
+        if (!gw->player || gw->player->playerCharacters.size()==0) return false;
+        unsigned int leader[5], member[5];
+        Character* first=gw->player->playerCharacters[0];
+        if (!first || !readObjectHand(static_cast<RootObject*>(first),leader) ||
+            !readObjectHand(static_cast<RootObject*>(actor),member) ||
+            leader[1]!=member[1] || leader[2]!=member[2]) return false;
+        for (unsigned i=1;i<gw->player->playerCharacters.size();++i)
+            if (gw->player->playerCharacters[i]==actor)
+                return i%playerCount==playerId;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+    return false;
 }
 
 bool claimJoinSquadTab(GameWorld* gw, unsigned int playerId, unsigned int nPlayers,
@@ -1331,7 +1455,7 @@ bool claimJoinSquadTab(GameWorld* gw, unsigned int playerId, unsigned int nPlaye
     // Seed the roster baseline BEFORE the detach so pollSquadRoster later this
     // tick sees MOVEs (protocol 35) rather than brand-new pointers.
     pollSquadRoster(gw);
-    bool sep = detachFromTownAI(picks[0]);
+    bool sep = detachFromTownAI(gw,picks[0]);
     coop::logLine(sep ? "[squad] CLAIM separated first body into own platoon (join tab)"
                       : "[squad] CLAIM separateIntoMyOwnSquad FAILED");
     if (!sep) return false;
@@ -1561,9 +1685,27 @@ bool applyProneState(Character* c, int p) {
     }
 }
 
+#ifdef KENSHICOOP_NET_DIAG
+static bool readNativeRagdollRoot(Character* c, float* x, float* y, float* z) {
+    __try {
+        if (!c->isRagdoll()) return false;
+        const Ogre::Vector3 root = c->getRagdollPhysicsRootPos();
+        *x = root.x; *y = root.y; *z = root.z;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+#endif
+
 bool readDriveProbe(Character* c, DriveProbe* out) {
     if (!c || !out) return false;
     memset(out, 0, sizeof(*out));
+#ifdef KENSHICOOP_NET_DIAG
+    // A missing walking capsule is normal for a KO ragdoll. Keep its separate
+    // read independent, including when the movement probe below is unavailable.
+    out->haveRagdollRoot = readNativeRagdollRoot(c, &out->ragX, &out->ragY, &out->ragZ);
+#endif
     __try {
         CharMovement* mv = c->movement;
         if (!mv) return false;
@@ -1785,19 +1927,6 @@ int applyTask(Character* c, const EntityState& e) {
     }
 }
 
-// I9: detach an NPC from its town/faction so the town-AI stops auto-assigning it
-// tasks - a "squad-like" inert puppet whose only intent source is the host order.
-// separateIntoMyOwnSquad(true) ejects it into its own platoon. SEH-guarded; the
-// caller invokes this once per driven NPC. Returns true if the call was made.
-bool detachFromTownAI(Character* c) {
-    if (!c || !g_separateSquadFn) return false;
-    __try {
-        g_separateSquadFn(c, true);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
 
 // I10: end the body's current action so a suspended node-stander stops executing
 // its residual walk-to-node (the "walk in place" when we hold it at the host

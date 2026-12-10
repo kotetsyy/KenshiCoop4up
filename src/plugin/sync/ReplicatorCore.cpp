@@ -11,6 +11,11 @@
 // PowerShell oracles (see resources/CODE_MAP.md, log-tag index).
 
 #include "ReplicatorUtil.h"
+#include "../game/InventoryTransactionBridge.h"
+#include "../core/InventoryTransactionRules.h"
+#include "../core/InventorySnapshotAssembler.h"
+#include "LockAuthority.h"
+#include "EnvironmentItemsSync.h"
 
 namespace coop {
 
@@ -44,7 +49,7 @@ Replicator::Replicator()
       aiSuspend_(false), aiLogTick_(0), nextEventId_(1),
       nextWorldNetId_(1), worldSeeded_(false),
       nextDropId_(1), nextPickupId_(1), nextXferId_(1),
-      xferScanMs_(0), nextTreatId_(1),
+      nextTreatId_(1),
       quietRelapse_(0), crawlPhysRestore_(0),
       sitOrders_(0), detachUses_(0), noDetach_(false),
       dmgGuard_(false), reportCombat_(false), nextHitId_(1),
@@ -60,7 +65,7 @@ Replicator::Replicator()
       camHintSendMs_(0), peerCamMs_(0),
       midCursor_(0), midSliceMs_(0), midFastPromoted_(0),
       censusParkDist_(0.0f), censusParks_(0),
-      censusPrevMs_(0), censusWalkDist_(0.0f), censusWalks_(0),
+      censusWalkDist_(0.0f), censusWalks_(0),
       censusFreezeAi_(true),
       attentionRadius_(0.0f),
       attnFlips_(0), attnWinMs_(0), attnBaseSupp_(0), attnBaseCull_(0),
@@ -71,7 +76,7 @@ Replicator::Replicator()
       speedCombatCap_(true),
       speedMyCombat_(false), speedPeerCombat_(false), speedLastSet_(-1.0f),
       speedEffMult_(-1.0f), speedEffPaused_(false), speedLastReqOwner_(0),
-      speedSeqOut_(1), speedSeqSeen_(0),
+      speedSeqOut_(1),
       speedLastSendMs_(0), speedCombatSampleMs_(0), speedCombatHoldMs_(0),
       speedDebounceUntilMs_(0), speedPendHave_(false),
       speedPendMult_(1.0f), speedPendPaused_(false), speedPendOwner_(0),
@@ -92,16 +97,25 @@ Replicator::Replicator()
       prodSeqOut_(1), prodSampleMs_(0), prodSync_(true),
       researchSeqOut_(1), researchSampleMs_(0), researchSync_(true),
       deedSeqOut_(1), deedSampleMs_(0), deedAuditMs_(0), deedSync_(true),
-      fixtureSeqOut_(1), fixtureSampleMs_(0), fixtureSync_(true),
+      fixtureSeqOut_(1), fixtureSampleMs_(0), fixtureSync_(true), proceduralWorld_(0),
       storeSync_(false), contCensusMs_(0),
       timeSync_(true), timeBrake_(true),
       timeSlew_(1.0f), timeSeqOut_(1), timeSeqSeen_(0),
       timeLastSendMs_(0), timeLastLogMs_(0), timeSlewApplied_(-1.0f),
+      bootstrapHold_(false), readyLoadIdOut_(0),
       platoonT0_(0),
       lifeSweepMs_(0) {
     peerCam_[0] = peerCam_[1] = peerCam_[2] = 0.0f;
     memset(peerNick_, 0, sizeof(peerNick_));
+    memset(peerReadyLoadIds_, 0, sizeof(peerReadyLoadIds_));
     memset(nickHandSet_, 0, sizeof(nickHandSet_));
+    playerClaimPeers_=0;
+    pendingDropCursor_ = std::make_pair(0u, 0u);
+    pendingNpcDropCursor_.t = pendingNpcDropCursor_.c = pendingNpcDropCursor_.cs =
+        pendingNpcDropCursor_.i = pendingNpcDropCursor_.s = 0;
+    environmentActorWorld_=0;environmentActorWorldToken_=0;
+    environmentActorLoad_=0;environmentActorHost_=false;environmentActorEpoch_=0;
+    environmentPickupAuthority_=0;
 }
 
 // ---- Phase 3: unified entity lifecycle ---------------------------------------
@@ -186,16 +200,27 @@ void Replicator::lifeSweep(GameWorld* gw, unsigned long now) {
 }
 
 void Replicator::resetSession() {
+    retireEnvironmentPickups(OWNER_ID_ALL,true);
+    environmentCommittedActors_.clear();
     // Pointer caches (dangling after the swap) + everything keyed off them.
     targets_.clear();          // interp buffers + per-body drive state
+    for (u32 owner=0; owner<MAX_PLAYERS; ++owner)
+        actorSources_[owner]=SourceCapture();
+    peerClock_.clear();
     drivenChars_.clear();
     drivenSeen_.clear();       // recently-driven grace (pointers dangle after swap)
     canonicalOf_.clear();      // capture-translation reverse map (same pointers)
+    environmentActorBindings_.clear();
+    environmentPickupActorBindings_.clear();
+    environmentActorCheckpointImages_.clear();
+    environmentActorWorld_=0;environmentActorWorldToken_=0;
+    environmentActorLoad_=0;environmentActorHost_=false;environmentActorEpoch_=0;
     rekeyLogged_.clear();      // and the change-detector for its [rekey] line
     jailObs_.clear();          // jail-observe spike per-captive last sample
     proxyByKey_.clear();
     suppressed_.clear();
     midBand_.clear();          // host mid-band round-robin (rebuilt by next census)
+    midPoseActors_.clear();
     midCursor_ = 0; midSliceMs_ = 0;
     life_.clear();             // Phase 3 lifecycle: the OLD world's journeys
     lifeSweepMs_ = 0;
@@ -215,11 +240,13 @@ void Replicator::resetSession() {
     // Protocol 36: the existence census describes the OLD world's hands; the
     // host re-publishes within a second of the new world going live.
     censusHands_.clear();
+    npcCensusLedger_.clear();
     censusPos_.clear();
     censusPrev_.clear();
-    censusPrevMs_ = 0;
+    censusSource_.clear();
     censusFix_.clear();
     parkMs_.clear();
+    censusFrozen_.clear();
     censusRecvMs_ = 0;
     censusSendMs_ = 0;
     // Protocol 43: the camera hint describes the OLD world's coordinates.
@@ -245,6 +272,9 @@ void Replicator::resetSession() {
     attnVetoMask_ = 0;
     furnPeerPend_.clear();
     ownFurnExit_.clear();
+    carryPlacements_.clear();
+    pendingFurnitureEvents_.clear();
+    furnitureEnterApplied_.clear();
     // Session maps + change-gate baselines (they describe the OLD world; the
     // reloaded save re-seeds them on first sample).
     ownBuilds_.clear();
@@ -258,12 +288,10 @@ void Replicator::resetSession() {
     facRows_.clear();
     invPub_.clear();
     invRecv_.clear();
+    invPending_.clear();
+    invRevision_.clear();
     ownedContainers_.clear();
     censusContainers_.clear(); // protocol 34: re-censused in the new world
-    censusEverFilled_.clear();
-    censusMuteSaid_.clear();
-    lootRemain_.clear();
-    lootAdopt_.clear();
     guiDefer_.clear();
     guiDeferSaid_.clear();
     worldTrack_.clear();
@@ -271,19 +299,29 @@ void Replicator::resetSession() {
     worldSeeded_ = false; // re-baseline the reloaded world's save-native items
     weaponCensus_.clear();
     appliedDrops_.clear();
+    pendingDrops_.clear();
+    pendingNpcDrops_.clear();
+    pendingDropCursor_ = std::make_pair(0u, 0u);
+    pendingNpcDropCursor_.t = pendingNpcDropCursor_.c = pendingNpcDropCursor_.cs =
+        pendingNpcDropCursor_.i = pendingNpcDropCursor_.s = 0;
     appliedPickups_.clear();
     groundedWeapons_.clear();
     pendingPickups_.clear(); // the objects those intents named belong to the old world
     // Protocol 37: every container hand and Item* baseline is stale in the new world.
-    xferBase_.clear();
-    xferSeeded_.clear();
-    xferPend_.clear();
     xferLatch_.clear();
-    xferDefer_.clear();
     xferOut_.clear();
     appliedXfers_.clear();
+    pendingXfers_.clear();
+    transactionIntents_.clear();
+    inventoryResyncPeers_.clear();
+    inventoryResyncActors_.clear();
+    inventoryAwaitingActorAck_.clear();
+    inventoryCheckpointAcks_.clear();
+    receivedXferAcks_.clear();
+    deferredInvCommits_.clear();
+    engine::clearItemTransfers();
+    engine::clearInventoryTransactionState();
     wdSuppress_.clear();
-    xferScanMs_ = 0;
     medPub_.clear();
     medRecv_.clear();
     medNpc_.clear();
@@ -299,6 +337,8 @@ void Replicator::resetSession() {
     stealthPub_.clear();
     pinOwned_.clear();
     pinPeer_.clear();
+    playerActorOwners_.clear();
+    announcedPlayerActors_.clear(); playerClaimPeers_=0;
     publishAsWire_.clear();
     peerTabAlias_.clear();
     moveEcho_.clear();
@@ -316,11 +356,17 @@ void Replicator::resetSession() {
     spawnInfoPend_.clear();
     unresolvedHands_.clear();
     forceReqHands_.clear();
+    actorHandoffs_.clear();
     spawnLogged_.clear();
     spawnReplyMs_.clear();
     censusScanMs_ = 0;
     // Speed/time: re-seed from the fresh world's live state (the save's
     // speed becomes the new baseline; the join's slew re-measures).
+    // The connect-push save is baked WHILE the host is temporarily paused.
+    // Its speed flag must not replace the pre-join vote after a world reload.
+    const bool keepVote = bootstrapHold_ && speedEffMult_ >= 0.0f;
+    const float keptMult = speedEffMult_;
+    const bool keptPaused = speedEffPaused_;
     speedLastApplied_ = -1.0f;
     speedMyReq_       = -1.0f;
     speedMyPaused_    = false;
@@ -331,7 +377,7 @@ void Replicator::resetSession() {
     speedEffMult_     = -1.0f;
     speedEffPaused_   = false;
     speedLastReqOwner_ = 0;
-    speedSeqSeen_     = 0;
+    speedAdmission_.reset();
     speedLastSendMs_  = 0;
     speedCombatSampleMs_ = 0;
     speedCombatHoldMs_ = 0;
@@ -340,10 +386,17 @@ void Replicator::resetSession() {
     speedPendMult_    = 1.0f;
     speedPendPaused_  = false;
     speedPendOwner_   = 0;
+    if (keepVote) {
+        speedMyReq_ = speedEffMult_ = keptMult;
+        speedMyPaused_ = speedEffPaused_ = keptPaused;
+        speedLastSet_ = keptPaused ? 0.0f : keptMult;
+    }
     timeSlew_         = 1.0f;
     timeSeqSeen_      = 0;
     timeLastSendMs_   = 0;
     timeSlewApplied_  = -1.0f;
+    readyLoadIdOut_ = 0;
+    memset(peerReadyLoadIds_, 0, sizeof(peerReadyLoadIds_));
     // Sample-cadence clocks restart.
     facSampleMs_ = doorSampleMs_ = buildSampleMs_ = bdoorSampleMs_ = 0;
     prodSampleMs_ = 0;
@@ -356,6 +409,8 @@ void Replicator::resetSession() {
     fixtureSampleMs_ = 0;
     fixtureOut_.clear();
     fixtureMap_.clear();
+    poseFixtureMap_.clear();
+    pendingPoseFixtures_.clear();
     contCensusMs_ = 0;
     authReassertMs_ = 0;
     // Config gates, ownRanks_ and every OUTBOUND seq counter are deliberately
@@ -398,7 +453,7 @@ void Replicator::clearPeerReplicationState(GameWorld* gw) {
     unsigned int wcleared = 0, wstale = 0;
     for (std::map<std::pair<u32, u32>, WorldProxy>::iterator wi = worldProxies_.begin();
          wi != worldProxies_.end(); ++wi) {
-        RootObject* live = gw ? liveWorldProxy(wi->second) : 0;
+        RootObject* live = gw ? liveWorldProxy(gw,wi->second) : 0;
         if (!live) { ++wstale; continue; }
         if (engine::removeWorldItemProxy(gw, live)) ++wcleared;
     }
@@ -407,15 +462,22 @@ void Replicator::clearPeerReplicationState(GameWorld* gw) {
     b[sizeof(b) - 1] = '\0';
     coop::logLine(b);
     // Now drop every map (proxyByKey_ included) back to freshly-launched state.
+    engine::clearMaterializedPoseFixtures();
     resetSession();
 }
 
-void Replicator::ingest(Inbound& in) {
+void Replicator::ingest(GameWorld* gw, Inbound& in) {
     std::deque<InboundEntity> got;
     in.drainEntities(got);
+    refreshActorSources(in);
     if (got.empty()) return;
     unsigned long now = nowMs();
     for (std::deque<InboundEntity>::iterator it = got.begin(); it != got.end(); ++it) {
+        const Key k=keyOf(it->e);
+        if (!actorPositionSource(gw,k,it->source,it->e.x,it->e.z)) continue;
+        Driven& d=targets_[k];
+        if (d.interp.source().valid() && !d.interp.source().sameSource(it->source))
+            d.interp.retireSource(); // admitted ownership transfer, not clock rebasing
         // Wire v35: index the interp ring on the SENDER's capture time mapped
         // into the local clock, not the arrival time - path jitter (Steam
         // relay) otherwise smears straight into the snapshot spacing and the
@@ -443,9 +505,13 @@ void Replicator::ingest(Inbound& in) {
             t = (unsigned long)((long)it->sendMs + pc.offsetMs);
             if ((long)(t - now) > 0) t = now;
         }
-        Driven& d = targets_[keyOf(it->e)];
-        d.interp.push(it->e, t, now);
-        d.lastSeenMs = now;
+        if (d.interp.push(it->e, it->source, t, now)) {
+            d.lastSeenMs = now;
+            d.streamOwner = it->ownerId;
+            std::map<Key,ActorHandoff>::iterator handoff=actorHandoffs_.find(keyOf(it->e));
+            if (handoff!=actorHandoffs_.end() && handoff->second.destination==it->ownerId)
+                actorHandoffs_.erase(handoff);
+        }
     }
 }
 
@@ -457,52 +523,249 @@ void Replicator::setOwnedContainerHand(const unsigned int hand[5]) {
 
 void Replicator::ingestInv(Inbound& in) {
     std::deque<InboundInv> got;
-    in.drainInv(got);
-    for (std::deque<InboundInv>::iterator it = got.begin(); it != got.end(); ++it) {
-        Key k; k.t = it->cKey[0]; k.c = it->cKey[1]; k.cs = it->cKey[2];
-        k.i = it->cKey[3]; k.s = it->cKey[4];
-        // Protocol 34: a placer-key row resolves through OUR build maps to
-        // the LOCAL building hand (own placement = own hand; the host's
-        // placement = our minted proxy). An unresolvable key (mint not
-        // landed yet / refused / tombstoned) is dropped - the sender's 5 s
-        // safety resend re-delivers once the mint exists.
-        if (it->keyKind == 1) {
-            std::map<Key, OwnBuild>::iterator ob = ownBuilds_.find(k);
-            if (ob != ownBuilds_.end()) {
-                if (ob->second.removed) continue;
-                k.t = ob->second.hand[0]; k.c = ob->second.hand[1];
-                k.cs = ob->second.hand[2]; k.i = ob->second.hand[3];
-                k.s = ob->second.hand[4];
-            } else {
-                std::map<Key, PeerBuild>::iterator pb = peerBuilds_.find(k);
-                if (pb == peerBuilds_.end() || pb->second.minted != 1 ||
-                    pb->second.removed)
-                    continue;
-                k.t = pb->second.localHand[0]; k.c = pb->second.localHand[1];
-                k.cs = pb->second.localHand[2]; k.i = pb->second.localHand[3];
-                k.s = pb->second.localHand[4];
+    std::deque<InboundInvXferAck> verdicts;
+    in.drainInventory(got, verdicts);
+    if (receivedXferAcks_.empty()) receivedXferAcks_.swap(verdicts);
+    else for (std::deque<InboundInvXferAck>::iterator v = verdicts.begin(); v != verdicts.end(); ++v) {
+        receivedXferAcks_.push_back(InboundInvXferAck());
+        InboundInvXferAck& pending = receivedXferAcks_.back();
+        pending.ownerId = v->ownerId; pending.pkt = v->pkt; pending.contents.swap(v->contents);
+    }
+    typedef std::pair<u32,Key> PendingKey;
+    for (std::deque<InboundInv>::iterator it=got.begin();it!=got.end();++it) {
+        const Key wire=keyForInvLocalHand(it->cKey);
+        if (it->flags & INV_FLAG_CHECKPOINT_ACK) {
+            bool issuedEnvironmentCheckpoint=false,coveredOwnedWorldCheckpoint=false;
+            if (isHostRole() && it->ownerId>0 && it->ownerId<MAX_PLAYERS) {
+                for (unsigned pass=0;pass<2 && !issuedEnvironmentCheckpoint;++pass) {
+                    const std::map<TransferId,WorldPickup>& records=pass?worldPickups_:worldPickupHistory_;
+                    for (std::map<TransferId,WorldPickup>::const_iterator w=records.begin();w!=records.end();++w)
+                        if (keyForInvLocalHand(&w->second.request.dType)==wire &&
+                            w->second.observers.acknowledge(it->ownerId,it->revision)) {
+                            issuedEnvironmentCheckpoint=true;break;
+                        }
+                }
+                for (std::map<TransferId,WorldPickup>::const_iterator w=worldPickups_.begin();w!=worldPickups_.end();++w) {
+                    const WorldPickup& pickup=w->second;
+                    if (issuedEnvironmentCheckpoint && keyForInvLocalHand(&pickup.request.dType)==wire &&
+                        pickup.request.ownerId==it->ownerId && pickup.proven && pickup.checkpointPublished &&
+                        pickup.checkpoint<=it->revision) {
+                        std::map<Key,std::pair<u32,u32> >::const_iterator old=inventoryAwaitingActorAck_.find(wire);
+                        if (old!=inventoryAwaitingActorAck_.end() && old->second.second==pickup.checkpoint)
+                            coveredOwnedWorldCheckpoint=true;
+                    }
+                }
             }
-        }
-        unsigned int inUnits = 0;
-        for (unsigned int i = 0; i < it->items.size(); ++i) {
-            int q = it->items[i].quantity; if (q < 1) q = 1;
-            inUnits += (unsigned int)q;
-        }
-        std::map<Key, LootCap>::iterator lr = lootRemain_.find(k);
-        if (lr != lootRemain_.end() && inUnits > lr->second.units) {
-            // Stale host snapshot of a corpse the join already emptied (open
-            // loot GUI on the host). Do not dirty-apply it back onto the join.
+            std::map<Key,std::pair<u32,u32> >::iterator awaited=inventoryAwaitingActorAck_.find(wire);
+            if (isHostRole() && it->ownerId>0 && awaited!=inventoryAwaitingActorAck_.end() &&
+                awaited->second.first==it->ownerId &&
+                (awaited->second.second==it->revision || coveredOwnedWorldCheckpoint)) {
+                inventoryAwaitingActorAck_.erase(awaited);
+                bool active=false;
+                for (std::map<TransferId,WorldPickup>::const_iterator pickup=worldPickups_.begin();
+                     pickup!=worldPickups_.end();++pickup)
+                    if (keyForInvLocalHand(&pickup->second.request.dType)==wire) { active=true;break; }
+                if (!active) environmentCommittedActors_.erase(wire);
+            }
+            if (isHostRole() && it->ownerId>0 && it->ownerId<MAX_PLAYERS)
+                for (std::map<TransferId,WorldPickup>::iterator pickup=worldPickups_.begin();
+                     pickup!=worldPickups_.end();++pickup) {
+                    const InvXferPacket& p=pickup->second.request;
+                    if ((pickup->second.checkpoint==it->revision ||
+                         (issuedEnvironmentCheckpoint && pickup->second.proven && pickup->second.checkpointPublished &&
+                          pickup->second.checkpoint && pickup->second.checkpoint<=it->revision &&
+                          (pickup->second.checkpointPeers&(1u<<it->ownerId)))) &&
+                        keyForInvLocalHand(&p.dType)==wire)
+                        pickup->second.checkpointPeers&=~(1u<<it->ownerId);
+                }
             continue;
         }
-        if (lr != lootRemain_.end() && inUnits <= lr->second.units) {
-            lr->second.units = inUnits;
-            if (inUnits == 0) lootRemain_.erase(lr);
+        if (it->flags & INV_FLAG_WORLD_BEFORE) {
+            if (!environmentActorWorld_ || !environmentPickupAuthority_ ||
+                (isHostRole() ? it->ownerId==0 || it->ownerId>=MAX_PLAYERS : it->ownerId!=0) ||
+                it->keyKind || (it->flags & ~INV_FLAG_WORLD_BEFORE) || !it->revision || invPending_.size()>=128) continue;
+            if (!isHostRole()) {
+                // Same owner/actor/checkpoint may arrive in this drain with its
+                // WORLD_AFTER. Keep the immutable before plane in separate storage.
+                const std::pair<Key,u32> beforeId(wire,it->revision);
+                bool alreadyBound=false;
+                for (std::map<WorldPickupReplicaId,WorldPickupReplica>::const_iterator replica=worldPickupReplicas_.begin();
+                     replica!=worldPickupReplicas_.end();++replica)
+                    if (replica->first.first==wire && replica->second.command.actorRevision==it->revision &&
+                        replica->second.beforeReady && !replica->second.completed && !replica->second.retired &&
+                        environmentPickupAuthority_ && environmentPickupAuthority_->pickupScopeCurrent(replica->second.command))
+                        { alreadyBound=true;break; }
+                if (alreadyBound) continue; // admitted immutable digest already owns this plane
+                if (!worldPickupReplicaBefores_.count(beforeId) && worldPickupReplicaBefores_.size()>=MAX_PLAYERS*4096) continue;
+                const InvItemEntry* rows=it->items.empty()?0:&it->items[0];
+                const u32 digest=inventorySnapshotDigest(rows,(unsigned)it->items.size());
+                const bool valid=inventory_transaction::checkpointParentsValid(rows,(unsigned)it->items.size());
+                std::map<std::pair<Key,u32>,WorldPickupReplicaBefore>::iterator prior=worldPickupReplicaBefores_.find(beforeId);
+                if (prior!=worldPickupReplicaBefores_.end()) {
+                    if (prior->second.digest!=digest || !valid) {
+                        prior->second.valid=false;
+                        coop::logLine("[environment-pickup] REJECT changed-payload replica beforeimage replay");
+                    }
+                    continue;
+                }
+                WorldPickupReplicaBefore& before=worldPickupReplicaBefores_[beforeId];
+                before.digest=digest;before.valid=valid;
+                continue;
+            }
+            // This complete preimage is only staged here. No native inventory
+            // can consume it until an authenticated exact intent owns the actor.
+            InboundInv& before=invPending_[PendingKey(it->ownerId,wire)];
+            before.ownerId=it->ownerId;before.keyKind=it->keyKind;
+            before.flags=it->flags;before.revision=it->revision;
+            memcpy(before.cKey,it->cKey,sizeof(before.cKey));before.items.swap(it->items);
+            continue;
         }
-        InvRecv& r = invRecv_[k];
-        r.ownerId   = it->ownerId;
-        r.items     = it->items; // latest snapshot supersedes
-        r.dirty     = true;
-        r.truncated = (it->flags & INV_FLAG_TRUNCATED) != 0;
+        if ((it->flags & INV_FLAG_TRANSACTION) && (isHostRole() || it->ownerId!=0)) continue;
+        if ((it->flags & INV_FLAG_WORLD_AFTER) && (!environmentActorWorld_ || !environmentPickupAuthority_ ||
+            isHostRole() || it->ownerId!=0 || it->keyKind || !it->revision ||
+            it->flags!=(INV_FLAG_TRANSACTION|INV_FLAG_CHECKPOINT|INV_FLAG_WORLD_AFTER))) continue;
+        if (isHostRole() && it->ownerId>0 &&
+            (inventoryResyncPeers_.count(it->ownerId) || inventoryResyncActors_.count(wire) ||
+             inventoryAwaitingActorAck_.count(wire))) continue;
+        const PendingKey identity(it->ownerId,wire);
+        const bool environmentAfter=(it->flags & INV_FLAG_WORLD_AFTER)!=0;
+        if (!environmentAfter && environmentCheckpointHeld(wire)) continue;
+        unsigned int heldActor[5];
+        if (resolveInvWireHand(wire,heldActor) && engine::environmentPickupActorPending(heldActor) &&
+            !(it->ownerId==0 && !isHostRole() && (it->flags & INV_FLAG_TRANSACTION))) continue;
+        bool heldReplica=false;
+        if (!isHostRole())
+            for (std::map<WorldPickupReplicaId,WorldPickupReplica>::const_iterator r=worldPickupReplicas_.begin();
+                 r!=worldPickupReplicas_.end();++r)
+                if (r->first.first==wire && !r->second.completed &&
+                    r->second.generation==engine::groundItemIdentityGeneration() &&
+                    (r->second.native.attempted() || (!r->second.retired && environmentPickupAuthority_ &&
+                        (environmentPickupAuthority_->pickupScopeCurrent(r->second.command) ||
+                         environmentPickupAuthority_->pickupScopePending(r->second.command))))) { heldReplica=true;break; }
+        if (heldReplica && !(it->ownerId==0 && (it->flags & INV_FLAG_WORLD_AFTER) &&
+            (it->flags & INV_FLAG_TRANSACTION))) continue;
+        // Coalescing must finish before accepting a receive revision: a newer
+        // ordinary snapshot in this drain cannot invalidate its required AFTER.
+        InventorySnapshotRevision candidate=invRevision_[identity];
+        const bool accepted=candidate.accept(it->revision,(it->flags & INV_FLAG_TRANSACTION)!=0);
+        const bool scopedEnvironmentReplay=(it->flags & INV_FLAG_WORLD_AFTER) &&
+            it->revision==invRevision_[identity].received && it->revision==invRevision_[identity].committed;
+        if (!accepted && !scopedEnvironmentReplay) {
+            unsigned int local[5];
+            if ((it->flags & INV_FLAG_CHECKPOINT) && !(it->flags & INV_FLAG_WORLD_AFTER) && resolveInvWireHand(wire,local)) {
+                std::map<Key,InvRecv>::const_iterator applied=invRecv_.find(keyForInvLocalHand(local));
+                if (applied!=invRecv_.end() && applied->second.ownerId==0 &&
+                    applied->second.revision==it->revision && applied->second.checkpoint &&
+                    applied->second.environment==((it->flags & INV_FLAG_WORLD_AFTER)!=0) &&
+                    !applied->second.dirty && !applied->second.truncated)
+                    inventoryCheckpointAcks_[wire]=InventoryCheckpointAck(it->revision,applied->second.environment);
+            }
+            continue;
+        }
+        std::map<PendingKey,InboundInv>::iterator retained=invPending_.find(identity);
+        if (retained!=invPending_.end() && (retained->second.flags & INV_FLAG_WORLD_AFTER) &&
+            !environmentCheckpointHeld(wire)) {
+            invPending_.erase(retained);retained=invPending_.end();
+        }
+        if (retained!=invPending_.end() && !(retained->second.flags & INV_FLAG_WORLD_BEFORE) &&
+            !inventory_transaction::pendingInventorySupersedes(it->revision,environmentAfter,
+                retained->second.revision,(retained->second.flags & INV_FLAG_WORLD_AFTER)!=0)) continue;
+        if (it->flags & INV_FLAG_WORLD_AFTER) {
+            if (!environmentActorCheckpointImages_.count(wire) && environmentActorCheckpointImages_.size()>=4096) continue;
+            EnvironmentActorCheckpointImage& known=environmentActorCheckpointImages_[wire];
+            if (known.generation==engine::groundItemIdentityGeneration() && known.revision &&
+                !inventory_transaction::pendingInventorySupersedes(it->revision,true,known.revision,true)) continue;
+            if (known.revision==it->revision &&
+                !inventory_transaction::equivalentCheckpoint(known.items.empty()?0:&known.items[0],(unsigned)known.items.size(),
+                    it->items.empty()?0:&it->items[0],(unsigned)it->items.size())) continue;
+            if (known.revision!=it->revision) known.items=it->items;
+            if (known.revision!=it->revision || !known.precedence.pending)
+                known.precedence.stage(environmentPickupAuthority_->pickupControlRevision());
+            known.revision=it->revision;known.generation=engine::groundItemIdentityGeneration();
+        }
+        InboundInv& pending=invPending_[identity];
+        pending.ownerId=it->ownerId; pending.keyKind=it->keyKind;
+        pending.flags=it->flags; pending.revision=it->revision;
+        memcpy(pending.cKey,it->cKey,sizeof(pending.cKey));
+        pending.items.swap(it->items);
+    }
+    if (!isHostRole())
+        for (std::map<WorldPickupReplicaId,WorldPickupReplica>::iterator replica=worldPickupReplicas_.begin();
+             replica!=worldPickupReplicas_.end();++replica) {
+            WorldPickupReplica& r=replica->second;
+            if (r.beforeReady || r.native.attempted() || r.completed || r.retired ||
+                !environmentPickupAuthority_ || !environmentPickupAuthority_->pickupScopeCurrent(r.command)) continue;
+            std::map<std::pair<Key,u32>,WorldPickupReplicaBefore>::iterator before=worldPickupReplicaBefores_.find(
+                std::make_pair(replica->first.first,r.command.actorRevision));
+            if (before==worldPickupReplicaBefores_.end()) continue;
+            if (!r.beforeReady && !r.native.attempted() && !r.completed && !r.retired) {
+                if (!before->second.valid || before->second.digest!=r.command.worldActorDigest) r.retired=true;
+                else r.beforeReady=true; // historical kit is authenticated, never installed or retained per observer
+            }
+            worldPickupReplicaBefores_.erase(before);
+        }
+    for (std::map<PendingKey,InboundInv>::iterator it=invPending_.begin();it!=invPending_.end();) {
+        if (it->second.flags & INV_FLAG_WORLD_BEFORE) {
+            bool matched=false;
+            for (std::map<TransferId,WorldPickup>::iterator pickup=worldPickups_.begin();
+                 pickup!=worldPickups_.end();++pickup) {
+                WorldPickup& w=pickup->second;const InvXferPacket& p=w.request;
+                if (w.retired || p.ownerId!=it->second.ownerId || p.actorRevision!=it->second.revision ||
+                    !(keyForInvLocalHand(&p.dType)==it->first.second)) continue;
+                matched=true;
+                if (w.preimageReady || w.submitted) break; // no replay may rewrite or reject admitted native work
+                if (inventorySnapshotDigest(it->second.items.empty()?0:&it->second.items[0],
+                        (unsigned)it->second.items.size())!=p.worldActorDigest) {
+                    w.rejected=true;break;
+                }
+                if (!w.preimageReady && !w.submitted &&
+                    inventory_transaction::checkpointParentsValid(it->second.items.empty()?0:&it->second.items[0],
+                        (unsigned)it->second.items.size())) {
+                    w.before.swap(it->second.items);w.preimageReady=true;
+                }
+                break;
+            }
+            if (matched) invPending_.erase(it++);else ++it;
+            continue;
+        }
+        unsigned int local[5];
+        if (!isHostRole() && (it->second.flags & INV_FLAG_WORLD_AFTER)) {
+            if (!environmentCheckpointHeld(it->first.second)) { invPending_.erase(it++);continue; }
+            EnvironmentAnchor attested={};
+            if (!environmentPickupAuthority_ ||
+                !environmentPickupAuthority_->pickupActorCheckpoint(it->second.cKey,it->second.revision,attested) ||
+                !resolveEnvironmentPickupActor(it->first.second,it->second.revision,local)) { ++it;continue; }
+        } else if (!resolveInvWireHand(it->first.second,local)) { ++it; continue; }
+        if (!(it->second.flags & INV_FLAG_WORLD_AFTER) && environmentCheckpointHeld(it->first.second)) { ++it;continue; }
+        InventorySnapshotRevision& revision=invRevision_[it->first];
+        const bool environmentReplay=(it->second.flags & INV_FLAG_WORLD_AFTER) &&
+            it->second.revision==revision.received && it->second.revision==revision.committed;
+        if (!revision.accept(it->second.revision,(it->second.flags & INV_FLAG_TRANSACTION)!=0) && !environmentReplay) {
+            if (it->second.flags & INV_FLAG_WORLD_AFTER)
+                finishEnvironmentCheckpoint(it->first.second,it->second.revision);
+            invPending_.erase(it++);continue;
+        }
+        Key k=keyForInvLocalHand(local);
+        // Only a HOST-committed operation may reconcile our own pocket.
+        const bool transaction=it->second.ownerId==0 &&
+            (it->second.flags & INV_FLAG_TRANSACTION)!=0;
+        bool own=ownHands_.count(k) || ownedContainers_.count(k);
+        if ((!own || transaction) && !(isHostRole() && ownerClassForHand(local)==0)) {
+            InvRecv& r=invRecv_[k];
+            r.wireKey=it->first.second;
+            r.environmentReplay=r.environment && r.ownerId==0 && r.revision==it->second.revision &&
+                (r.environmentReplay || !r.dirty);
+            r.ownerId=it->second.ownerId; r.items.swap(it->second.items); r.dirty=true;
+            r.revision=it->second.revision; r.transaction=transaction;
+            r.checkpoint=(it->second.flags & INV_FLAG_CHECKPOINT)!=0;
+            r.environment=(it->second.flags & INV_FLAG_WORLD_AFTER)!=0;
+            r.truncated=(it->second.flags & INV_FLAG_TRUNCATED)!=0;
+            // Ordinary commits close extraction at ingest. ENV authority may
+            // target another observer: its locally owned actor is frozen only
+            // by a matching exact request/grant, never by broadcast alone.
+            if (own && transaction && !r.environment) engine::setInventoryCheckpointPending(local,true);
+        }
+        invPending_.erase(it++);
     }
 }
 
@@ -574,6 +837,22 @@ bool Replicator::ownsTab(const std::pair<u32, u32>& key, unsigned int rank) cons
     // the historical rule, so this is never MORE permissive than before.
     return ownRanks_.empty() ? (rank == 0u) : (ownRanks_.count(rank) != 0);
 }
+u32 Replicator::playerActorOwner(const Key& actor) const {
+    std::map<Key,u32>::const_iterator explicitOwner=playerActorOwners_.find(actor);
+    if (explicitOwner!=playerActorOwners_.end()) return explicitOwner->second;
+    std::map<std::pair<u32,u32>,unsigned int>::const_iterator rank=
+        tabRank_.find(std::make_pair(actor.c,actor.cs));
+    return rank!=tabRank_.end() && rankIsShared(rank->second) && rank->second<MAX_PLAYERS
+        ? (u32)rank->second : OWNER_ID_ALL;
+}
+bool Replicator::validInitialPlayerClaim(GameWorld* gw,const Key& actor,u32 ownerId,
+                                       unsigned playerCount) const {
+    // Previously claimed actors cannot be stolen by another admitted peer.
+    std::map<Key,u32>::const_iterator claimed=playerActorOwners_.find(actor);
+    if (claimed!=playerActorOwners_.end() && claimed->second!=0) return false;
+    return engine::validateJoinSquadClaim(gw,resolveEventChar(actor),ownerId,playerCount);
+}
+
 
 unsigned int Replicator::tabRankFor(const std::pair<u32, u32>& key,
                                     const std::vector<std::pair<u32, u32> >& ctnrs) const {
@@ -728,5 +1007,361 @@ void Replicator::logSmoothSummary() {
     }
 }
 
+
+void Replicator::setEnvironmentActorScope(GameWorld* world,u64 worldToken,u32 load,bool host,bool live) {
+    if (!live || !world || !worldToken || !load) {
+        retireEnvironmentPickups(OWNER_ID_ALL,true);
+        environmentCommittedActors_.clear();
+        environmentActorBindings_.clear();environmentActorWorld_=0;
+        environmentPickupActorBindings_.clear();
+        environmentActorCheckpointImages_.clear();
+        environmentActorWorldToken_=0;environmentActorLoad_=0;environmentActorHost_=false;
+        environmentActorEpoch_=0;
+        return;
+    }
+    if (environmentActorWorld_!=world || environmentActorWorldToken_!=worldToken ||
+        environmentActorLoad_!=load || environmentActorHost_!=host) {
+        retireEnvironmentPickups(OWNER_ID_ALL,true);
+        environmentCommittedActors_.clear();
+        environmentActorBindings_.clear();
+        environmentPickupActorBindings_.clear();
+        environmentActorCheckpointImages_.clear();
+        environmentActorEpoch_=0;
+    }
+    environmentActorWorld_=world;environmentActorWorldToken_=worldToken;
+    environmentActorLoad_=load;environmentActorHost_=host;
+}
+
+void Replicator::beginEnvironmentActorBindings() {
+    if (!environmentActorWorld_ || !environmentActorWorldToken_ || !environmentActorLoad_) return;
+    if (++environmentActorEpoch_==0) {
+        environmentActorBindings_.clear();
+        environmentActorEpoch_=1;
+    }
+    // Keep last cycle's nodes for reuse. Older observations cannot constrain
+    // a newer authenticated snapshot or consume the bounded binding capacity.
+    for (std::map<Key,EnvironmentActorBinding>::iterator it=environmentActorBindings_.begin();
+         it!=environmentActorBindings_.end();)
+        if (it->second.epoch!=environmentActorEpoch_-1) environmentActorBindings_.erase(it++);
+        else ++it;
+}
+
+bool Replicator::encodeEnvironmentActor(const unsigned int local[5],u32* owner,unsigned int wire[5]) const {
+    if (!local || !owner || !wire || localId_>=MAX_PLAYERS) return false;
+    Character* c=engine::resolveCharByHand(local[3],local[4],local[0],local[1],local[2]);
+    unsigned int actual[5];
+    if (!c || !engine::readObjectHand(reinterpret_cast<RootObject*>(c),actual) ||
+        memcmp(actual,local,sizeof(actual))) return false;
+    const Key native=keyForInvLocalHand(local);
+    Key canonical=ownedWireKey(native);
+    std::map<Character*,Key>::const_iterator binding=canonicalOf_.find(c);
+    bool observed=false;
+    const bool scoped=environmentActorWorld_ && environmentActorWorldToken_ && environmentActorLoad_;
+    if (scoped && !environmentActorHost_ && environmentActorEpoch_ &&
+        !ownHands_.count(native) && !pinOwned_.count(native) &&
+        (binding==canonicalOf_.end() || !playerActorOwners_.count(binding->second))) {
+        std::map<Key,Driven>::const_iterator driven=
+            binding==canonicalOf_.end() ? targets_.end() : targets_.find(binding->second);
+        if (driven==targets_.end() || driven->second.streamOwner==0) {
+            for (std::map<Key,EnvironmentActorBinding>::const_iterator it=environmentActorBindings_.begin();
+                 it!=environmentActorBindings_.end();++it) {
+                const EnvironmentActorBinding& b=it->second;
+                if (b.epoch!=environmentActorEpoch_ || !(b.local==native)) continue;
+                EnvironmentAnchor identity;
+                if (b.ambiguous || observed || b.anchor.actorOwner!=0 ||
+                    playerActorOwners_.count(it->first) ||
+                    !engine::readEnvironmentActorIdentity(environmentActorWorld_,local,&identity) ||
+                    strcmp(b.anchor.sid,identity.sid) ||
+                    strcmp(b.anchor.instance,identity.instance)) return false;
+                canonical=it->first;observed=true;
+            }
+        }
+    }
+    if (observed) {
+        *owner=0;
+    } else if (binding!=canonicalOf_.end()) {
+        canonical=binding->second;
+        std::map<Key,Driven>::const_iterator driven=targets_.find(canonical);
+        if (driven==targets_.end() || !driven->second.lastSeenMs ||
+            driven->second.streamOwner>=MAX_PLAYERS) return false;
+        *owner=driven->second.streamOwner;
+    } else if (ownHands_.count(native) || pinOwned_.count(native)) {
+        std::map<Key,u32>::const_iterator claimed=playerActorOwners_.find(canonical);
+        if (claimed==playerActorOwners_.end() || claimed->second!=localId_) return false;
+        *owner=localId_;
+    } else {
+        EnvironmentAnchor identity;
+        if (scoped && !engine::readEnvironmentActorIdentity(environmentActorWorld_,local,&identity)) return false;
+        if (!playerActorOwners_.count(canonical) && hostBody_.count(canonical))
+            *owner=localId_; // ordinary published body
+        else if (scoped && environmentActorHost_ && localId_==0 &&
+                 !playerActorOwners_.count(canonical))
+            *owner=0; // pre-READY host saved actor
+        else return false;
+    }
+    wire[0]=canonical.t;wire[1]=canonical.c;wire[2]=canonical.cs;
+    wire[3]=canonical.i;wire[4]=canonical.s;
+    return true;
+}
+bool Replicator::resolveEnvironmentActor(u32 owner,const unsigned int wire[5],unsigned int local[5]) const {
+    if (owner>=MAX_PLAYERS || !wire || !local) return false;
+    const Key key=keyForInvLocalHand(wire);
+    Character* c=resolveEventChar(key);
+    if (!c) return false;
+    if (owner!=localId_) {
+        std::map<Key,Driven>::const_iterator driven=targets_.find(key);
+        std::map<Character*,Key>::const_iterator binding=canonicalOf_.find(c);
+        if (driven==targets_.end() || driven->second.streamOwner!=owner ||
+            !driven->second.lastSeenMs || binding==canonicalOf_.end() ||
+            !(binding->second==key)) return false;
+    }
+    unsigned int encoded[5];u32 actualOwner=MAX_PLAYERS;
+    return engine::readObjectHand(reinterpret_cast<RootObject*>(c),local) &&
+        encodeEnvironmentActor(local,&actualOwner,encoded) && actualOwner==owner &&
+        !memcmp(encoded,wire,5*sizeof(unsigned int));
+}
+bool Replicator::resolveEnvironmentActorAnchor(const EnvironmentAnchor& anchor,unsigned int local[5]) {
+    if (!local || !environmentActorWorld_ || !environmentActorWorldToken_ ||
+        !environmentActorLoad_ || anchor.present!=1 || anchor.type!=1 ||
+        anchor.actorOwner>=MAX_PLAYERS || anchor.actorKey[0]!=1 ||
+        !(anchor.actorKey[3] || anchor.actorKey[4]) ||
+        anchor.x!=0.0f || anchor.y!=0.0f || anchor.z!=0.0f ||
+        !anchor.sid[0] || !anchor.instance[0] ||
+        !memchr(anchor.sid,0,sizeof(anchor.sid)) ||
+        !memchr(anchor.instance,0,sizeof(anchor.instance))) return false;
+    unsigned int found[5];
+    if (!engine::findEnvironmentActorByIdentity(environmentActorWorld_,anchor,found)) return false;
+    const Key wire=keyForInvLocalHand(anchor.actorKey);
+    const Key native=keyForInvLocalHand(found);
+    if (anchor.actorOwner!=0) {
+        unsigned int streamed[5];
+        if (!resolveEnvironmentActor(anchor.actorOwner,anchor.actorKey,streamed) ||
+            memcmp(streamed,found,sizeof(found))) return false;
+        memcpy(local,found,sizeof(found));
+        return true;
+    }
+    if (environmentActorHost_) {
+        if (localId_!=0 || !(wire==native)) return false;
+    } else {
+        if (localId_==0 || !environmentActorEpoch_ || playerActorOwners_.count(wire)) return false;
+        std::map<Key,EnvironmentActorBinding>::iterator previous=environmentActorBindings_.find(wire);
+        if (previous!=environmentActorBindings_.end() &&
+            previous->second.epoch==environmentActorEpoch_) {
+            if (previous->second.ambiguous) return false;
+            if (!(previous->second.local==native) ||
+                strcmp(previous->second.anchor.sid,anchor.sid) ||
+                strcmp(previous->second.anchor.instance,anchor.instance)) {
+                previous->second.ambiguous=true;
+                return false;
+            }
+        }
+        for (std::map<Key,EnvironmentActorBinding>::iterator it=environmentActorBindings_.begin();
+             it!=environmentActorBindings_.end();++it)
+            if (!(it->first==wire) && it->second.epoch==environmentActorEpoch_ &&
+                (it->second.local==native ||
+                 (!strcmp(it->second.anchor.sid,anchor.sid) &&
+                  !strcmp(it->second.anchor.instance,anchor.instance)))) {
+                it->second.ambiguous=true;
+                return false;
+            }
+        Character* actor=engine::resolveCharByHand(found[3],found[4],found[0],found[1],found[2]);
+        std::map<Character*,Key>::const_iterator streamed=canonicalOf_.find(actor);
+        if (streamed!=canonicalOf_.end() && !(streamed->second==wire)) {
+            std::map<Key,Driven>::const_iterator driven=targets_.find(streamed->second);
+            if (playerActorOwners_.count(streamed->second) ||
+                (driven!=targets_.end() && driven->second.streamOwner!=0)) return false;
+        }
+        if (previous==environmentActorBindings_.end() && environmentActorBindings_.size()>=16384) {
+            for (std::map<Key,EnvironmentActorBinding>::iterator it=environmentActorBindings_.begin();
+                 it!=environmentActorBindings_.end() && environmentActorBindings_.size()>=16384;)
+                if (it->second.epoch!=environmentActorEpoch_) environmentActorBindings_.erase(it++);
+                else ++it;
+            if (environmentActorBindings_.size()>=16384) return false;
+        }
+        EnvironmentActorBinding& binding=environmentActorBindings_[wire];
+        binding.anchor=anchor;binding.local=native;
+        binding.epoch=environmentActorEpoch_;binding.ambiguous=false;
+    }
+    unsigned int roundtrip[5];u32 actualOwner=MAX_PLAYERS;
+    if (!encodeEnvironmentActor(found,&actualOwner,roundtrip) ||
+        actualOwner!=anchor.actorOwner ||
+        memcmp(roundtrip,anchor.actorKey,sizeof(roundtrip))) {
+        if (!environmentActorHost_) environmentActorBindings_.erase(wire);
+        return false;
+    }
+    memcpy(local,found,sizeof(found));
+    return true;
+}
+bool Replicator::queryClaimedActor(const unsigned int local[5],u32* owner,unsigned int canonical[5]) const {
+    u32 source=MAX_PLAYERS;
+    if (!owner || !encodeEnvironmentActor(local,&source,canonical)) return false;
+    std::map<Key,u32>::const_iterator claim=playerActorOwners_.find(keyForInvLocalHand(canonical));
+    if (claim==playerActorOwners_.end() || claim->second>=MAX_PLAYERS) return false;
+    *owner=claim->second;
+    return true;
+}
+namespace {
+template<class Rows> void retireOwnerRows(Rows& rows,u32 owner,bool all) {
+    for (typename Rows::iterator it=rows.begin();it!=rows.end();)
+        if (all || it->first.first==owner) rows.erase(it++);
+        else ++it;
+}
+}
+bool Replicator::currentActorSource(const SourceCapture& source) const {
+    return source.valid() && actorSources_[source.ownerId].sameSource(source);
+}
+
+void Replicator::refreshActorSources(Inbound& in) {
+    SourceCapture current[MAX_PLAYERS];
+    in.actorSourceSnapshot(current);
+    for (u32 owner=0; owner<MAX_PLAYERS; ++owner) {
+        if (actorSources_[owner].valid() &&
+            !actorSources_[owner].sameSource(current[owner]))
+            retireActorSource(owner,false);
+        actorSources_[owner]=current[owner];
+    }
+}
+
+bool Replicator::actorPositionSource(GameWorld* gw, const Key& k,
+                                    const SourceCapture& source, float x, float z) const {
+    if (!currentActorSource(source)) return false;
+    std::map<Key,Driven>::const_iterator it=targets_.find(k);
+    if (it==targets_.end() || !it->second.interp.source().valid()) return true;
+    const SourceCapture& old=it->second.interp.source();
+    if (old.sameSource(source)) return source.sequence>=old.sequence;
+    // Incarnations are admitted above. Different owners require an actual
+    // ownership decision; a late packet cannot toggle a binding's source.
+    if (source.ownerId==0 && thrown_.count(k)) return true;
+    const u32 claimed=playerActorOwner(k);
+    if (claimed<MAX_PLAYERS)
+        return source.ownerId==claimed;
+    std::map<Key,ActorHandoff>::const_iterator handoff=actorHandoffs_.find(k);
+    if (handoff!=actorHandoffs_.end() && handoff->second.destination==source.ownerId)
+        return true;
+    if (!cellAuth_ || !gw || authorityFor(gw,x,z)!=source.ownerId) return false;
+    std::map<Key,CensusPos>::const_iterator cp=censusPos_.find(k);
+    if (cp!=censusPos_.end() && currentActorSource(cp->second.source) &&
+        npcCensusLedger_.fresh(cp->second.source.ownerId,nowMs()))
+        return authorityFor(gw,cp->second.x,cp->second.z)==source.ownerId;
+    EntityState previous;
+    return !it->second.interp.latest(cfg_,&previous,0,0,0) ||
+        authorityFor(gw,previous.x,previous.z)==source.ownerId;
+}
+
+bool Replicator::commitActorPosition(const Key& k, const SourceCapture& source) {
+    if (!currentActorSource(source)) return false;
+    Driven& d=targets_[k];
+#ifdef KENSHICOOP_NET_DIAG
+    const u64 previousSequence=d.interp.source().sequence;
+    const unsigned int previousSamples=d.interp.samples();
+#endif
+    if (d.interp.source().valid() && !d.interp.source().sameSource(source))
+        d.interp.retireSource(); // caller proved the current positional authority
+    if (!d.interp.commitPosition(source)) return false;
+    d.streamOwner=source.ownerId;
+    d.fresh=false; d.lastSeenMs=0;
+    d.haveActual=false; d.haveDest=false; d.parked=false;
+    d.walkHalted=false; d.walkStallF=0;
+    d.velPeak=0; d.moveSeenMs=0; d.wasMoving=false;
+    d.restEnterMs=0; d.walkBranchPrev=false; d.prevInterpMode=-1;
+#ifdef KENSHICOOP_NET_DIAG
+    static unsigned int commitLines=0;
+    if (commitLines<128) {
+        ++commitLines;
+        char line[384];
+        _snprintf(line,sizeof(line)-1,
+            "[npc-source] action=position-commit key=%u,%u,%u,%u,%u owner=%u world=%I64u incarnation=%I64u sequence=%I64u epoch=%u captureMs=%u previousSequence=%I64u previousSamples=%u",
+            k.t,k.c,k.cs,k.i,k.s,source.ownerId,source.world,source.incarnation,
+            source.sequence,source.epoch,source.captureMs,previousSequence,previousSamples);
+        line[sizeof(line)-1]=0; coop::logLine(line);
+    }
+#endif
+    return true;
+}
+
+void Replicator::retireActorSource(u32 owner, bool all) {
+    if (all || owner==0) environmentActorBindings_.clear();
+    for (std::map<Key,EnvironmentPickupActorBinding>::iterator binding=environmentPickupActorBindings_.begin();
+         binding!=environmentPickupActorBindings_.end();)
+        if (all || owner==0 || binding->second.anchor.actorOwner==owner) environmentPickupActorBindings_.erase(binding++);
+        else ++binding;
+    for (u32 id=0; id<MAX_PLAYERS; ++id)
+        if (all || id==owner) actorSources_[id]=SourceCapture();
+    if (all) { peerClock_.clear(); npcCensusLedger_.clear(); censusRecvMs_=0; }
+    else { peerClock_.erase(owner); npcCensusLedger_.retire(owner); }
+    retireOwnerRows(censusPrev_,owner,all);
+    for (std::map<Key,u32>::iterator it=censusSource_.begin();it!=censusSource_.end();) {
+        if (all || it->second==owner) {
+            censusHands_.erase(it->first); censusPos_.erase(it->first);
+            censusFix_.erase(it->first); censusFrozen_.erase(it->first);
+            parkMs_.erase(it->first); censusSource_.erase(it++);
+        } else ++it;
+    }
+    for (std::deque<InboundSpawnInfo>::iterator it=spawnInfoPend_.begin();
+         it!=spawnInfoPend_.end();)
+        if (all || it->source.ownerId==owner) it=spawnInfoPend_.erase(it); else ++it;
+    for (std::map<Character*,Key>::iterator it=canonicalOf_.begin();it!=canonicalOf_.end();) {
+        std::map<Key,Driven>::const_iterator d=targets_.find(it->second);
+        if (all || (d!=targets_.end() && (d->second.streamOwner==owner ||
+            d->second.interp.source().ownerId==owner))) canonicalOf_.erase(it++);
+        else ++it;
+    }
+    for (std::map<Key,Driven>::iterator it=targets_.begin();it!=targets_.end();++it) {
+        Driven& d=it->second;
+        if (!all && d.streamOwner!=owner && d.interp.source().ownerId!=owner) continue;
+        d.interp.retireSource(); d.streamOwner=OWNER_ID_ALL;
+        d.lastSeenMs=0; d.fresh=false; d.haveActual=false;
+        d.haveDest=false; d.parked=false; d.walkHalted=false; d.walkStallF=0;
+        d.velPeak=0; d.moveSeenMs=0; d.wasMoving=false;
+        d.restEnterMs=0; d.walkBranchPrev=false; d.prevInterpMode=-1;
+        d.taskApplied=false; d.taskBad=false; d.taskRetries=0; d.taskTick=0;
+        censusFix_.erase(it->first); censusFrozen_.erase(it->first);
+        parkMs_.erase(it->first);
+        // Reliable death/KO/carry/furniture state is not a positional sample.
+    }
+}
+
+void Replicator::onPeerDisconnected(GameWorld* gw,u32 owner) {
+    const bool all=owner==OWNER_ID_ALL || (!isHostRole() && owner==0);
+    if (!all && owner>=MAX_PLAYERS) return;
+    if (all) retireEnvironmentPickups(OWNER_ID_ALL,false);
+    else retireEnvironmentPickups(owner,false);
+    announcedPlayerActors_.clear(); playerClaimPeers_=0;
+    if (all)
+        for (u32 id=0;id<MAX_PLAYERS;++id) retireInventoryPeer(gw,id);
+    else retireInventoryPeer(gw,owner);
+    retireActorSource(owner,all);
+    retireOwnerRows(invPending_,owner,all);
+    retireOwnerRows(invRevision_,owner,all);
+    retireOwnerRows(pendingXfers_,owner,all);
+    // Terminal world requests and verdicts survive connection-only retirement:
+    // identity-only retries must not become a second, preimage-less admission.
+    inventory_transaction::retireConnectionTransactions(transactionIntents_,appliedXfers_,
+        owner,all,INV_OP_WORLD_PICKUP);
+    for (std::map<Key,InvRecv>::iterator it=invRecv_.begin();it!=invRecv_.end();)
+        if (all || it->second.ownerId==owner) invRecv_.erase(it++); else ++it;
+    for (std::map<Key,u32>::iterator it=inventoryResyncActors_.begin();it!=inventoryResyncActors_.end();)
+        if (all || it->second==owner) inventoryResyncActors_.erase(it++); else ++it;
+    for (std::map<Key,std::pair<u32,u32> >::iterator it=inventoryAwaitingActorAck_.begin();it!=inventoryAwaitingActorAck_.end();)
+        if (all || it->second.first==owner) inventoryAwaitingActorAck_.erase(it++); else ++it;
+    if (all) { inventoryResyncPeers_.clear();inventoryCheckpointAcks_.clear(); }
+    else inventoryResyncPeers_.erase(owner);
+    for (std::map<Key,CarryPlacement>::iterator it=carryPlacements_.begin();it!=carryPlacements_.end();)
+        if (all || it->second.owner==owner || playerActorOwner(it->first)==owner)
+            carryPlacements_.erase(it++); else ++it;
+    for (std::map<Key,EventPacket>::iterator it=pendingFurnitureEvents_.begin();it!=pendingFurnitureEvents_.end();)
+        if (all || it->second.ownerId==owner || playerActorOwner(it->first)==owner) {
+            furnitureEnterApplied_.erase(it->first);pendingFurnitureEvents_.erase(it++);
+        } else ++it;
+    if (all) furnitureEnterApplied_.clear();
+    for (std::map<PoseFixtureKey,PoseFixtureRow>::iterator it=poseFixtureMap_.begin();it!=poseFixtureMap_.end();)
+        if (all || it->first.first==owner) poseFixtureMap_.erase(it++); else ++it;
+    for (std::map<Key,FixtureRow>::iterator it=fixtureMap_.begin();it!=fixtureMap_.end();++it) {
+        if (all) memset(it->second.seqSeen,0,sizeof(it->second.seqSeen));
+        else it->second.seqSeen[owner]=0;
+    }
+    for (std::map<Key,DoorRow>::iterator it=doorRows_.begin();it!=doorRows_.end();++it)
+        sync::doorRetirePeerSequences(it->second.seqSeen,owner,all);
+}
 
 } // namespace coop

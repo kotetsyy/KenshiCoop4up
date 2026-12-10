@@ -1,7 +1,7 @@
 // ReplicatorItems.cpp - item planes (monolith split from Replicator.cpp,
 // 2026-07-12): publishInventories/applyInventories (Phase 4a container
 // contents), publishWorldItems/applyWorldItems (Phase W1 ground-item
-// proxies), detectAndPublishWeaponDrops + applyWeaponDrops/Pickups (Phase W2
+// proxies), detectAndPublishWeaponDrops + applyGroundGear (Phase W2
 // gear conservation) and the protocol 37 cross-owner transfer intents
 // (xferRebase/xferPendingLoss/wdSuppressed/detectAndPublishTransfers/
 // applyTransfers).
@@ -13,14 +13,1136 @@
 
 #include "ReplicatorUtil.h"
 #include "../../netproto/ContentHash.h"
+#include "../game/EngineScenario.h"
+#include "../game/InventoryTransactionBridge.h"
+#include "../core/InventoryTransactionRules.h"
+#include "../core/InventorySnapshotAssembler.h"
+#include "EnvironmentItemsSync.h"
+#include "../net/NativeValues.h"
 
 namespace coop {
+namespace {
+// Observe the exact request boundary/first blocking stage, not a retry timer.
+// Fixed harness-only storage caps this diagnostic at 128 lines per process.
+inline void traceEnvironmentPickupStage(const InvXferPacket& p,const char* stage,u32 value=0,
+        const unsigned int* actor=0) {
+#ifdef KENSHICOOP_HARNESS
+    struct Seen { u64 world;u32 load,owner,id;const char* stage; };
+    static Seen seen[128];static unsigned count=0;
+    for (unsigned i=0;i<count;++i)
+        if (seen[i].world==p.worldToken && seen[i].load==p.worldLoadId &&
+            seen[i].owner==p.ownerId && seen[i].id==p.xferId && !strcmp(seen[i].stage,stage)) return;
+    if (count==128) return;
+    Seen& entry=seen[count++];entry.world=p.worldToken;entry.load=p.worldLoadId;
+    entry.owner=p.ownerId;entry.id=p.xferId;entry.stage=stage;
+    static const unsigned int absent[5]={0};if (!actor) actor=absent;
+    Character* physical=actor[0]==1?engine::resolveCharByHand(actor[3],actor[4],actor[0],actor[1],actor[2]):0;
+    float x=0,y=0,z=0;bool pending=false;
+    const bool poseRead=physical && engine::readPos(physical,&x,&y,&z);
+    const int task=physical?engine::readTaskKey(physical):-1;
+    const bool orderRead=physical && engine::environmentPickupOrderPending(actor,&pending);
+    char line[1024];_snprintf(line,sizeof(line)-1,
+        "[environment-pickup] STAGE observeOnly=1 stage=%s owner=%u id=%u world=%I64u load=%u scope=%u region=%d,%d source=%I64u sourceEpoch=%u sourceDigest=%08x actorRevision=%u actorDigest=%08x wire=%u,%u,%u,%u,%u actor=%u,%u,%u,%u,%u value=%u poseRead=%u pos=%.9g,%.9g,%.9g task=%d orderRead=%u orderPending=%u cap=128",
+        stage,p.ownerId,p.xferId,p.worldToken,p.worldLoadId,p.worldScopeId,p.worldRegionX,p.worldRegionZ,
+        p.worldObjectId,p.sourceRevision,p.worldDigest,p.actorRevision,p.worldActorDigest,
+        p.dType,p.dContainer,p.dContainerSerial,p.dIndex,p.dSerial,
+        actor[0],actor[1],actor[2],actor[3],actor[4],value,poseRead?1u:0u,x,y,z,task,orderRead?1u:0u,pending?1u:0u);
+    line[sizeof(line)-1]=0;
+    try { coop::logLine(line); } catch (...) {} // Observation cannot change pickup admission.
+#else
+    (void)p;(void)stage;(void)value;(void)actor;
+#endif
+}
+bool pickupNativeAfterimage(GameWorld* gw,const engine::EnvironmentNativeRow& source,
+        const unsigned int actor[5],const std::vector<engine::EnvironmentNativeRow>& native,bool consumed) {
+    unsigned matches=0;
+    for (unsigned n=0;n<native.size();++n) {
+        if (source.object.loadedSource.present) {
+            const bool identity=!memcmp(native[n].hand,source.hand,20) ||
+                environment::sameLoadedKey(native[n].localLoadedSource,source.localLoadedSource) ||
+                environment::sameLoadedKey(native[n].object.loadedSource,source.object.loadedSource);
+            if (!identity) continue;
+            if (++matches!=1 || consumed || memcmp(native[n].hand,source.hand,20) ||
+                !environment::sameProtectedLoadedWitness(native[n].object,source.object) ||
+                !environment::sameLoadedNative(native[n].localLoadedSource,source.localLoadedSource) ||
+                native[n].loadedWitness.sourceRecordToken!=source.loadedWitness.sourceRecordToken ||
+                native[n].loadedWitness.nativeOnGround!=source.loadedWitness.nativeOnGround ||
+                native[n].loadedWitness.identityGeneration!=source.loadedWitness.identityGeneration) return false;
+        } else if (environment::runtimePickupSource(source.object)) {
+            const environment::RuntimeProceduralWitness& before=source.runtimeWitness;
+            const environment::RuntimeProceduralWitness& after=native[n].runtimeWitness;
+            if (memcmp(native[n].hand,source.hand,sizeof(source.hand)) &&
+                (!before.object || before.object!=after.object)) continue;
+            if (++matches!=1 || consumed || !environment::runtimePickupSource(native[n].object) ||
+                !environment::sameNative(native[n].object,source.object) ||
+                memcmp(native[n].hand,source.hand,sizeof(source.hand)) ||
+                memcmp(before.hand,source.hand,sizeof(source.hand)) ||
+                memcmp(after.hand,native[n].hand,sizeof(native[n].hand)) ||
+                !before.object || before.object!=after.object ||
+                !before.birthRevision || before.birthRevision!=after.birthRevision ||
+                before.identityGeneration!=after.identityGeneration ||
+                before.environmentGeneration!=after.environmentGeneration ||
+                before.worldToken!=after.worldToken || before.load!=after.load ||
+                before.nativeOnGround!=after.nativeOnGround) return false;
+        } else if (environment::sameGroupKey(native[n].object.group,source.object.group)) {
+            if (++matches!=1 || memcmp(&native[n].groupSource,&source.groupSource,sizeof(source.groupSource)) ||
+                (consumed?native[n].object.group.occupied:
+                    !environment::sameNative(native[n].object,source.object))) return false;
+        }
+    }
+    return environment::relocatablePickupSource(source.object) && consumed
+        ? !matches && engine::environmentPickupSourceConsumed(gw,actor,source)
+        : matches==1 && (!(source.serializedWitness.captureToken ||
+            environment::runtimePickupSource(source.object)) || engine::environmentPickupSourceCurrent(gw,source));
+}
+#ifdef KENSHICOOP_HARNESS
+// Scenario baselines do not know the sender's causal IDs. All source, recipe
+// and actor fields still match exactly; journal authentication omits nothing.
+bool pickupObservationRequestMatches(const InvXferPacket& actual,const InvXferPacket& expected,bool baseline) {
+    return actual.type==expected.type && actual.operation==expected.operation &&
+        actual.ownerId==expected.ownerId && (baseline && !expected.xferId || actual.xferId==expected.xferId) &&
+        actual.sType==expected.sType && actual.sContainer==expected.sContainer &&
+        actual.sContainerSerial==expected.sContainerSerial && actual.sIndex==expected.sIndex &&
+        actual.sSerial==expected.sSerial && actual.dType==expected.dType &&
+        actual.dContainer==expected.dContainer && actual.dContainerSerial==expected.dContainerSerial &&
+        actual.dIndex==expected.dIndex && actual.dSerial==expected.dSerial &&
+        !memcmp(actual.stringID,expected.stringID,sizeof(actual.stringID)) &&
+        actual.itemType==expected.itemType && actual.quantity==expected.quantity &&
+        actual.quality==expected.quality && actual.level==expected.level &&
+        !memcmp(actual.manufacturer,expected.manufacturer,sizeof(actual.manufacturer)) &&
+        !memcmp(actual.material,expected.material,sizeof(actual.material)) &&
+        actual.contentsPresent==expected.contentsPresent && actual.contentsCount==expected.contentsCount &&
+        actual.sourceRevision==expected.sourceRevision && actual.quotedTotal==expected.quotedTotal &&
+        (baseline && !expected.actorRevision || actual.actorRevision==expected.actorRevision) &&
+        actual.worldToken==expected.worldToken && actual.worldObjectId==expected.worldObjectId &&
+        actual.worldLoadId==expected.worldLoadId && actual.worldScopeId==expected.worldScopeId &&
+        actual.worldDigest==expected.worldDigest &&
+        (baseline && !expected.worldActorDigest || actual.worldActorDigest==expected.worldActorDigest) &&
+        actual.worldRegionX==expected.worldRegionX && actual.worldRegionZ==expected.worldRegionZ;
+}
+#endif
+}
+void Replicator::bindEnvironmentPickups(EnvironmentItemsSync* authority) {
+    environmentPickupAuthority_=authority;
+    if (authority) authority->setPickupRecoveryPublisher(
+        static_cast<EnvironmentItemsSync::PickupRecoveryPublisher>(&Replicator::publishEnvironmentPickupRecovery),this);
+    engine::setEnvironmentPickupOrderHandler(&Replicator::environmentPickupOrder,this);
+}
+bool Replicator::environmentPickupOrder(void* context,Character* actor,Item* item) {
+    return context && static_cast<Replicator*>(context)->beginEnvironmentPickup(actor,item);
+}
+bool Replicator::captureWorldPickupActor(const unsigned int actor[5],std::vector<InvItemEntry>& out) const {
+    static std::vector<engine::NativeEnvironmentInventoryRow> native; // game thread, reused storage
+    if (!engine::captureEnvironmentPickupInventory(environmentActorWorld_,actor,native)) return false;
+    out.resize(native.size());
+    for (unsigned i=0;i<native.size();++i) out[i]=native[i].item;
+    return inventory_transaction::checkpointParentsValid(out.empty()?0:&out[0],(unsigned)out.size());
+}
+#ifdef KENSHICOOP_HARNESS
+bool Replicator::queryScenarioEnvironmentHostNativePickup(GameWorld* gw,const InvXferPacket& expected,
+        const unsigned int oldChildHand[5],InvXferPacket& admitted) const {
+    if (!gw || gw!=environmentActorWorld_ || !isHostRole() || !environmentActorHost_ ||
+        !environmentPickupAuthority_ || !oldChildHand || !(oldChildHand[3]|oldChildHand[4]) ||
+        expected.type!=PKT_INV_XFER || expected.operation!=INV_OP_WORLD_PICKUP ||
+        expected.ownerId>=MAX_PLAYERS || !expected.worldToken || !expected.worldLoadId ||
+        expected.worldToken!=environmentActorWorldToken_ || expected.worldLoadId!=environmentActorLoad_ ||
+        environmentPickupAuthority_->regionReady(expected.worldRegionX,expected.worldRegionZ)) return false;
+    const unsigned generation=engine::groundItemIdentityGeneration();
+    const WorldPickup* matched=0;
+    for (std::map<TransferId,WorldPickup>::const_iterator it=worldPickups_.begin();it!=worldPickups_.end();++it) {
+        const WorldPickup& w=it->second;
+        if (!pickupObservationRequestMatches(w.request,expected,true)) continue;
+        if (matched || it->first!=inventory_transaction::operationId(w.request) ||
+            memcmp(w.source.hand,oldChildHand,sizeof(w.source.hand))) return false;
+        matched=&w;
+    }
+    if (!matched) return false;
+    const WorldPickup& w=*matched;const InvXferPacket& p=w.request;
+    if (!nativeValueValid(p) || w.generation!=generation || !w.sent || !w.submitted ||
+        !w.preimageReady || !w.preimageInstalled || w.preimageApplying || w.checkpointApplying ||
+        w.retired || w.rejected || w.proven || w.verdict || w.checkpoint || w.checkpointPublished ||
+        w.source.replica || !environment::pickupSourceValid(w.source.object) ||
+        !w.source.object.group.present || !w.source.object.group.occupied ||
+        w.source.object.id!=p.worldObjectId || !w.source.groupSource.complete ||
+        w.source.groupSource.identityGeneration!=generation ||
+        !environmentPickupAuthority_->pickupReservationCurrent(p) ||
+        !engine::environmentPickupActorPending(w.actor) || !engine::inventoryCheckpointPending(w.actor) ||
+        engine::nativeEnvironmentGroupMutationUnresolved(gw,w.source.groupSource)) return false;
+    const std::map<TransferId,InvXferPacket>::const_iterator journal=
+        transactionIntents_.find(inventory_transaction::operationId(p));
+    if (journal==transactionIntents_.end() || !pickupObservationRequestMatches(p,journal->second,false)) return false;
+    const InvItemEntry& item=w.source.object.item;
+    if (item.itemType!=p.itemType || item.quantity!=p.quantity || item.quality!=p.quality || item.level!=p.level ||
+        memcmp(item.stringID,p.stringID,sizeof(item.stringID)) ||
+        memcmp(item.manufacturer,p.manufacturer,sizeof(item.manufacturer)) ||
+        memcmp(item.material,p.material,sizeof(item.material)) ||
+        !inventory_transaction::checkpointParentsValid(w.before.empty()?0:&w.before[0],(unsigned)w.before.size()) ||
+        inventorySnapshotDigest(w.before.empty()?0:&w.before[0],(unsigned)w.before.size())!=p.worldActorDigest) return false;
+    unsigned int actor[5],canonical[5];u32 owner=MAX_PLAYERS;
+    if (!resolveEnvironmentActor(p.ownerId,&p.dType,actor) || memcmp(actor,w.actor,sizeof(actor)) ||
+        !queryClaimedActor(actor,&owner,canonical) || owner!=p.ownerId ||
+        memcmp(canonical,&p.dType,sizeof(canonical)) ||
+        ownsInventoryLocalHand(actor)!=(p.ownerId==localId_)) return false;
+    // Same complete native source/actor witnesses as normal completion, but no
+    // provePickup, actor release, publication, revision allocation or queue pump.
+    static std::vector<engine::EnvironmentNativeRow> native;
+    static std::vector<InvItemEntry> after;
+    procedural::NativeCensusFence census;
+    if (!captureWorldPickupActor(actor,after) ||
+        !engine::captureEnvironmentItems(gw,p.worldRegionX,p.worldRegionZ,native,&census,0,true) ||
+        !census.current(engine::environmentOriginRevision()) ||
+        !pickupNativeAfterimage(gw,w.source,actor,native,true) ||
+        !inventory_transaction::pickupConserved(w.before.empty()?0:&w.before[0],(unsigned)w.before.size(),
+            after.empty()?0:&after[0],(unsigned)after.size(),item,p.quantity)) return false;
+    const engine::EnvironmentNativeRow* empty=0;
+    for (unsigned i=0;i<native.size();++i)
+        if (environment::sameGroupKey(native[i].object.group,w.source.object.group)) {
+            if (empty) return false;
+            empty=&native[i];
+        }
+    double nativeHours=0;float nativeHourLength=0;
+    if (!empty || !(empty->object.group.respawnTime>0.0f) ||
+        !engine::readGameClock(gw,&nativeHours,&nativeHourLength) ||
+        !procedural::detail::finite(nativeHours) || !procedural::detail::finite(nativeHourLength) ||
+        !(nativeHourLength>0.0f)) return false;
+    // This is the actual native row, not a proposed catalogue/epoch. The helper
+    // derives its exact EMPTY shape from the retained source and real deadline.
+    EnvironmentItemObject observed=empty->object;observed.id=w.source.object.id;
+    environment::PickupEmptyTransitionProof proof={};
+    if (!environment::pickupEmptyTransition(w.source.object,observed,empty->object,true,true,false,nativeHours,proof))
+        return false;
+    owner=MAX_PLAYERS;
+    if (gw!=environmentActorWorld_ || !isHostRole() || !environmentActorHost_ ||
+        environmentActorWorldToken_!=p.worldToken || environmentActorLoad_!=expected.worldLoadId ||
+        generation!=engine::groundItemIdentityGeneration() ||
+        !resolveEnvironmentActor(p.ownerId,&p.dType,actor) || memcmp(actor,w.actor,sizeof(actor)) ||
+        !queryClaimedActor(actor,&owner,canonical) || owner!=p.ownerId ||
+        memcmp(canonical,&p.dType,sizeof(canonical)) ||
+        ownsInventoryLocalHand(actor)!=(p.ownerId==localId_) ||
+        !engine::environmentPickupActorPending(actor) || !engine::inventoryCheckpointPending(actor) ||
+        !environmentPickupAuthority_->pickupReservationCurrent(p) ||
+        engine::nativeEnvironmentGroupMutationUnresolved(gw,w.source.groupSource) ||
+        environmentPickupAuthority_->regionReady(p.worldRegionX,p.worldRegionZ) ||
+        !census.current(engine::environmentOriginRevision())) return false;
+    admitted=p; // Only the retained authenticated request; never fill baseline IDs.
+    return true;
+}
+#endif
+bool Replicator::beginEnvironmentPickup(Character* actor,Item* item) {
+    if (!environmentActorWorld_ || !environmentPickupAuthority_) return false;
+    unsigned int child[5],nativeActor[5],wire[5];u32 owner=MAX_PLAYERS;
+    if (!engine::readObjectHand(reinterpret_cast<RootObject*>(item),child) ||
+        !engine::readObjectHand(reinterpret_cast<RootObject*>(actor),nativeActor)) return true;
+    const int managed=engine::environmentItemInteraction(child);
+    InvXferPacket p;memset(&p,0,sizeof(p));engine::EnvironmentNativeRow source={};
+    if (!environmentPickupAuthority_->describePickup(child,p,isHostRole()?0:&source))
+        return managed!=0;
+    // HOST NPC AI remains native. A driven peer player's AI is never its writer.
+    if (!queryClaimedActor(nativeActor,&owner,wire)) return !isHostRole();
+    if (owner!=localId_ || !ownsInventoryLocalHand(nativeActor) ||
+        inventoryCommitPending(nativeActor) || engine::inventoryCheckpointPending(nativeActor) ||
+        worldPickups_.size()>=MAX_PLAYERS*64 || worldPickupHistory_.size()+worldPickups_.size()>=4096 ||
+        transactionIntents_.size()>=4096) return true;
+    // Freeze before reading the exact preimage, including native worker mutations.
+    if (!engine::reserveEnvironmentPickupActor(nativeActor,child)) return true;
+    WorldPickup pending;pending.source=source;memcpy(pending.actor,nativeActor,20);
+    if (!captureWorldPickupActor(nativeActor,pending.before)) {
+        engine::releaseEnvironmentPickupActor(nativeActor);return true;
+    }
+    u32 hash=0;
+    for (unsigned i=0;i<pending.before.size();++i) hash+=invEntryHash(pending.before[i]);
+    p.type=PKT_INV_XFER;p.ownerId=owner;p.xferId=nextXferId_++;
+    if (!p.xferId) { engine::releaseEnvironmentPickupActor(nativeActor);return true; }
+    p.dType=wire[0];p.dContainer=wire[1];p.dContainerSerial=wire[2];p.dIndex=wire[3];p.dSerial=wire[4];
+    p.actorRevision=engine::observeInventoryRevision(nativeActor,hash);
+    p.worldActorDigest=inventorySnapshotDigest(pending.before.empty()?0:&pending.before[0],(unsigned)pending.before.size());
+    if ((isHostRole() && !environmentPickupAuthority_->validatePickup(p,pending.source)) ||
+        !environmentPickupAuthority_->reservePickup(p)) {
+        engine::releaseEnvironmentPickupActor(nativeActor);return true;
+    }
+    if (isHostRole() && !engine::authorizeEnvironmentPickupActor(nativeActor,child)) {
+        engine::releaseEnvironmentPickupActor(nativeActor);
+        environmentPickupAuthority_->releasePickup(p);return true;
+    }
+    pending.request=p;pending.generation=engine::groundItemIdentityGeneration();
+    pending.preimageReady=true;pending.submitted=isHostRole();
+    inventory_transaction::remember(transactionIntents_,p);
+    std::vector<InvItemEntry> before;before.swap(pending.before);
+    WorldPickup& stored=worldPickups_[inventory_transaction::operationId(p)];
+    stored=pending;stored.before.swap(before);
+    coop::logLine(isHostRole()?"[environment-pickup] HOST native order reserved":"[environment-pickup] JOIN deferred before native order");
+    return !isHostRole(); // HOST's original SDK call executes exactly once
+}
+bool Replicator::admitEnvironmentPickup(const InvXferPacket& p) {
+    if (!isHostRole() || !environmentPickupAuthority_ || !environmentActorWorld_ ||
+        p.ownerId==0 || p.ownerId>=MAX_PLAYERS || worldPickups_.size()>=MAX_PLAYERS*64 ||
+        worldPickupHistory_.size()+worldPickups_.size()>=4096) return false;
+    unsigned int wire[5]={p.dType,p.dContainer,p.dContainerSerial,p.dIndex,p.dSerial},actor[5];
+    const Key canonical=keyForInvLocalHand(wire);
+    std::map<Key,u32>::const_iterator claimed=playerActorOwners_.find(canonical);
+    if (claimed==playerActorOwners_.end() || claimed->second!=p.ownerId) {
+        traceEnvironmentPickupStage(p,"admit_claim_rejected",claimed==playerActorOwners_.end()?MAX_PLAYERS:claimed->second);return false;
+    }
+    if (!resolveEnvironmentActor(p.ownerId,wire,actor)) {
+        traceEnvironmentPickupStage(p,"admit_actor_unresolved");return false;
+    }
+    if (inventoryResyncPeers_.count(p.ownerId) || inventoryResyncActors_.count(canonical)) {
+        traceEnvironmentPickupStage(p,"admit_resync_pending",
+            (inventoryResyncPeers_.count(p.ownerId)?1u:0u)|(inventoryResyncActors_.count(canonical)?2u:0u),actor);return false;
+    }
+    if (inventoryAwaitingActorAck_.count(canonical)) {
+        traceEnvironmentPickupStage(p,"admit_checkpoint_ack_pending",inventoryAwaitingActorAck_.find(canonical)->second.second,actor);return false;
+    }
+    if (inventoryCommitPending(actor) || engine::environmentPickupActorPending(actor)) {
+#ifdef KENSHICOOP_HARNESS
+        traceEnvironmentPickupStage(p,"admit_native_inventory_pending",
+            (engine::containerInventoryAvailable(actor)?1u:0u)|(engine::environmentPickupActorPending(actor)?2u:0u)|
+            (engine::itemTransferPending(actor)?4u:0u)|(engine::inventoryCheckpointPending(actor)?8u:0u),actor);
+#endif
+        return false;
+    }
+    WorldPickup pending;
+    if (!environmentPickupAuthority_->validatePickup(p,pending.source)) {
+#ifdef KENSHICOOP_HARNESS
+        traceEnvironmentPickupStage(p,"admit_source_validation_rejected",
+            (environmentPickupAuthority_->pickupScopeCurrent(p)?1u:0u)|
+            (environmentPickupAuthority_->regionReady(p.worldRegionX,p.worldRegionZ)?2u:0u)|
+            (environmentPickupAuthority_->peerReady(p.ownerId)?4u:0u),actor);
+#endif
+        return false;
+    }
+    if (!environmentPickupAuthority_->reservePickup(p)) {
+        traceEnvironmentPickupStage(p,"admit_source_reservation_rejected",0,actor);return false;
+    }
+    if (!engine::reserveEnvironmentPickupActor(actor,pending.source.hand)) {
+        traceEnvironmentPickupStage(p,"admit_actor_reservation_rejected",0,actor);
+        environmentPickupAuthority_->releasePickup(p);return false;
+    }
+    pending.request=p;memcpy(pending.actor,actor,20);
+    pending.generation=engine::groundItemIdentityGeneration();pending.sent=true;
+    worldPickups_[inventory_transaction::operationId(p)]=pending;
+    traceEnvironmentPickupStage(p,"admitted_waiting_preimage",0,actor);
+    return true;
+}
+void Replicator::admitEnvironmentPickupReplica(const InvXferPacket& p) {
+    if (isHostRole() || !environmentPickupAuthority_ || !environmentActorWorld_) return;
+    const bool current=environmentPickupAuthority_->pickupScopeCurrent(p);
+    if (!current && !environmentPickupAuthority_->pickupScopePending(p)) return;
+    const WorldPickupReplicaId id(keyForInvLocalHand(&p.dType),
+        std::make_pair(inventory_transaction::operationId(p),p.worldScopeId));
+    std::map<WorldPickupReplicaId,WorldPickupReplica>::iterator prior=worldPickupReplicas_.find(id);
+    if (prior!=worldPickupReplicas_.end()) {
+        if (memcmp(&prior->second.command,&p,sizeof(p)))
+            coop::logLine("[environment-pickup] REJECT changed-payload replica checkpoint replay");
+        return; // completed records also prevent a second native insertion
+    }
+    if (worldPickupReplicas_.size()>=4096 || p.actorRevision!=p.xferId ||
+        (current && !environmentPickupAuthority_->stageReplicaPickup(p))) return;
+    WorldPickupReplica& replica=worldPickupReplicas_[id];
+    replica.command=p;replica.generation=engine::groundItemIdentityGeneration();
+    replica.admitted=current; // pending scoped authority cannot authorize native work
+}
+void Replicator::publishEnvironmentPickupReplicas(NetLink& net,WorldPickup& w) {
+    if (!environment::relocatablePickupSource(w.source.object) || !w.proven) return;
+    if (!w.checkpoint) w.checkpoint=engine::nextInventoryCheckpoint(w.actor);
+    const InvXferPacket& p=w.request;
+    const u32 key[5]={p.dType,p.dContainer,p.dContainerSerial,p.dIndex,p.dSerial};
+    // This is emitted only after HOST's complete native conservation proof.
+    // Every observer gets the immutable actor beforeimage before any afterimage.
+    net.queueInvSnapshot(0,0,key,w.before.empty()?0:&w.before[0],(unsigned)w.before.size(),
+        INV_FLAG_WORLD_BEFORE,w.checkpoint);
+    for (u32 peer=1;peer<MAX_PLAYERS;++peer) {
+        InvXferPacket commit;
+        if (!environmentPickupAuthority_->replicaPickupCommand(p,peer,w.checkpoint,commit)) continue;
+        w.observers.sent(peer,commit.worldLoadId,commit.worldScopeId,w.checkpoint);
+        std::vector<InvItemEntry> empty;net.queueInvXfer(commit,empty);
+    }
+}
+bool Replicator::publishEnvironmentActorCheckpoint(NetLink& net,const unsigned int actor[5],const u32 canonical[5],
+        u32 checkpoint,u32 recipient,const InvXferPacket* preferred,const std::vector<InvItemEntry>* image) {
+    if (!isHostRole() || !environmentPickupAuthority_ || !checkpoint) return false;
+    const Key key=keyForInvLocalHand(canonical);
+    std::map<Key,u32>::const_iterator claim=playerActorOwners_.find(key);
+    EnvironmentAnchor identity={};
+    if (claim==playerActorOwners_.end() || claim->second>=MAX_PLAYERS ||
+        ownsInventoryLocalHand(actor)!=(claim->second==localId_) ||
+        !engine::readEnvironmentPickupActorIdentity(environmentActorWorld_,actor,&identity)) return false;
+    identity.actorOwner=claim->second;memcpy(identity.actorKey,canonical,sizeof(identity.actorKey));
+    static std::vector<InvItemEntry> captured;
+    if (!image) {
+        if (!captureWorldPickupActor(actor,captured)) return false;
+        image=&captured;
+    }
+    if (!environmentActorCheckpointImages_.count(key) && environmentActorCheckpointImages_.size()>=4096) return false;
+    EnvironmentActorCheckpointImage& published=environmentActorCheckpointImages_[key];
+    if (published.generation!=engine::groundItemIdentityGeneration() ||
+        !inventory_transaction::equivalentCheckpoint(published.items.empty()?0:&published.items[0],(unsigned)published.items.size(),
+            image->empty()?0:&(*image)[0],(unsigned)image->size())) {
+        published.items=*image;published.revision=checkpoint;published.generation=engine::groundItemIdentityGeneration();
+    } else if (published.revision<checkpoint) published.revision=checkpoint;
+    if (recipient) return environmentPickupAuthority_->sendPickupActorCheckpoint(net,recipient,identity,checkpoint,preferred);
+    for (u32 peer=1;peer<MAX_PLAYERS;++peer)
+        environmentPickupAuthority_->sendPickupActorCheckpoint(net,peer,identity,checkpoint,preferred);
+    return true;
+}
+u32 Replicator::currentEnvironmentActorCheckpoint(const unsigned int actor[5],const u32 canonical[5],
+        const std::vector<InvItemEntry>& image) {
+    std::map<Key,EnvironmentActorCheckpointImage>::iterator published=environmentActorCheckpointImages_.find(keyForInvLocalHand(canonical));
+    if (published!=environmentActorCheckpointImages_.end() &&
+        published->second.generation==engine::groundItemIdentityGeneration() &&
+        inventory_transaction::equivalentCheckpoint(published->second.items.empty()?0:&published->second.items[0],
+            (unsigned)published->second.items.size(),image.empty()?0:&image[0],(unsigned)image.size())) {
+        const u32 current=engine::inventoryRevision(actor);
+        if (published->second.revision<current) published->second.revision=current;
+        return published->second.revision;
+    }
+    return engine::nextInventoryCheckpoint(actor); // the actual full native image changed
+}
+bool Replicator::resolveEnvironmentPickupActor(const Key& wire,u32 minimumCheckpoint,unsigned int local[5],u32* owner) {
+    if (isHostRole() || !environmentPickupAuthority_ || !environmentActorWorld_) return false;
+    const u32 canonical[5]={wire.t,wire.c,wire.cs,wire.i,wire.s};
+    EnvironmentAnchor identity={};u32 checkpoint=0;
+    if (!environmentPickupAuthority_->pickupActorCheckpoint(canonical,0,identity,&checkpoint) ||
+        checkpoint<minimumCheckpoint ||
+        !engine::findEnvironmentPickupActorByIdentity(environmentActorWorld_,identity,local)) return false;
+    const Key native=keyForInvLocalHand(local);
+    std::map<Key,u32>::const_iterator claimed=playerActorOwners_.find(wire);
+    if (claimed!=playerActorOwners_.end() && claimed->second!=identity.actorOwner) return false;
+    const bool own=ownsInventoryLocalHand(local);
+    if (own!=(identity.actorOwner==localId_)) return false;
+    for (std::map<Key,Key>::const_iterator alias=publishAsWire_.begin();alias!=publishAsWire_.end();++alias)
+        if (alias->first==native && !(alias->second==wire)) return false;
+    for (std::map<Key,EnvironmentPickupActorBinding>::const_iterator prior=environmentPickupActorBindings_.begin();
+         prior!=environmentPickupActorBindings_.end();++prior) {
+        if (prior->first==wire) {
+            if (!(prior->second.local==native) || memcmp(&prior->second.anchor,&identity,sizeof(identity))) return false;
+        } else if (prior->second.local==native) return false;
+    }
+    RootObject* physical=engine::resolveObjectByHand(local);
+    std::map<Character*,Key>::const_iterator streamed=canonicalOf_.find(reinterpret_cast<Character*>(physical));
+    if (streamed!=canonicalOf_.end() && !(streamed->second==wire)) return false;
+    if (!environmentPickupActorBindings_.count(wire) && environmentPickupActorBindings_.size()>=4096) return false;
+    EnvironmentPickupActorBinding& binding=environmentPickupActorBindings_[wire];
+    binding.anchor=identity;binding.local=native;binding.generation=engine::groundItemIdentityGeneration();
+    // This is an explicit scoped HOST ownership attestation. No entity pose,
+    // lastSeen timestamp, interpolation source or target clock is synthesized.
+    playerActorOwners_[wire]=identity.actorOwner;
+    if (owner) *owner=identity.actorOwner;
+    return true;
+}
+bool Replicator::environmentCheckpointHeld(const Key& wire) {
+    if (isHostRole()) return false;
+    std::map<Key,EnvironmentActorCheckpointImage>::iterator image=environmentActorCheckpointImages_.find(wire);
+    if (image==environmentActorCheckpointImages_.end()) return false;
+    EnvironmentActorCheckpointImage& checkpoint=image->second;
+    if (checkpoint.generation!=engine::groundItemIdentityGeneration()) {
+        checkpoint.precedence.finish();return false;
+    }
+    bool nativeObligation=false;
+    for (std::map<WorldPickupReplicaId,WorldPickupReplica>::const_iterator r=worldPickupReplicas_.begin();
+         r!=worldPickupReplicas_.end();++r)
+        if (r->first.first==wire && !r->second.completed && r->second.generation==checkpoint.generation &&
+            (r->second.native.attempted() || (!r->second.retired && environmentPickupAuthority_ &&
+                (environmentPickupAuthority_->pickupScopeCurrent(r->second.command) ||
+                 environmentPickupAuthority_->pickupScopePending(r->second.command))))) { nativeObligation=true;break; }
+    for (std::map<TransferId,WorldPickup>::const_iterator w=worldPickups_.begin();
+         !nativeObligation && w!=worldPickups_.end();++w)
+        if (keyForInvLocalHand(&w->second.request.dType)==wire && w->second.generation==checkpoint.generation &&
+            (w->second.checkpointApplying || engine::environmentPickupActorPending(w->second.actor)))
+            nativeObligation=true;
+    const u32 canonical[5]={wire.t,wire.c,wire.cs,wire.i,wire.s};
+    EnvironmentAnchor attested={};
+    const bool current=environmentActorWorld_ && environmentPickupAuthority_ &&
+        environmentPickupAuthority_->pickupActorCheckpoint(canonical,checkpoint.revision,attested);
+    const bool pending=environmentActorWorld_ && environmentPickupAuthority_ &&
+        environmentPickupAuthority_->pickupActorCheckpointPending(canonical,checkpoint.revision);
+    const u64 classified=environmentPickupAuthority_?environmentPickupAuthority_->pickupControlRevision():checkpoint.precedence.controlRevision;
+    return !checkpoint.precedence.ordinaryAllowed(classified,current,pending,nativeObligation);
+}
+void Replicator::finishEnvironmentCheckpoint(const Key& wire,u32 revision) {
+    std::map<Key,EnvironmentActorCheckpointImage>::iterator image=environmentActorCheckpointImages_.find(wire);
+    if (image!=environmentActorCheckpointImages_.end() && image->second.revision==revision)
+        image->second.precedence.finish();
+}
+void Replicator::retainEnvironmentPickup(WorldPickup& w) {
+    if (!isHostRole() || !w.proven || !environment::relocatablePickupSource(w.source.object)) return;
+    const TransferId id=inventory_transaction::operationId(w.request);
+    if (worldPickupHistory_.count(id)) return;
+    WorldPickup& history=worldPickupHistory_[id];
+    history.request=w.request;history.source=w.source;memcpy(history.actor,w.actor,20);
+    history.checkpoint=w.checkpoint;
+    history.generation=w.generation;history.proven=true;history.observers=w.observers;
+    history.before.swap(w.before);
+}
+bool Replicator::publishEnvironmentPickupRecovery(void* context,NetLink& net,i32 x,i32 z,
+        u32 peer,u32 load,u32 scope) {
+    return context && static_cast<Replicator*>(context)->publishEnvironmentPickupRecovery(net,x,z,peer,load,scope);
+}
+bool Replicator::publishEnvironmentPickupRecovery(NetLink& net,i32 x,i32 z,u32 peer,u32 load,u32 scope) {
+    if (!isHostRole() || !environmentPickupAuthority_) return false;
+    u32 epoch=0,checksum=0;
+    if (!environmentPickupAuthority_->pickupCatalogueRevision(x,z,&epoch,&checksum)) return false;
+    // Source order keeps the compact catalogue timeline monotonic on a first
+    // late request. A record is retained once, never per observer.
+    std::multimap<u32,WorldPickup*> ordered;
+    std::map<const EnvironmentLoadedSourceDescriptor*,u32,environment::LoadedKeyLess> latest;
+    std::map<u64,u32> latestRuntime;
+    for (unsigned pass=0;pass<2;++pass) {
+        std::map<TransferId,WorldPickup>& records=pass?worldPickups_:worldPickupHistory_;
+        for (std::map<TransferId,WorldPickup>::iterator i=records.begin();i!=records.end();++i) {
+            WorldPickup& w=i->second;
+            if (!w.proven || w.request.worldToken!=environmentActorWorldToken_ ||
+                w.generation!=engine::groundItemIdentityGeneration() || w.request.worldRegionX!=x ||
+                w.request.worldRegionZ!=z) continue;
+            if (environment::relocatablePickupSource(w.source.object)) {
+                u32& newest=w.source.object.loadedSource.present
+                    ? latest[&w.source.object.loadedSource] : latestRuntime[w.source.object.id];
+                if (newest<w.request.sourceRevision) newest=w.request.sourceRevision;
+            }
+            // Publish the original checkpoint/mask before any recovery ACK can
+            // arrive. History rows have already completed that publication.
+            if (pass && !w.checkpointPublished) continue;
+            if (w.observers.needs(peer,load,scope,epoch,checksum)) ordered.insert(std::make_pair(w.request.sourceRevision,&w));
+        }
+    }
+    for (std::multimap<u32,WorldPickup*>::iterator i=ordered.begin();i!=ordered.end();++i) {
+        WorldPickup& w=*i->second;unsigned int actor[5];
+        const Key wire=keyForInvLocalHand(&w.request.dType);
+        std::map<Key,u32>::const_iterator claim=playerActorOwners_.find(wire);
+        if (claim==playerActorOwners_.end()) return false;
+        if (!resolveEnvironmentActor(claim->second,&w.request.dType,actor)) {
+            // Source-stream retirement is not native actor destruction. The
+            // immutable proven operation retains this exact physical hand and
+            // canonical claim; read a real current UID/kit, never forge a pose.
+            EnvironmentAnchor physical={};
+            if (!engine::readEnvironmentPickupActorIdentity(environmentActorWorld_,w.actor,&physical)) return false;
+            memcpy(actor,w.actor,sizeof(w.actor));
+        }
+        std::vector<InvItemEntry> current;
+        if (!captureWorldPickupActor(actor,current)) return false;
+        const u32 key[5]={w.request.dType,w.request.dContainer,w.request.dContainerSerial,w.request.dIndex,w.request.dSerial};
+        const u32 checkpoint=currentEnvironmentActorCheckpoint(actor,key,current);
+        if (!checkpoint || !publishEnvironmentActorCheckpoint(net,actor,key,checkpoint,peer,&w.request,&current)) return false;
+        InvXferPacket grant;
+        const bool relocate=environment::relocatablePickupSource(w.source.object) &&
+            (w.source.object.loadedSource.present ? latest[&w.source.object.loadedSource] :
+                latestRuntime[w.source.object.id])==w.request.sourceRevision &&
+            environmentPickupAuthority_->pickupHistoryApplicable(w.request,w.source.object);
+        if (relocate) {
+            if (!environment::pickupReplicaCommand(w.request,peer,load,scope,w.checkpoint,grant)) return false;
+            net.queueInvSnapshot(0,0,key,w.before.empty()?0:&w.before[0],(unsigned)w.before.size(),
+                INV_FLAG_WORLD_BEFORE,w.checkpoint);
+            std::vector<InvItemEntry> empty;net.queueInvXfer(grant,empty);
+            if (!environmentPickupAuthority_->sendPickupCatalogue(net,w.request,peer)) return false;
+        }
+        // This is NEW native truth, not the historical one-pickup afterimage.
+        // Subsequent genuine trades/use need not satisfy that old delta again.
+        net.queueInvSnapshot(0,0,key,current.empty()?0:&current[0],(unsigned)current.size(),
+            INV_FLAG_TRANSACTION|INV_FLAG_CHECKPOINT|INV_FLAG_WORLD_AFTER,checkpoint);
+        w.observers.sent(peer,load,scope,checkpoint,epoch,checksum);
+    }
+    return true;
+}
+void Replicator::updateEnvironmentPickupReplicas(GameWorld* gw) {
+    if (isHostRole()) return;
+    for (std::map<WorldPickupReplicaId,WorldPickupReplica>::iterator it=worldPickupReplicas_.begin();
+         it!=worldPickupReplicas_.end();++it) {
+        WorldPickupReplica& r=it->second;const InvXferPacket& p=r.command;
+        if (r.completed) continue;
+        if (r.generation!=engine::groundItemIdentityGeneration()) { r.retired=true;continue; }
+        if (!r.admitted && !r.retired) {
+            if (environmentPickupAuthority_ && environmentPickupAuthority_->pickupScopeCurrent(p)) {
+                if (environmentPickupAuthority_->stageReplicaPickup(p)) r.admitted=true;
+                else r.retired=true;
+            } else if (environmentPickupAuthority_ && environmentPickupAuthority_->pickupScopePending(p)) continue;
+            else r.retired=true;
+        }
+        if (!environmentPickupAuthority_ || !environmentPickupAuthority_->pickupScopeCurrent(p)) {
+            if (!r.retired && environmentPickupAuthority_ && environmentPickupAuthority_->pickupScopePending(p)) continue;
+            r.retired=true;
+        }
+        if (!r.native.attempted() && environmentPickupAuthority_ &&
+            environmentPickupAuthority_->pickupReplicaSourceRevoked(p)) r.retired=true;
+        if (!r.beforeReady && !r.retired) continue;
+        if (r.retired && !r.native.attempted()) {
+            if (r.ownsReservation) engine::releaseEnvironmentPickupActor(r.actor);
+            r.ownsReservation=false;r.completed=true;r.native.finishCheckpoint();continue;
+        }
+        const Key wire=it->first.first;
+        unsigned int actor[5];
+        if (!resolveEnvironmentPickupActor(wire,r.retired?0:p.actorRevision,actor)) continue;
+        if ((r.actor[3]|r.actor[4]) && memcmp(r.actor,actor,20)) { r.retired=true;continue; }
+        std::vector<InvItemEntry> actual;
+        if (r.retired) {
+            if (!r.native.proven() && captureWorldPickupActor(actor,actual))
+                r.native.observe(actual.empty()?0:&actual[0],(unsigned)actual.size(),
+                    engine::environmentPickupSourceConsumed(gw,actor,r.source));
+            if (r.native.proven() && (r.ownsReservation || r.sharesRequestReservation)) {
+                engine::releaseEnvironmentPickupActor(actor);engine::setInventoryCheckpointPending(actor,true);
+                r.ownsReservation=r.sharesRequestReservation=false;
+            }
+            continue; // no retired grant can call SDK again
+        }
+        if (!r.sourceReady) {
+            engine::EnvironmentNativeRow source;
+            if (!environmentPickupAuthority_->bindReplicaPickup(p,source)) {
+                // A reconnect may bind an already observed physical consumption,
+                // but never infer it from saved absence alone.
+                for (std::map<WorldPickupReplicaId,WorldPickupReplica>::const_iterator old=worldPickupReplicas_.begin();
+                     old!=worldPickupReplicas_.end();++old) {
+                    const WorldPickupReplica& prior=old->second;
+                    if (&prior==&r || !(old->first.first==wire) || !prior.native.proven() ||
+                        prior.generation!=r.generation || prior.command.worldToken!=p.worldToken ||
+                        prior.command.worldObjectId!=p.worldObjectId || memcmp(prior.actor,actor,20) ||
+                        !environmentPickupAuthority_->pickupRecoveryCurrent(p,prior.source.object,true)) continue;
+                    r.native=prior.native;r.source=prior.source;memcpy(r.actor,actor,20);r.sourceReady=true;break;
+                }
+                if (!r.sourceReady) continue;
+            } else {
+                if (!environment::relocatablePickupSource(source.object)) continue;
+                bool attempted=false;
+                for (std::map<WorldPickupReplicaId,WorldPickupReplica>::const_iterator old=worldPickupReplicas_.begin();
+                     old!=worldPickupReplicas_.end();++old)
+                    if (&old->second!=&r && old->second.native.attempted() &&
+                        (environment::runtimePickupSource(source.object)
+                            ? old->second.native.matches(source.runtimeWitness)
+                            : old->second.native.matches(source.loadedWitness))) { attempted=true;break; }
+                if (attempted) { r.retired=true;continue; }
+                if (engine::environmentPickupActorPending(actor)) {
+                    bool ownRequest=r.ownsReservation;
+                    for (std::map<TransferId,WorldPickup>::const_iterator w=worldPickups_.begin();w!=worldPickups_.end();++w)
+                        if (!memcmp(w->second.actor,actor,20) && w->second.request.worldObjectId==p.worldObjectId &&
+                            w->second.request.worldToken==p.worldToken && !memcmp(w->second.source.hand,source.hand,20))
+                            { ownRequest=true;break; }
+                    if (!ownRequest) continue;
+                    r.sharesRequestReservation=!r.ownsReservation;
+                } else {
+                    if (!engine::reserveEnvironmentPickupActor(actor,source.hand)) continue;
+                    r.ownsReservation=true;
+                }
+                memcpy(r.actor,actor,20);r.source=source;
+                if (!captureWorldPickupActor(actor,actual)) continue;
+                const InvItemEntry* before=actual.empty()?0:&actual[0];
+                const unsigned count=(unsigned)actual.size();
+                const bool bound=environment::runtimePickupSource(source.object)
+                    ? r.native.bind(source.object,source.runtimeWitness,before,count,ownsInventoryLocalHand(actor))
+                    : r.native.bind(source.object,source.loadedWitness,before,count,ownsInventoryLocalHand(actor));
+                if (!bound) continue;
+                r.sourceReady=true;
+            }
+        }
+        if (!r.native.attempted()) {
+            if (!engine::environmentPickupSourceCurrent(gw,r.source) ||
+                !engine::authorizeEnvironmentPickupActor(actor,r.source.hand) ||
+                !(environment::runtimePickupSource(r.source.object)
+                    ? r.native.attempt(r.source.runtimeWitness) : r.native.attempt(r.source.loadedWitness))) continue;
+            engine::relocateEnvironmentPickupReplica(gw,actor,r.source);
+            engine::revokeEnvironmentPickupActor(actor);
+        }
+        if (!r.native.proven() && captureWorldPickupActor(actor,actual) &&
+            r.native.observe(actual.empty()?0:&actual[0],(unsigned)actual.size(),
+                engine::environmentPickupSourceConsumed(gw,actor,r.source)))
+            coop::logLine("[environment-pickup] REPLICA-PROVEN exact native source and actor conservation");
+        if (r.native.proven() && (r.ownsReservation || r.sharesRequestReservation)) {
+            // Permit another exact source reservation on this actor, while the
+            // complete checkpoint fence remains closed until all sources agree.
+            engine::releaseEnvironmentPickupActor(actor);engine::setInventoryCheckpointPending(actor,true);
+            r.ownsReservation=r.sharesRequestReservation=false;
+        }
+    }
+}
+void Replicator::publishInventoryCheckpointAcks(NetLink& net,u32 owner) {
+    if (isHostRole()) return;
+    for (std::map<Key,InventoryCheckpointAck>::iterator ack=inventoryCheckpointAcks_.begin();
+         ack!=inventoryCheckpointAcks_.end();) {
+        // Only a world-operation checkpoint closes both native planes.
+        // Unrelated reconnect/commerce ACKs retain their ordinary lifetime.
+        if (ack->second.environment && (!environmentActorWorld_ || !environmentPickupAuthority_ ||
+            !environmentPickupAuthority_->allLoadedRegionsReady())) { ++ack;continue; }
+        u32 key[5]={ack->first.t,ack->first.c,ack->first.cs,ack->first.i,ack->first.s};
+        net.queueInvSnapshot(owner,0,key,0,0,INV_FLAG_CHECKPOINT_ACK,ack->second.revision);
+        inventoryCheckpointAcks_.erase(ack++);
+    }
+}
+void Replicator::retireEnvironmentPickups(u32 owner,bool worldReset) {
+    if (worldReset || owner==OWNER_ID_ALL || owner==0) {
+        worldPickupReplicaBefores_.clear();
+        for (std::map<std::pair<u32,Key>,InboundInv>::iterator p=invPending_.begin();p!=invPending_.end();)
+            if (p->second.flags & INV_FLAG_WORLD_AFTER) invPending_.erase(p++);else ++p;
+        for (std::map<Key,InvRecv>::iterator r=invRecv_.begin();r!=invRecv_.end();++r)
+            if (r->second.environment) {
+                r->second.dirty=false;r->second.transaction=false;r->second.checkpoint=false;
+            }
+        for (std::map<Key,EnvironmentActorCheckpointImage>::iterator image=environmentActorCheckpointImages_.begin();
+             image!=environmentActorCheckpointImages_.end();++image) image->second.precedence.finish();
+    }
+    for (std::map<TransferId,WorldPickup>::iterator history=worldPickupHistory_.begin();history!=worldPickupHistory_.end();) {
+        if (history->second.generation!=engine::groundItemIdentityGeneration()) {
+            worldPickupHistory_.erase(history++);continue;
+        }
+        if (owner<MAX_PLAYERS) history->second.observers.retire(owner);
+        else for (u32 peer=1;peer<MAX_PLAYERS;++peer) history->second.observers.retire(peer);
+        ++history;
+    }
+    for (std::map<WorldPickupReplicaId,WorldPickupReplica>::iterator it=worldPickupReplicas_.begin();
+         it!=worldPickupReplicas_.end();) {
+        WorldPickupReplica& r=it->second;
+        if (r.generation!=engine::groundItemIdentityGeneration()) {
+            worldPickupReplicas_.erase(it++);continue;
+        }
+        if (worldReset || owner==OWNER_ID_ALL || owner==0) {
+            // A same-generation disconnect is not native destruction. Never
+            // replay its retained hand in a new source scope or release a mixed kit.
+            if (!r.completed) r.retired=true;
+            if (!r.native.attempted()) {
+                if (r.ownsReservation) engine::releaseEnvironmentPickupActor(r.actor);
+                r.ownsReservation=false;r.completed=true;r.native.finishCheckpoint();
+            }
+        }
+        ++it;
+    }
+    for (std::map<TransferId,WorldPickup>::iterator it=worldPickups_.begin();
+         it!=worldPickups_.end();) {
+        WorldPickup& pending=it->second;
+        if (owner<MAX_PLAYERS) pending.observers.retire(owner);
+        else for (u32 peer=1;peer<MAX_PLAYERS;++peer) pending.observers.retire(peer);
+        if (worldReset) {
+            if (isHostRole() && pending.preimageApplying &&
+                pending.generation==engine::groundItemIdentityGeneration()) {
+                pending.retired=true;++it;continue; // partial native writes still own the immutable recovery image
+            }
+            if (!isHostRole() && pending.sent &&
+                pending.generation==engine::groundItemIdentityGeneration()) {
+                pending.retired=true;++it;continue; // retain an unresolved owned actor through reconnect
+            }
+            // Cancel by exact current-generation SDK identity, never an old pointer.
+            // If cancellation faults, revoke insertion and retain the frozen actor
+            // until cancellation or actual native-world teardown is observable.
+            if (pending.generation==engine::groundItemIdentityGeneration() && pending.submitted) {
+                engine::revokeEnvironmentPickupActor(pending.actor);
+                if (!engine::cancelEnvironmentPickupOrder(pending.actor)) { pending.retired=true;++it;continue; }
+            }
+            if (pending.generation==engine::groundItemIdentityGeneration()) engine::releaseEnvironmentPickupActor(pending.actor);
+            if (environmentPickupAuthority_) environmentPickupAuthority_->releasePickup(pending.request);
+            retainEnvironmentPickup(pending);
+            worldPickups_.erase(it++);
+        } else {
+            if (owner==OWNER_ID_ALL || pending.request.ownerId==owner || (!isHostRole() && owner==0)) pending.retired=true;
+            if (owner<MAX_PLAYERS) pending.checkpointPeers&=~(1u<<owner);
+            else pending.checkpointPeers=0;
+            ++it;
+        }
+    }
+}
+void Replicator::updateEnvironmentPickups(GameWorld* gw,NetLink& net,bool ordinaryInventorySync) {
+    if (!environmentActorWorld_ || environmentActorWorld_!=gw || !environmentPickupAuthority_) return;
+    engine::pumpEnvironmentPickupOrders();
+    updateEnvironmentPickupReplicas(gw);
+    publishInventoryCheckpointAcks(net,localId_);
+    if (!ordinaryInventorySync) publishInventoryResync(gw,net,true);
+    for (std::map<TransferId,WorldPickup>::iterator it=worldPickups_.begin();
+         it!=worldPickups_.end();) {
+        WorldPickup& w=it->second;const InvXferPacket& p=w.request;
+        const Key actorWire=keyForInvLocalHand(&p.dType);
+        const bool sameGeneration=w.generation==engine::groundItemIdentityGeneration();
+        const bool sourceCurrent=sameGeneration && p.worldToken==environmentActorWorldToken_ &&
+            environmentPickupAuthority_->pickupReservationCurrent(p);
+        if (sameGeneration && isHostRole() && w.preimageApplying) {
+            // Native reconciliation can stop after writing only part of a kit.
+            // Source retirement must not release that mixed proxy as actor truth.
+            const u32 now=nowMs();
+            if (w.lastProbe && now-w.lastProbe<250) { ++it;continue; }
+            w.lastProbe=now;
+            engine::applyContainerContents(gw,w.actor,w.before.empty()?0:&w.before[0],(unsigned)w.before.size(),false);
+            static std::vector<InvItemEntry> recovered;
+            if (!captureWorldPickupActor(w.actor,recovered) ||
+                !inventory_transaction::equivalentCheckpoint(w.before.empty()?0:&w.before[0],(unsigned)w.before.size(),
+                    recovered.empty()?0:&recovered[0],(unsigned)recovered.size())) { ++it;continue; }
+            w.preimageApplying=false;w.preimageInstalled=true;w.lastProbe=0;
+        }
+        if (!sourceCurrent && sameGeneration && !isHostRole() && w.sent) w.retired=true;
+        if (!sourceCurrent && sameGeneration && isHostRole() && w.submitted) {
+            // Scope retirement is not permission to forget a queued native order
+            // or to discard its actor result. Cancel, then resync actual truth.
+            w.retired=true;engine::revokeEnvironmentPickupActor(w.actor);
+            if (!engine::cancelEnvironmentPickupOrder(w.actor)) { ++it;continue; }
+            const u32 now=nowMs();
+            if (w.lastProbe && now-w.lastProbe<250) { ++it;continue; }
+            w.lastProbe=now;
+            static std::vector<InvItemEntry> actual;
+            if (!captureWorldPickupActor(w.actor,actual)) { ++it;continue; }
+            const bool consumed=inventory_transaction::pickupConserved(w.before.empty()?0:&w.before[0],
+                (unsigned)w.before.size(),actual.empty()?0:&actual[0],(unsigned)actual.size(),w.source.object.item,p.quantity);
+            const bool unchanged=inventory_transaction::equivalentCheckpoint(w.before.empty()?0:&w.before[0],
+                (unsigned)w.before.size(),actual.empty()?0:&actual[0],(unsigned)actual.size());
+            if (!consumed && !unchanged) { ++it;continue; }
+            // A retired source hold remains across local scope changes. Reopen
+            // publication only from a fresh full native source + actor witness.
+            static std::vector<engine::EnvironmentNativeRow> native;procedural::NativeCensusFence census;
+            if (!engine::captureEnvironmentItems(gw,p.worldRegionX,p.worldRegionZ,native,&census,0,true) ||
+                !census.current(engine::environmentOriginRevision())) { ++it;continue; }
+            if (!pickupNativeAfterimage(gw,w.source,w.actor,native,consumed)) { ++it;continue; }
+            environmentPickupAuthority_->provePickup(p);
+            if (consumed && environment::relocatablePickupSource(w.source.object) && !w.checkpoint) {
+                w.proven=true;publishEnvironmentPickupReplicas(net,w);
+            }
+            if (!environmentPickupAuthority_->pickupRecoveryCurrent(p,w.source.object,consumed)) { ++it;continue; }
+            if (!w.checkpointPublished) {
+                if (!w.checkpoint) w.checkpoint=engine::nextInventoryCheckpoint(w.actor);
+                w.checkpointPeers=environmentPickupAuthority_->pickupPeerMask(p);
+                const u32 key[5]={p.dType,p.dContainer,p.dContainerSerial,p.dIndex,p.dSerial};
+                if (p.ownerId) {
+                    environmentCommittedActors_.insert(actorWire);
+                    if (w.checkpointPeers&(1u<<p.ownerId))
+                        inventoryAwaitingActorAck_[actorWire]=std::make_pair(p.ownerId,w.checkpoint);
+                }
+                if (!publishEnvironmentActorCheckpoint(net,w.actor,key,w.checkpoint,0,&p,&actual)) { ++it;continue; }
+                net.queueInvSnapshot(0,0,key,actual.empty()?0:&actual[0],(unsigned)actual.size(),
+                    INV_FLAG_TRANSACTION|INV_FLAG_CHECKPOINT|INV_FLAG_WORLD_AFTER,w.checkpoint);
+                w.checkpointPublished=true;
+            }
+            w.checkpointPeers&=environmentPickupAuthority_->pickupPeerMask(p);
+            if (w.checkpointPeers || !environmentPickupAuthority_->pickupRecoveryCurrent(p,w.source.object,consumed,true)) {
+                ++it;continue;
+            }
+            if (!p.ownerId || (environmentPickupAuthority_->pickupPeerMask(p)&(1u<<p.ownerId)))
+                environmentCommittedActors_.erase(actorWire);
+            engine::releaseEnvironmentPickupActor(w.actor);environmentPickupAuthority_->releasePickup(p);
+            retainEnvironmentPickup(w);
+            worldPickups_.erase(it++);continue;
+        }
+        if (!sourceCurrent && (!sameGeneration || isHostRole() || !w.sent)) {
+            if (sameGeneration && isHostRole()) w.rejected=true;
+            else {
+                if (sameGeneration) engine::releaseEnvironmentPickupActor(w.actor);
+                environmentPickupAuthority_->releasePickup(p);worldPickups_.erase(it++);continue;
+            }
+        }
+        if (!isHostRole()) {
+            if (!w.sent && !w.retired) {
+                std::vector<InvItemEntry> empty;
+                net.queueInvXfer(p,empty); // intent precedes its authenticated full preimage
+                traceEnvironmentPickupStage(p,"request_queued",static_cast<u32>(w.before.size()),w.actor);
+                const u32 key[5]={p.dType,p.dContainer,p.dContainerSerial,p.dIndex,p.dSerial};
+                net.queueInvSnapshot(localId_,0,key,w.before.empty()?0:&w.before[0],
+                    (unsigned)w.before.size(),INV_FLAG_WORLD_BEFORE,p.actorRevision);
+                w.sent=true;
+            }
+            bool complete=false;
+            if (w.verdict && !w.retired) {
+                static std::vector<InvItemEntry> actual;
+                if (w.rejected)
+                    complete=captureWorldPickupActor(w.actor,actual) &&
+                        inventory_transaction::equivalentCheckpoint(w.before.empty()?0:&w.before[0],(unsigned)w.before.size(),
+                            actual.empty()?0:&actual[0],(unsigned)actual.size());
+                else {
+                    std::map<Key,InvRecv>::const_iterator received=invRecv_.find(keyForInvLocalHand(w.actor));
+                    u32 epoch=0,digest=0;
+                    complete=environmentPickupAuthority_->pickupPublished(p,w.source.object,&epoch,&digest) &&
+                        epoch>=w.sourceEpoch && (epoch>w.sourceEpoch || digest==w.sourceDigest) &&
+                        received!=invRecv_.end() && received->second.ownerId==0 && received->second.checkpoint &&
+                        (environment::relocatablePickupSource(w.source.object)?received->second.revision>=w.checkpoint:
+                            received->second.revision==w.checkpoint) && !received->second.dirty &&
+                        !received->second.transaction && !received->second.truncated;
+                }
+            }
+            if (w.retired && p.worldToken==environmentActorWorldToken_ &&
+                environmentPickupAuthority_->allLoadedRegionsReady()) {
+                static std::vector<InvItemEntry> actual;
+                if (captureWorldPickupActor(w.actor,actual)) {
+                    const bool consumed=inventory_transaction::pickupConserved(w.before.empty()?0:&w.before[0],
+                        (unsigned)w.before.size(),actual.empty()?0:&actual[0],(unsigned)actual.size(),
+                        w.source.object.item,p.quantity);
+                    const bool unchanged=inventory_transaction::equivalentCheckpoint(w.before.empty()?0:&w.before[0],
+                        (unsigned)w.before.size(),actual.empty()?0:&actual[0],(unsigned)actual.size());
+                    std::map<Key,InvRecv>::const_iterator received=invRecv_.find(keyForInvLocalHand(w.actor));
+                    const bool checkpoint=received!=invRecv_.end() && received->second.ownerId==0 &&
+                        received->second.checkpoint && !received->second.dirty && !received->second.transaction &&
+                        !received->second.truncated;
+                    complete=(consumed || unchanged) && environmentPickupAuthority_->pickupRecoveryCurrent(p,w.source.object,consumed) &&
+                        (checkpoint || (w.verdict && (consumed?!w.rejected:w.rejected)));
+                    if (checkpoint)
+                        for (std::map<WorldPickupReplicaId,WorldPickupReplica>::const_iterator r=worldPickupReplicas_.begin();
+                             r!=worldPickupReplicas_.end();++r)
+                            if (r->second.completed && r->second.native.proven() &&
+                                r->second.command.worldToken==p.worldToken && r->second.command.worldObjectId==p.worldObjectId &&
+                                !memcmp(r->second.actor,w.actor,20) &&
+                                environmentPickupAuthority_->pickupRecoveryCurrent(p,r->second.source.object,true))
+                                { complete=true;break; }
+                }
+                if (!complete && !w.verdict && (!w.lastProbe || nowMs()-w.lastProbe>=1000)) {
+                    std::vector<InvItemEntry> empty;net.queueInvXfer(p,empty);
+                    w.lastProbe=nowMs(); // retry identity only; never resubmit native work
+                }
+            }
+            if (complete) {
+                engine::releaseEnvironmentPickupActor(w.actor);environmentPickupAuthority_->releasePickup(p);
+                worldPickups_.erase(it++);continue;
+            }
+            ++it;continue;
+        }
+        if (w.retired && !w.verdict && w.submitted &&
+            !engine::cancelEnvironmentPickupOrder(w.actor)) {
+            engine::revokeEnvironmentPickupActor(w.actor);++it;continue;
+        }
+        const u32 now=nowMs();
+        if (w.lastProbe && now-w.lastProbe<250) { ++it;continue; }
+        w.lastProbe=now;
+        if (!w.submitted && !w.retired && !w.rejected && !w.preimageReady)
+            traceEnvironmentPickupStage(p,"waiting_authenticated_preimage",0,w.actor);
+        if (!w.submitted && !w.retired && !w.rejected && w.preimageReady) {
+            unsigned int wire[5]={p.dType,p.dContainer,p.dContainerSerial,p.dIndex,p.dSerial},actor[5];
+            engine::EnvironmentNativeRow source;
+            if (!environmentPickupAuthority_->validatePickup(p,source) ||
+                (environment::runtimePickupSource(w.source.object) &&
+                    (memcmp(source.hand,w.source.hand,sizeof(source.hand)) ||
+                     !engine::environmentPickupSourceCurrent(gw,w.source))) ||
+                !resolveEnvironmentActor(p.ownerId,wire,actor) || memcmp(actor,w.actor,20)) {
+                w.rejected=true;
+                traceEnvironmentPickupStage(p,"source_revalidation_or_actor_rejected",0,w.actor);
+            } else {
+                // Sender is frozen; only this exact reservation may install its
+                // complete owned preimage. A stale HOST starter-kit proxy is not truth.
+                if (!w.preimageInstalled) {
+                    w.preimageApplying=true; // set before the first possible native write
+                    engine::applyContainerContents(gw,w.actor,w.before.empty()?0:&w.before[0],(unsigned)w.before.size(),false);
+                    static std::vector<InvItemEntry> applied;
+                    const bool captured=captureWorldPickupActor(w.actor,applied);
+                    if (!captured || !inventory_transaction::equivalentCheckpoint(w.before.empty()?0:&w.before[0],
+                            (unsigned)w.before.size(),applied.empty()?0:&applied[0],(unsigned)applied.size())) {
+                        traceEnvironmentPickupStage(p,captured?"preimage_not_equivalent":"preimage_capture_failed",
+                            static_cast<u32>(applied.size()),w.actor);++it;continue;
+                    }
+                    w.preimageApplying=false;w.preimageInstalled=true;
+                }
+                if (!engine::authorizeEnvironmentPickupActor(w.actor,source.hand)) {
+                    traceEnvironmentPickupStage(p,"native_authorization_failed",0,w.actor);++it;continue;
+                }
+                w.submitted=true; // even an escaping native fault must never cause a retry
+                const bool submitted=engine::submitEnvironmentPickupOrder(gw,w.actor,
+                    environment::runtimePickupSource(w.source.object)?w.source:source);
+                traceEnvironmentPickupStage(p,"native_submitted",submitted?1u:0u,w.actor);
+            }
+        }
+        if (w.submitted && !w.proven && w.preimageReady) {
+            static std::vector<engine::EnvironmentNativeRow> native;procedural::NativeCensusFence census;
+            static std::vector<InvItemEntry> after;
+            if (captureWorldPickupActor(w.actor,after) &&
+                engine::captureEnvironmentItems(gw,p.worldRegionX,p.worldRegionZ,native,&census,0,true) &&
+                census.current(engine::environmentOriginRevision())) {
+                const bool empty=pickupNativeAfterimage(gw,w.source,w.actor,native,true);
+                const bool unchanged=pickupNativeAfterimage(gw,w.source,w.actor,native,false);
+                traceEnvironmentPickupStage(p,empty?"native_source_consumed":
+                    unchanged?"native_source_unchanged":"native_source_neither_afterimage",
+                    static_cast<u32>(after.size()),w.actor);
+                if (empty && inventory_transaction::pickupConserved(
+                    w.before.empty()?0:&w.before[0],(unsigned)w.before.size(),
+                    after.empty()?0:&after[0],(unsigned)after.size(),w.source.object.item,p.quantity)) {
+                    engine::revokeEnvironmentPickupActor(w.actor);
+                    w.proven=true;environmentPickupAuthority_->provePickup(p);
+                    publishEnvironmentPickupReplicas(net,w);
+                    environmentCommittedActors_.insert(actorWire);
+                    coop::logLine("[environment-pickup] PROVEN complete native source and actor conservation");
+                } else if (unchanged &&
+                    inventory_transaction::equivalentCheckpoint(w.before.empty()?0:&w.before[0],(unsigned)w.before.size(),
+                        after.empty()?0:&after[0],(unsigned)after.size())) {
+                    if (w.retired) w.rejected=true; // cancellation preceded this fresh full witness
+                    else {
+                        bool pending=true;
+                        if (engine::environmentPickupOrderPending(w.actor,&pending) && !pending) {
+                            // An ended/refused native order is not success. Revoke,
+                            // cancel, then prove both unchanged planes again before rejection.
+                            engine::revokeEnvironmentPickupActor(w.actor);w.retired=true;
+                            traceEnvironmentPickupStage(p,"native_order_ended_or_refused",0,w.actor);
+                        }
+                    }
+                }
+            }
+            else traceEnvironmentPickupStage(p,"native_proof_capture_failed",0,w.actor);
+        }
+        if ((w.rejected || (w.retired && !w.submitted)) && !w.verdict) {
+            InvXferAckPacket ack;memset(&ack,0,sizeof(ack));
+            ack.type=PKT_INV_XFER_ACK;ack.operation=INV_OP_WORLD_PICKUP;ack.wallet=-1;
+            ack.xferOwnerId=p.ownerId;ack.xferId=p.xferId;ack.requested=p.quantity;
+            ack.worldToken=p.worldToken;ack.worldLoadId=p.worldLoadId;
+            InboundInvXferAck& result=appliedXfers_[it->first];result.ownerId=0;result.pkt=ack;
+            inventory_transaction::remember(transactionIntents_,p);
+            net.queueInvXferAck(ack);w.verdict=true;
+            traceEnvironmentPickupStage(p,"rejected_after_unchanged_proof",0,w.actor);
+            engine::releaseEnvironmentPickupActor(w.actor);environmentPickupAuthority_->releasePickup(p);
+            worldPickups_.erase(it++);continue;
+        }
+        if (w.proven && !w.verdict &&
+            environmentPickupAuthority_->pickupPublished(p,w.source.object,&w.sourceEpoch,&w.sourceDigest)) {
+            static std::vector<InvItemEntry> after;
+            if (!captureWorldPickupActor(w.actor,after) ||
+                !inventory_transaction::pickupConserved(w.before.empty()?0:&w.before[0],(unsigned)w.before.size(),
+                    after.empty()?0:&after[0],(unsigned)after.size(),w.source.object.item,p.quantity)) { ++it;continue; }
+            if (!w.checkpoint) w.checkpoint=engine::nextInventoryCheckpoint(w.actor);
+            w.checkpointPeers=environmentPickupAuthority_->pickupPeerMask(p);
+            const u32 key[5]={p.dType,p.dContainer,p.dContainerSerial,p.dIndex,p.dSerial};
+            if (!publishEnvironmentActorCheckpoint(net,w.actor,key,w.checkpoint,0,&p,&after)) {
+                traceEnvironmentPickupStage(p,"actor_checkpoint_publish_failed",w.checkpoint,w.actor);++it;continue;
+            }
+            if (p.ownerId && !w.retired) inventoryAwaitingActorAck_[actorWire]=std::make_pair(p.ownerId,w.checkpoint);
+            net.queueInvSnapshot(0,0,key,after.empty()?0:&after[0],(unsigned)after.size(),
+                INV_FLAG_TRANSACTION|INV_FLAG_CHECKPOINT|INV_FLAG_WORLD_AFTER,w.checkpoint);
+            traceEnvironmentPickupStage(p,"world_after_queued",w.checkpoint,w.actor);
+            w.checkpointPublished=true;
+            InvXferAckPacket ack;memset(&ack,0,sizeof(ack));
+            ack.type=PKT_INV_XFER_ACK;ack.operation=INV_OP_WORLD_PICKUP;ack.wallet=-1;
+            ack.xferOwnerId=p.ownerId;ack.xferId=p.xferId;ack.requested=ack.applied=p.quantity;ack.verdict=XFER_ACK_ACCEPT;
+            ack.worldToken=p.worldToken;ack.worldLoadId=p.worldLoadId;
+            ack.worldCheckpoint=w.checkpoint;ack.worldEpoch=w.sourceEpoch;ack.worldDigest=w.sourceDigest;
+            InboundInvXferAck& result=appliedXfers_[it->first];result.ownerId=0;result.pkt=ack;
+            inventory_transaction::remember(transactionIntents_,p);
+            net.queueInvXferAck(ack);w.verdict=true;
+        }
+        if (w.verdict) {
+            w.checkpointPeers&=environmentPickupAuthority_->pickupPeerMask(p);
+            if (!w.checkpointPeers && environmentPickupAuthority_->pickupAcknowledged(p,w.sourceEpoch)) {
+                if (!p.ownerId || (environmentPickupAuthority_->pickupPeerMask(p)&(1u<<p.ownerId)))
+                    environmentCommittedActors_.erase(actorWire);
+                engine::releaseEnvironmentPickupActor(w.actor);environmentPickupAuthority_->releasePickup(p);
+                retainEnvironmentPickup(w);
+                worldPickups_.erase(it++);continue;
+            }
+        }
+        ++it;
+    }
+}
+void Replicator::publishInventoryResync(GameWorld* gw,NetLink& net,bool environmentOnly) {
+    if (!isHostRole()) return;
+    for (std::set<u32>::iterator peer=inventoryResyncPeers_.begin();peer!=inventoryResyncPeers_.end();) {
+        bool found=false;
+        for (std::map<Key,u32>::const_iterator actor=playerActorOwners_.begin();
+             actor!=playerActorOwners_.end();++actor) {
+            if (actor->second!=*peer) continue;
+            found=true;
+            // Never clone a newly claimed player's stale proxy starter gear.
+            // ENV resyncs only actor truth it previously committed in this world.
+            if (!environmentOnly || environmentCommittedActors_.count(actor->first))
+                inventoryResyncActors_[actor->first]=*peer;
+        }
+        if (found) inventoryResyncPeers_.erase(peer++);else ++peer;
+    }
+    for (std::map<Key,u32>::iterator actor=inventoryResyncActors_.begin();actor!=inventoryResyncActors_.end();) {
+        if (environmentOnly && !environmentCommittedActors_.count(actor->first)) { ++actor;continue; }
+        unsigned int hand[5];
+        if (!resolveInvWireHand(actor->first,hand) || inventoryCommitPending(hand)) { ++actor;continue; }
+        static InvItemEntry contents[INV_SNAPSHOT_ITEMS_MAX];bool truncated=false;
+        static std::vector<InvItemEntry> exact;
+        unsigned count=0;
+        const bool environmentActor=environmentCommittedActors_.count(actor->first)!=0;
+        if (environmentOnly || environmentActor) {
+            if (!captureWorldPickupActor(hand,exact)) { ++actor;continue; }
+            count=(unsigned)exact.size();
+        } else {
+            count=engine::captureContainerContents(gw,hand,contents,INV_SNAPSHOT_ITEMS_MAX,0,&truncated,true);
+            if (truncated) { ++actor;continue; }
+        }
+        u32 key[5];u8 kind;inventorySnapshotIdentity(keyForInvLocalHand(hand),key,kind);
+        const u32 checkpoint=environmentActor?currentEnvironmentActorCheckpoint(hand,key,exact):engine::nextInventoryCheckpoint(hand);
+        if (environmentActor && !publishEnvironmentActorCheckpoint(net,hand,key,checkpoint,0,0,&exact)) { ++actor;continue; }
+        inventoryAwaitingActorAck_[actor->first]=std::make_pair(actor->second,checkpoint);
+        net.queueInvSnapshot(0,kind,key,(environmentOnly || environmentActor)?(exact.empty()?0:&exact[0]):contents,count,
+            INV_FLAG_TRANSACTION|INV_FLAG_CHECKPOINT|(environmentActor?INV_FLAG_WORLD_AFTER:0),checkpoint);
+        inventoryResyncActors_.erase(actor++);
+    }
+}
+
+Replicator::Key Replicator::keyForInvLocalHand(const unsigned int hand[5]) const {
+    Key k; k.t=hand[0]; k.c=hand[1]; k.cs=hand[2]; k.i=hand[3]; k.s=hand[4];
+    return k;
+}
+bool Replicator::queryScenarioInventoryRoot(GameWorld* gw,const unsigned int local[5],unsigned int canonical[5]) const {
+    if (!gw || !local || !canonical || !engine::transactionInventory(local)) return false;
+    const Key native=keyForInvLocalHand(local);
+    Key wire;
+    if (isHostRole()) {
+        u32 published[5];u8 kind=0;
+        inventorySnapshotIdentity(native,published,kind);
+        wire=keyForInvLocalHand(published);
+    } else wire=invWireKeyForLocal(native);
+    unsigned int roundtrip[5];
+    if (!resolveInvWireHand(wire,roundtrip) || memcmp(local,roundtrip,sizeof(roundtrip))) return false;
+    if (!isHostRole()) {
+        // An inventory is authored by HOST even when its NPC is outside the
+        // movement stream. Certify the authenticated inventory binding itself,
+        // not a raw shared-save hand or unrelated transform-writer ownership.
+        std::map<Key,InvRecv>::const_iterator received=invRecv_.find(native);
+        if (received==invRecv_.end()) return false;
+        const InvRecv& r=received->second;
+        if (r.ownerId!=0 || !(r.wireKey==wire) || !r.revision || r.dirty ||
+            r.truncated || engine::inventoryRevision(local)!=r.revision) return false;
+        static InvItemEntry current[INV_SNAPSHOT_ITEMS_MAX];
+        bool truncated=false;
+        const unsigned int count=engine::captureContainerContents(
+            gw,local,current,INV_SNAPSHOT_ITEMS_MAX,0,&truncated,true);
+        if (truncated) return false;
+        // Native shop refreshes may repack their display grid. Transaction
+        // identity is the full stock, equipment and nested-container contents,
+        // not the screen coordinates of its icons.
+        if (!inventory_transaction::equivalentCheckpoint(
+                r.items.empty()?0:&r.items[0],(unsigned int)r.items.size(),current,count))
+            return false;
+    }
+    canonical[0]=wire.t;canonical[1]=wire.c;canonical[2]=wire.cs;
+    canonical[3]=wire.i;canonical[4]=wire.s;
+    return true;
+}
+
+#ifdef KENSHICOOP_HARNESS
+bool Replicator::queryScenarioBodyBinding(GameWorld* gw,const unsigned int local[5],unsigned int canonical[5]) const {
+    if (!gw || !local || !canonical) return false;
+    Character* selected=engine::resolveCharByHand(local[3],local[4],local[0],local[1],local[2]);
+    RootObject* physical=engine::resolveObjectByHand(local);
+    unsigned int actual[5];
+    if (!selected || physical!=reinterpret_cast<RootObject*>(selected) ||
+        !engine::readObjectHand(physical,actual) || memcmp(local,actual,sizeof(actual))) return false;
+    const Key native=keyForInvLocalHand(local);
+    Key wire;
+    if (isHostRole()) {
+        // Require an actually published HOST NPC inventory, not merely a hand
+        // that happens to resolve in the shared save.
+        std::map<Key,InvPub>::const_iterator published=invPub_.find(native);
+        if (ownerClassForHand(local)!=0 || published==invPub_.end() || !published->second.revision)
+            return false;
+        u32 words[5];u8 kind=0;
+        inventorySnapshotIdentity(native,words,kind);
+        wire=keyForInvLocalHand(words);
+    } else {
+        // ingestInv admitted this owner/wire/native binding from authenticated
+        // HOST traffic. Dirty/truncated stock and checkpoint revisions describe
+        // contents readiness, not the lifetime identity of this physical actor.
+        std::map<Key,InvRecv>::const_iterator received=invRecv_.find(native);
+        if (received==invRecv_.end() || received->second.ownerId!=0 || !received->second.revision)
+            return false;
+        wire=received->second.wireKey;
+    }
+    // Physical actor resolution only. resolveInvWireHand would query the
+    // commerce projection and can refresh shop stock; this reader must not.
+    Character* roundtrip=resolveEventChar(wire);
+    if (roundtrip!=selected ||
+        !engine::readObjectHand(reinterpret_cast<RootObject*>(roundtrip),actual) ||
+        memcmp(local,actual,sizeof(actual))) return false;
+    canonical[0]=wire.t;canonical[1]=wire.c;canonical[2]=wire.cs;
+    canonical[3]=wire.i;canonical[4]=wire.s;
+    return true;
+}
+#endif
 
 Character* Replicator::resolveEventChar(const Key& k) const {
-    Character* c = engine::resolveCharByHand(k.i, k.s, k.t, k.c, k.cs);
-    if (c) return c;
+    for (std::map<Key, Key>::const_iterator owned = publishAsWire_.begin();
+         owned != publishAsWire_.end(); ++owned) {
+        if ((owned->second < k) || (k < owned->second)) continue;
+        const Key& native = owned->first;
+        return engine::resolveCharByHand(native.i, native.s,
+            native.t, native.c, native.cs);
+    }
     std::map<Key, Character*>::const_iterator pit = proxyByKey_.find(k);
-    if (pit == proxyByKey_.end() || !pit->second) return 0;
+    if (pit == proxyByKey_.end() || !pit->second)
+        return engine::resolveCharByHand(k.i, k.s, k.t, k.c, k.cs);
     // Re-ask the engine instead of handing back the cached pointer, and use the
     // TYPED hand API so the two legacy component orders cannot be swapped here -
     // getting that wrong is a silent no-op, which is the failure mode this whole
@@ -30,19 +1152,229 @@ Character* Replicator::resolveEventChar(const Key& k) const {
     return engine::resolveChar(h);
 }
 
-bool Replicator::resolveInvLocalHand(const Key& k, unsigned int cHand[5]) const {
-    handForContainerKey(k, cHand);
-    if (engine::resolveObjectByHand(cHand) != 0) return true;
-    std::map<Key, Character*>::const_iterator pit = proxyByKey_.find(k);
-    if (pit == proxyByKey_.end() || !pit->second) return false;
-    unsigned int lh[5];
-    if (!engine::readObjectHand(reinterpret_cast<RootObject*>(pit->second), lh))
-        return false;
-    memcpy(cHand, lh, sizeof(lh[0]) * 5);
-    return engine::resolveObjectByHand(cHand) != 0;
+bool Replicator::resolveInvLocalHand(const Key& k,unsigned int out[5]) const {
+    out[0]=k.t; out[1]=k.c; out[2]=k.cs; out[3]=k.i; out[4]=k.s;
+    return engine::containerInventoryAvailable(out);
+}
+
+Replicator::Key Replicator::invWireKeyForLocal(const Key& local) const {
+    std::map<Key,Key>::const_iterator claim = publishAsWire_.find(local);
+    if (claim != publishAsWire_.end()) return claim->second;
+    std::map<Key,Key>::const_iterator build = mintByLocal_.find(local);
+    if (build != mintByLocal_.end()) return build->second;
+    unsigned int hand[5] = { local.t, local.c, local.cs, local.i, local.s };
+    RootObject* object = engine::resolveObjectByHand(hand);
+    std::map<Character*,Key>::const_iterator actor =
+        canonicalOf_.find(reinterpret_cast<Character*>(object));
+    if (actor != canonicalOf_.end() && actor->second.t == local.t) return actor->second;
+    for (std::map<Key,EnvironmentPickupActorBinding>::const_iterator binding=environmentPickupActorBindings_.begin();
+         binding!=environmentPickupActorBindings_.end();++binding)
+        if (binding->second.local==local && binding->second.generation==engine::groundItemIdentityGeneration()) {
+            std::map<Key,u32>::const_iterator claim=playerActorOwners_.find(binding->first);
+            if (claim!=playerActorOwners_.end() && claim->second==binding->second.anchor.actorOwner) return binding->first;
+        }
+    for (std::map<Key,FixtureRow>::const_iterator f = fixtureMap_.begin(); f != fixtureMap_.end(); ++f)
+        if (f->second.resolved && memcmp(hand, f->second.hand, sizeof(hand)) == 0) return f->first;
+    return local;
+}
+
+bool Replicator::resolveInvWireHand(const Key& k,unsigned int out[5]) const {
+    // Claims rename a join's LOCAL squad to the host's wire identity. Never
+    // confuse a colliding local hand with the peer body named by the packet.
+    for (std::map<Key,Key>::const_iterator it=publishAsWire_.begin();it!=publishAsWire_.end();++it)
+        if (!(it->second<k) && !(k<it->second))
+            return resolveInvLocalHand(it->first,out);
+    std::map<Key,EnvironmentPickupActorBinding>::const_iterator attested=environmentPickupActorBindings_.find(k);
+    if (attested!=environmentPickupActorBindings_.end()) {
+        // The authenticated identity binding is read-only and world/load-lived.
+        // Catalogue advancement revokes movement/checkpoint authority, not an
+        // already proven native UID mapping used by ordinary inventory traffic.
+        std::map<Key,u32>::const_iterator claim=playerActorOwners_.find(k);
+        if (attested->second.generation!=engine::groundItemIdentityGeneration() ||
+            claim==playerActorOwners_.end() || claim->second!=attested->second.anchor.actorOwner ||
+            !engine::findEnvironmentPickupActorByIdentity(environmentActorWorld_,attested->second.anchor,out) ||
+            !(keyForInvLocalHand(out)==attested->second.local)) return false;
+        return engine::containerInventoryAvailable(out);
+    }
+    std::map<Key,Character*>::const_iterator proxy=proxyByKey_.find(k);
+    std::map<Key,Key>::const_iterator localClaim=publishAsWire_.find(k);
+    bool renamed=localClaim!=publishAsWire_.end() &&
+                 ((localClaim->second<k) || (k<localClaim->second));
+    if (!renamed && !fixtureMap_.count(k) && !ownBuilds_.count(k) && !peerBuilds_.count(k) &&
+        resolveInvLocalHand(k,out) &&
+        (ownerClassForHand(out) == 1 || proxy == proxyByKey_.end() || !proxy->second)) return true;
+    if (proxy!=proxyByKey_.end() && proxy->second &&
+        engine::readObjectHand(reinterpret_cast<RootObject*>(proxy->second),out) &&
+        engine::containerInventoryAvailable(out)) return true;
+    std::map<Key,OwnBuild>::const_iterator own=ownBuilds_.find(k);
+    if (own!=ownBuilds_.end())
+        return !own->second.removed && resolveInvLocalHand(keyForInvLocalHand(own->second.hand),out);
+    std::map<Key,PeerBuild>::const_iterator peer=peerBuilds_.find(k);
+    if (peer!=peerBuilds_.end())
+        return peer->second.minted==1 && !peer->second.removed &&
+               resolveInvLocalHand(keyForInvLocalHand(peer->second.localHand),out);
+    if (fixtureMap_.count(k)) return localHandForFixtureKey(k,out);
+    return !renamed && resolveInvLocalHand(k,out);
+}
+
+void Replicator::inventorySnapshotIdentity(const Key& local, u32 wireKey[5], u8& keyKind) const {
+    Key wire = local;
+    keyKind = ownBuilds_.count(local) ? 1 : 0;
+    std::map<Key, Key>::const_iterator mint = mintByLocal_.find(local);
+    if (mint != mintByLocal_.end()) { keyKind = 1; wire = mint->second; }
+    std::map<Key, Key>::const_iterator claim = publishAsWire_.find(local);
+    if (claim != publishAsWire_.end()) wire = claim->second;
+    wireKey[0] = wire.t; wireKey[1] = wire.c; wireKey[2] = wire.cs;
+    wireKey[3] = wire.i; wireKey[4] = wire.s;
+}
+
+bool Replicator::inventoryCommitPending(const unsigned int hand[5]) const {
+    // An unavailable native inventory is unknown, not an authoritative empty state.
+    if (!engine::containerInventoryAvailable(hand)) return true;
+    if (engine::environmentPickupActorPending(hand)) return true;
+    // A cursor lifetime does not depend on which inventory panel is visible.
+    if (engine::itemTransferPending(hand)) return true;
+    Key local = keyForInvLocalHand(hand);
+    std::map<Key,InvRecv>::const_iterator commit=invRecv_.find(local);
+    if (commit!=invRecv_.end() && commit->second.transaction && commit->second.dirty)
+        return true;
+    if (wdPendingDrop(local)) return true;
+    for (std::map<u32,XferOut>::const_iterator x=xferOut_.begin();x!=xferOut_.end();++x)
+        if ((!x->second.srcPeer && !(x->second.src < local) && !(local < x->second.src)) ||
+            (!x->second.dstPeer && !(x->second.dst < local) && !(local < x->second.dst)))
+            return true;
+    return false;
+}
+
+void Replicator::queueXferVerdict(GameWorld* gw, NetLink& net, const InvXferPacket& intent,
+                                  const InboundInvXferAck& result) {
+    if (intent.operation==1 || intent.operation==2) {
+        if (!isHostRole()) return;
+        const u32 endpoints[2][5]={{intent.sType,intent.sContainer,intent.sContainerSerial,
+                                   intent.sIndex,intent.sSerial},
+                                  {intent.dType,intent.dContainer,intent.dContainerSerial,
+                                   intent.dIndex,intent.dSerial}};
+        // Destination is queued first; the bundled source/ACK closes the barrier.
+        for (int endpoint=1;endpoint>=0;--endpoint) {
+            Key key=keyForInvLocalHand(endpoints[endpoint]); unsigned int native[5];
+            if (!resolveInvWireHand(key,native)) return;
+            static InvItemEntry rows[INV_SNAPSHOT_ITEMS_MAX]; bool truncated=false; u32 hash=0;
+            unsigned int count=engine::captureContainerContents(gw,native,rows,INV_SNAPSHOT_ITEMS_MAX,
+                                                                &hash,&truncated,true);
+            u32 wire[5]; u8 kind; inventorySnapshotIdentity(keyForInvLocalHand(native),wire,kind);
+            u32 revision=ownsInventoryLocalHand(native) ?
+                engine::observeInventoryRevision(native,hash) : engine::nextInventoryCheckpoint(native);
+            u8 flags=INV_FLAG_TRANSACTION | (truncated ? INV_FLAG_TRUNCATED : 0);
+            if (!ownsInventoryLocalHand(native)) {
+                flags|=INV_FLAG_CHECKPOINT;
+                inventoryAwaitingActorAck_[invWireKeyForLocal(keyForInvLocalHand(native))]=
+                    std::make_pair(intent.ownerId,revision);
+            }
+            // Keep the one actor-image cache aligned with genuine complete HOST
+            // commerce publications too. Historical recovery must not reuse an
+            // older ENV point after a newer real actor checkpoint was published.
+            std::map<Key,EnvironmentActorCheckpointImage>::iterator published=
+                environmentActorCheckpointImages_.find(keyForInvLocalHand(wire));
+            if (!kind && wire[0]==1 && !truncated && published!=environmentActorCheckpointImages_.end() &&
+                revision>published->second.revision) {
+                published->second.items.assign(rows,rows+count);published->second.revision=revision;
+                published->second.generation=engine::groundItemIdentityGeneration();
+            }
+            if (endpoint) net.queueInvSnapshot(0,kind,wire,rows,count,flags,revision);
+            else {
+                InvSnapshotHeader snapshot; memset(&snapshot,0,sizeof(snapshot));
+                snapshot.type=PKT_INV_SNAPSHOT; snapshot.ownerId=0; snapshot.keyKind=kind;
+                snapshot.flags=flags; snapshot.revision=revision;
+                snapshot.cType=wire[0]; snapshot.cContainer=wire[1];
+                snapshot.cContainerSerial=wire[2]; snapshot.cIndex=wire[3]; snapshot.cSerial=wire[4];
+                snapshot.count=(u16)count;
+                net.queueInvXferAck(result.pkt,result.contents,snapshot,rows);
+            }
+        }
+        return;
+    }
+    unsigned int hand[5];
+    Key source; source.t = intent.sType; source.c = intent.sContainer;
+    source.cs = intent.sContainerSerial; source.i = intent.sIndex; source.s = intent.sSerial;
+    if (!resolveInvWireHand(source, hand) || !ownsInventoryLocalHand(hand)) {
+        Key destination; destination.t = intent.dType; destination.c = intent.dContainer;
+        destination.cs = intent.dContainerSerial; destination.i = intent.dIndex;
+        destination.s = intent.dSerial;
+        if (!resolveInvWireHand(destination, hand) || !ownsInventoryLocalHand(hand)) return;
+    }
+    static InvItemEntry items[INV_SNAPSHOT_ITEMS_MAX]; bool truncated = false;
+    unsigned int count = 0;
+    bool unsettled = inventoryCommitPending(hand);
+    if (unsettled) {
+        // The verdict must still leave: waiting for another outgoing verdict here
+        // would deadlock simultaneous trades. An empty INCOMPLETE description says
+        // "unknown", never "gone", and exposes no other speculative item.
+        truncated = true;
+    } else {
+        count = engine::captureContainerContents(gw, hand, items, INV_SNAPSHOT_ITEMS_MAX,
+                                                 0, &truncated, true);
+    }
+    u32 wireKey[5]; u8 keyKind;
+    inventorySnapshotIdentity(keyForInvLocalHand(hand), wireKey, keyKind);
+    InvSnapshotHeader snapshot; memset(&snapshot, 0, sizeof(snapshot));
+    snapshot.type = (u8)PKT_INV_SNAPSHOT; snapshot.ownerId = result.pkt.ownerId;
+    snapshot.keyKind = keyKind; snapshot.flags = truncated ? INV_FLAG_TRUNCATED : 0;
+    snapshot.cType = wireKey[0]; snapshot.cContainer = wireKey[1];
+    snapshot.cContainerSerial = wireKey[2]; snapshot.cIndex = wireKey[3];
+    snapshot.cSerial = wireKey[4]; snapshot.count = (u16)count;
+    u32 snapshotHash=0;
+    for (unsigned int r=0;r<count;++r) snapshotHash+=invEntryHash(items[r]);
+    snapshot.revision=truncated ? engine::inventoryRevision(hand) :
+                                 engine::observeInventoryRevision(hand,snapshotHash);
+    if (truncated) {
+        Key canonical; canonical.t = snapshot.cType; canonical.c = snapshot.cContainer;
+        canonical.cs = snapshot.cContainerSerial; canonical.i = snapshot.cIndex;
+        canonical.s = snapshot.cSerial;
+        deferredInvCommits_.insert(canonical);
+    }
+    net.queueInvXferAck(result.pkt, result.contents, snapshot, items);
+}
+
+void Replicator::publishDeferredInventoryCommits(GameWorld* gw, NetLink& net, u8 localOwnerId) {
+    if (deferredInvCommits_.empty()) return;
+    static InvItemEntry items[INV_SNAPSHOT_ITEMS_MAX];
+    unsigned long now = nowMs();
+    for (std::set<Key>::iterator it = deferredInvCommits_.begin();
+         it != deferredInvCommits_.end();) {
+        unsigned int hand[5];
+        if (!resolveInvWireHand(*it, hand)) { ++it; continue; }
+        if (!ownsInventoryLocalHand(hand)) { deferredInvCommits_.erase(it++); continue; }
+        if (inventoryCommitPending(hand)) { ++it; continue; }
+        Key local = keyForInvLocalHand(hand);
+        u32 wireKey[5]; u8 keyKind;
+        inventorySnapshotIdentity(local, wireKey, keyKind);
+        u32 hash = 0;
+        bool truncated = false;
+        unsigned int count = engine::captureContainerContents(gw, hand, items, INV_SNAPSHOT_ITEMS_MAX,
+                                                             &hash, &truncated, true);
+        // An incomplete native capture cannot discharge the full-commit obligation.
+        if (truncated) { ++it; continue; }
+        net.queueInvSnapshot(localOwnerId, keyKind, wireKey, items, count, (u8)0,
+                             engine::observeInventoryRevision(hand,hash));
+        std::map<Key, InvPub>::iterator pub = invPub_.find(local);
+        if (pub != invPub_.end()) {
+            unsigned int units = 0;
+            for (unsigned int i = 0; i < count; ++i)
+                units += (items[i].quantity < 1) ? 1u : (unsigned int)items[i].quantity;
+            pub->second.hash = hash; pub->second.lastSendMs = now;
+            pub->second.pendingHash = hash; pub->second.pendingSince = now;
+            pub->second.lastSentN = count; pub->second.lastSentUnits = units;
+        }
+        deferredInvCommits_.erase(it++);
+    }
 }
 
 void Replicator::publishInventories(GameWorld* gw, NetLink& net, u32 ownerId) {
+    engine::configureInventoryTransactions(isHostRole(),moneySync_ || storeSync_,moneySync_);
+    publishInventoryCheckpointAcks(net,ownerId);
+    unsigned int merchantHands[64][5];
+    unsigned int merchantCount=engine::enumMerchantInventoryHands(gw,merchantHands,64);
+    publishInventoryResync(gw,net,false);
     // Author the inventory of every container we OWN. ownHands_ is the per-tick set of
     // owned squad-member hands (a character's own hand IS its personal-inventory
     // container hand), so streaming it makes inventory sync fully BIDIRECTIONAL and
@@ -53,13 +1385,20 @@ void Replicator::publishInventories(GameWorld* gw, NetLink& net, u32 ownerId) {
     // reconciles a container it authors.
     std::set<Key> owned = ownedContainers_;
     owned.insert(ownHands_.begin(), ownHands_.end());
+    if (isHostRole() && moneySync_) {
+        for (unsigned int m=0;m<merchantCount;++m) {
+            Key merchant=keyForInvLocalHand(merchantHands[m]);
+            owned.insert(merchant);
+            censusContainers_.insert(merchant);
+        }
+    }
     // Protocol 34 (storeSync, HOST only): fold in the ~1 Hz container census -
     // every COMPLETE storage chest / machine container near the interest
     // centers becomes an authored container, riding the same per-container
     // hash + settle + safety-resend gate below. The census set is replaced
     // wholesale each pass (containers leaving interest stop being captured;
     // their invPub_ baseline survives for the return).
-    if (storeSync_) {
+    if (storeSync_ && isHostRole()) {
         unsigned long cnow = nowMs();
         if (contCensusMs_ == 0 || (cnow - contCensusMs_) >= 1000) {
             contCensusMs_ = cnow;
@@ -70,8 +1409,8 @@ void Replicator::publishInventories(GameWorld* gw, NetLink& net, u32 ownerId) {
             static engine::ContRead stores[MAX_STORE];   // main-thread only
             static engine::ContRead corpses[MAX_CORPSE];
             unsigned int ns = engine::enumContainersNear(gw, STORE_R, stores, MAX_STORE);
-            unsigned int nc = engine::enumCorpseInventoriesNear(gw, CORPSE_R,
-                                                                corpses, MAX_CORPSE);
+            unsigned int nc = engine::enumLootInventoriesNear(gw, CORPSE_R,
+                                                                corpses, MAX_CORPSE, true);
             censusContainers_.clear();
             for (unsigned int i = 0; i < ns; ++i) {
                 if (!stores[i].hasInv) continue;
@@ -88,9 +1427,11 @@ void Replicator::publishInventories(GameWorld* gw, NetLink& net, u32 ownerId) {
                 if (ownHands_.count(k)) continue; // squad pocket already authored
                 censusContainers_.insert(k);
             }
+            for (unsigned int m=0;m<merchantCount && moneySync_;++m)
+                censusContainers_.insert(keyForInvLocalHand(merchantHands[m]));
             char cb[128];
             _snprintf(cb, sizeof(cb) - 1,
-                      "[inv] CENSUS store=%u corpse=%u authored=%u",
+                      "[inv] CENSUS store=%u lootNpc=%u authored=%u",
                       ns, nc, (unsigned)censusContainers_.size());
             cb[sizeof(cb) - 1] = '\0'; coop::logLine(cb);
         }
@@ -119,14 +1460,12 @@ void Replicator::publishInventories(GameWorld* gw, NetLink& net, u32 ownerId) {
     // test below - which skips this window entirely when no drag is possible -
     // the worst case a player can feel drops from about two seconds to one.
     const unsigned long INV_REMOVE_SETTLE_MS = 1000;
-    InvItemEntry items[INV_ITEMS_MAX];
+    static InvItemEntry items[INV_SNAPSHOT_ITEMS_MAX];
     unsigned long now = nowMs();
     for (std::set<Key>::iterator it = owned.begin();
          it != owned.end(); ++it) {
         unsigned int cHand[5] = { it->t, it->c, it->cs, it->i, it->s };
-        // Skip until the container actually resolves here (post-load it may not yet),
-        // so we never blast a spurious "empty" snapshot that would wipe baked contents.
-        if (engine::resolveObjectByHand(cHand) == 0) continue;
+        if (inventoryCommitPending(cHand)) continue;
         // Do NOT publish a container whose incoming snapshot we have not applied
         // yet. While an inventory panel is open here the apply is deferred (see
         // applyInventories), so this copy is knowingly behind the peer's - and
@@ -152,38 +1491,8 @@ void Replicator::publishInventories(GameWorld* gw, NetLink& net, u32 ownerId) {
         // includeNested (protocol 48): the ONLY capture that wants a worn container's own
         // contents, because this snapshot is what tells the peer where a bagged item lives.
         // Every other reader leaves it off - a nested entry describes a different inventory.
-        unsigned int n = engine::captureContainerContents(gw, cHand, items, INV_ITEMS_MAX,
+        unsigned int n = engine::captureContainerContents(gw, cHand, items, INV_SNAPSHOT_ITEMS_MAX,
                                                           &hash, &trunc, /*includeNested=*/true);
-        // Kenshi builds a shop's stock and a machine's output LAZILY: a store
-        // shelf, a vendor's crate or a farm this engine has not populated yet
-        // reads as EMPTY, and that emptiness is a fact about THIS machine, not
-        // about the world. Publishing it as authoritative destroys the peer's
-        // copy - and because the safety resend re-asserts it every 5 s, a trader
-        // the peer had already stocked stays permanently bare, which is exactly
-        // the "no goods at the trader" report. Session 01:10-01:24: 83 of the
-        // host's 106 authored containers announced items=0 on their very first
-        // send, and the join applied 440 empty snapshots.
-        //
-        // So a census-ADOPTED container (a world shop, machine or corpse that we
-        // author only because it stands near us) does not get to assert emptiness
-        // until we have seen it hold something at least once. An explicitly owned
-        // container is untouched: a squad pocket really is empty when it reads
-        // empty, and that is a user action, not a generation gap.
-        if (n > 0) {
-            censusEverFilled_.insert(*it);
-        } else if (censusContainers_.count(*it) != 0 &&
-                   ownedContainers_.count(*it) == 0 &&
-                   ownHands_.count(*it) == 0 &&
-                   censusEverFilled_.count(*it) == 0) {
-            if (censusMuteSaid_.insert(*it).second) {
-                char b[176]; _snprintf(b, sizeof(b) - 1,
-                    "[inv] CENSUS-MUTE hand=%u,%u,%u,%u,%u "
-                    "(empty and never seen filled here; not asserting it)",
-                    it->t, it->c, it->cs, it->i, it->s);
-                b[sizeof(b) - 1] = '\0'; coop::logLine(b);
-            }
-            continue;
-        }
         // Total UNITS across the capture: the removal-settle signal (see InvPub).
         unsigned int units = 0;
         for (unsigned int ui = 0; ui < n; ++ui)
@@ -195,12 +1504,16 @@ void Replicator::publishInventories(GameWorld* gw, NetLink& net, u32 ownerId) {
             // emitting a half-built inventory captured mid-load).
             InvPub p; p.hash = 0; p.lastSendMs = 0; p.pendingHash = hash; p.pendingSince = now;
             p.lastSentN = 0; p.lastSentUnits = 0;
+            p.revision=0;
             invPub_[*it] = p;
             pit = invPub_.find(*it);
         }
         InvPub& pub = pit->second;
+        const u32 revision=engine::observeInventoryRevision(cHand,hash);
         bool sent = (pub.lastSendMs != 0) || (pub.hash != 0);
-        bool differs = !sent || (pub.hash != hash);
+        // A completed remove/restore can return to the same contents during
+        // settling. Its newer transaction revision must not wait for a resend.
+        bool differs = !sent || (pub.hash != hash) || (pub.revision != revision);
         // Maintain the settle timer: restart it whenever the captured fingerprint moves.
         if (hash != pub.pendingHash) { pub.pendingHash = hash; pub.pendingSince = now; }
         // A removal (fewer UNITS than last sent) waits out the long window; everything
@@ -223,16 +1536,6 @@ void Replicator::publishInventories(GameWorld* gw, NetLink& net, u32 ownerId) {
         unsigned long resendMs = (n >= INV_RESEND_BIG_N) ? INV_RESEND_BIG_MS : INV_RESEND_MS;
         bool periodic = sent && !differs && (now - pub.lastSendMs >= resendMs);
         if (!changed && !periodic) continue;
-        // Host loot GUI still listing items the join already took: local capture
-        // is LARGER than the adopted remaining list. Publishing it puts the
-        // loot back on the join when they reopen the corpse.
-        std::map<Key, LootCap>::iterator la = lootAdopt_.find(*it);
-        if (la != lootAdopt_.end()) {
-            const unsigned long LOOT_ADOPT_MS = 8000;
-            if (units > la->second.units && (now - la->second.ms) < LOOT_ADOPT_MS)
-                continue;
-            if (units <= la->second.units) lootAdopt_.erase(la);
-        }
         // W2 race guard: while the gear census has an unresolved DECREASE pending for this
         // container, a drop intent for it may still be debouncing (the spatial ground query
         // fails in towns, so detectAndPublishWeaponDrops retries for up to MAX_RETRY ticks).
@@ -252,25 +1555,14 @@ void Replicator::publishInventories(GameWorld* gw, NetLink& net, u32 ownerId) {
                 b[sizeof(b) - 1] = '\0'; coop::logLine(b); }
             continue;
         }
-        // Protocol 34 wire identity: a session-placed building rides its
-        // protocol-27 placer key (own placement = our hand; a minted proxy =
-        // the reverse map). Characters / baked containers stay raw (kind 0).
-        u8 keyKind = 0;
-        u32 wireKey[5] = { it->t, it->c, it->cs, it->i, it->s };
-        if (ownBuilds_.find(*it) != ownBuilds_.end()) {
-            keyKind = 1;
-        } else {
-            std::map<Key, Key>::iterator mit = mintByLocal_.find(*it);
-            if (mit != mintByLocal_.end()) {
-                keyKind = 1;
-                wireKey[0] = mit->second.t; wireKey[1] = mit->second.c;
-                wireKey[2] = mit->second.cs; wireKey[3] = mit->second.i;
-                wireKey[4] = mit->second.s;
-            }
-        }
+        // Use the same authority identity for periodic snapshots and transfer commits.
+        u8 keyKind;
+        u32 wireKey[5];
+        inventorySnapshotIdentity(*it, wireKey, keyKind);
         u8 sflags = trunc ? INV_FLAG_TRUNCATED : (u8)0;
-        net.queueInvSnapshot(ownerId, keyKind, wireKey, items, n, sflags);
-        pub.hash = hash; pub.lastSendMs = now; pub.lastSentN = n; pub.lastSentUnits = units;
+        net.queueInvSnapshot(ownerId, keyKind, wireKey, items, n, sflags,revision);
+        pub.hash = hash; pub.revision = revision;
+        pub.lastSendMs = now; pub.lastSentN = n; pub.lastSentUnits = units;
         if (changed) {
             char b[200];
             _snprintf(b, sizeof(b) - 1,
@@ -285,7 +1577,7 @@ void Replicator::publishInventories(GameWorld* gw, NetLink& net, u32 ownerId) {
                 char t[160]; _snprintf(t, sizeof(t) - 1,
                     "[inv] SEND-TRUNCATED hand=%u,%u,%u,%u,%u items=%u cap=%u "
                     "(peer reconcile is additive-only)",
-                    it->t, it->c, it->cs, it->i, it->s, n, INV_ITEMS_MAX);
+                    it->t, it->c, it->cs, it->i, it->s, n, INV_SNAPSHOT_ITEMS_MAX);
                 t[sizeof(t) - 1] = '\0'; coop::logLine(t);
             }
             static int dumpInv = -1;
@@ -293,89 +1585,178 @@ void Replicator::publishInventories(GameWorld* gw, NetLink& net, u32 ownerId) {
             if (dumpInv) { coop::logLine("[inv] SEND-state:"); engine::dumpInventory(gw, cHand); }
         }
     }
-    // Loot echo: JOIN ONLY. World chests/NPC corpses are HOST-authored, so a
-    // join take never entered the owned loop above. The host must NOT echo
-    // snapshots back (open loot GUI vs join remaining is a ping-pong that
-    // restores items on reopen and crashed APPLY-empty under the GUI).
-    // Join sends remaining contents; host applies + republishes. Own pockets
-    // stay on the owned loop (Doctrine 8).
-    if (isHostRole()) return;
-    for (std::map<Key, InvRecv>::iterator ri = invRecv_.begin();
-         ri != invRecv_.end(); ++ri) {
-        const Key& k = ri->first;
-        if (ownHands_.count(k) || ownedContainers_.count(k)) continue;
-        unsigned int cHand[5];
-        if (!resolveInvLocalHand(k, cHand)) continue;
-        // The same "do not publish what you know is stale" gate the owned loop
-        // above uses. It was left off here on the reasoning that remaining-loot
-        // IS the join's truth - which is wrong precisely while an apply is
-        // deferred: the panel being open means the peer's newer snapshot has NOT
-        // been folded in, so this capture is the OLD contents, and echoing it
-        // re-creates on the peer exactly what was taken. Session 15:36:
-        // host published items=2, the join deferred that (panel open) and one
-        // second later echoed its stale items=3, and the host applied 3 - the
-        // item came back. Staying quiet costs nothing: the deferral ends when
-        // the window closes, the peer's snapshot lands, and the next echo
-        // reports contents both sides already agree on.
-        if (guiDefer_.count(k) != 0) {
-            if (engine::containerGuiNeedsDefer(gw, cHand)) continue;
-            guiDefer_.erase(k);
-            guiDeferSaid_.erase(k);
-        }
-        u32 hash = 0;
-        bool trunc = false;
-        unsigned int n = engine::captureContainerContents(gw, cHand, items, INV_ITEMS_MAX,
-                                                          &hash, &trunc, /*includeNested=*/true);
-        u32 recvHash = 0;
-        for (unsigned int i = 0; i < ri->second.items.size(); ++i)
-            recvHash += invEntryHash(ri->second.items[i]);
-        if (hash == recvHash) continue;
-        unsigned int units = 0;
-        for (unsigned int ui = 0; ui < n; ++ui)
-            units += (items[ui].quantity < 1) ? 1u : (unsigned int)items[ui].quantity;
-        std::map<Key, InvPub>::iterator pit = invPub_.find(k);
-        if (pit == invPub_.end()) {
-            InvPub p; p.hash = recvHash; p.lastSendMs = 0; p.pendingHash = hash;
-            p.pendingSince = now; p.lastSentN = 0; p.lastSentUnits = 0;
-            invPub_[k] = p;
-            pit = invPub_.find(k);
-        }
-        InvPub& pub = pit->second;
-        if (hash != pub.pendingHash) { pub.pendingHash = hash; pub.pendingSince = now; }
-        if (now - pub.pendingSince < INV_SETTLE_MS) continue;
-        if (pub.hash == hash && pub.lastSendMs != 0) continue;
-        u8 keyKind = 0;
-        u32 wireKey[5] = { k.t, k.c, k.cs, k.i, k.s };
-        u8 sflags = trunc ? INV_FLAG_TRUNCATED : (u8)0;
-        net.queueInvSnapshot(ownerId, keyKind, wireKey, items, n, sflags);
-        pub.hash = hash; pub.lastSendMs = now; pub.lastSentN = n; pub.lastSentUnits = units;
-        LootCap cap; cap.units = units; cap.hash = hash; cap.ms = now;
-        lootRemain_[k] = cap;
-        ri->second.items.assign(items, items + n);
-        ri->second.dirty = false;
-        char b[200];
-        _snprintf(b, sizeof(b) - 1,
-            "[inv] SEND-LOOT hand=%u,%u,%u,%u,%u items=%u hash=%u (was %u)",
-            k.t, k.c, k.cs, k.i, k.s, n, hash, recvHash);
-        b[sizeof(b) - 1] = '\0'; coop::logLine(b);
-    }
 }
 
 void Replicator::applyInventories(GameWorld* gw) {
     if (invRecv_.empty()) return;
+    // The engine defers every inventory application while the native cursor
+    // owns detached stock. Preserve dirty baselines and revisions as well:
+    // consuming one here would let a later commerce commit use stale contents.
+    if (engine::nativeInventoryCursorActive()) return;
     for (std::map<Key, InvRecv>::iterator it = invRecv_.begin(); it != invRecv_.end(); ++it) {
         if (!it->second.dirty) continue;
         it->second.dirty = false;
         // Never reconcile a container we author (defense-in-depth on the partition):
         // any explicitly-registered container OR any squad member we own this tick.
-        if (ownedContainers_.count(it->first) != 0) continue;
-        if (ownHands_.count(it->first) != 0) continue;
+        const bool hostCommit=it->second.transaction && it->second.ownerId==0 && !isHostRole();
+        if (!hostCommit && ownedContainers_.count(it->first) != 0) continue;
+        if (!hostCommit && ownHands_.count(it->first) != 0) continue;
+        if (isHostRole() && censusContainers_.count(it->first)) continue;
         const Key& k = it->first;
         // A mine's container key is the AUTHOR's hand for its own instance of
         // the node's building, which names nothing here - reconciling it
         // verbatim was a silent no-op, so the mine's output never crossed.
         unsigned int cHand[5];
-        resolveInvLocalHand(k, cHand);
+        if (!resolveInvLocalHand(k,cHand)) { it->second.dirty=true; continue; }
+        if (!isHostRole()) {
+            const bool environmentHeld=environmentCheckpointHeld(it->second.wireKey);
+            if (hostCommit && it->second.environment && !environmentHeld) {
+                // Complete scoped authority classified this image as stale.
+                // Native obligations retain their own gates; stale rows cannot mutate.
+                it->second.transaction=false;it->second.checkpoint=false;continue;
+            }
+            if (hostCommit && it->second.environment) {
+                std::map<Key,EnvironmentActorCheckpointImage>::const_iterator latest=
+                    environmentActorCheckpointImages_.find(it->second.wireKey);
+                if (latest==environmentActorCheckpointImages_.end() || latest->second.revision!=it->second.revision) {
+                    it->second.dirty=true;continue; // a newer staged AFTER owns the pending plane
+                }
+            }
+            if (!it->second.environment && environmentHeld) { it->second.dirty=true;continue; }
+        }
+        if (engine::environmentPickupActorPending(cHand) && !hostCommit) continue;
+        if (!hostCommit && !isHostRole()) {
+            bool held=false;
+            for (std::map<WorldPickupReplicaId,WorldPickupReplica>::const_iterator r=worldPickupReplicas_.begin();
+                 r!=worldPickupReplicas_.end();++r)
+                if (r->first.first==it->second.wireKey && !r->second.completed &&
+                    r->second.generation==engine::groundItemIdentityGeneration() &&
+                    (r->second.native.attempted() || (!r->second.retired && environmentPickupAuthority_ &&
+                        (environmentPickupAuthority_->pickupScopeCurrent(r->second.command) ||
+                         environmentPickupAuthority_->pickupScopePending(r->second.command))))) { held=true;break; }
+            if (held) { it->second.dirty=true;continue; }
+        }
+        if (hostCommit && it->second.environment && (!environmentActorWorld_ || !environmentPickupAuthority_ ||
+            !environmentPickupAuthority_->allLoadedRegionsReady())) { it->second.dirty=true;continue; }
+        WorldPickup* worldPickup=0;
+        WorldPickupReplica* replicaPickup=0;
+        if (hostCommit && it->second.environment) {
+            const u32 canonical[5]={it->second.wireKey.t,it->second.wireKey.c,it->second.wireKey.cs,it->second.wireKey.i,it->second.wireKey.s};
+            EnvironmentAnchor attested={};unsigned int physical[5];
+            if (!environmentPickupAuthority_->pickupActorCheckpoint(canonical,it->second.revision,attested) ||
+                !resolveEnvironmentPickupActor(it->second.wireKey,it->second.revision,physical) || memcmp(physical,cHand,20)) {
+                it->second.dirty=true;continue;
+            }
+            bool blocked=false;
+            for (std::map<WorldPickupReplicaId,WorldPickupReplica>::iterator replica=worldPickupReplicas_.begin();
+                 replica!=worldPickupReplicas_.end();++replica) {
+                WorldPickupReplica& r=replica->second;
+                if (r.completed || !(replica->first.first==it->second.wireKey) ||
+                    r.command.worldToken!=environmentActorWorldToken_ ||
+                    r.generation!=engine::groundItemIdentityGeneration()) continue;
+                // Native historical conservation was observed while frozen and
+                // remains immutable. Final fresh actor truth may legitimately
+                // differ after subsequent trades/use; never replay the old kit.
+                if (!r.native.proven() || it->second.revision<r.command.actorRevision || memcmp(r.actor,cHand,20)) {
+                    blocked=true;break;
+                }
+                replicaPickup=&r;
+            }
+            if (blocked) { it->second.dirty=true;continue; }
+            if (replicaPickup && ownsInventoryLocalHand(cHand)) {
+                static std::vector<InvItemEntry> actual;
+                bool preserves=captureWorldPickupActor(cHand,actual) &&
+                    inventory_transaction::equivalentCheckpoint(it->second.items.empty()?0:&it->second.items[0],
+                        (unsigned)it->second.items.size(),actual.empty()?0:&actual[0],(unsigned)actual.size());
+                for (std::map<WorldPickupReplicaId,WorldPickupReplica>::const_iterator r=worldPickupReplicas_.begin();
+                     !preserves && r!=worldPickupReplicas_.end();++r)
+                    if (r->first.first==it->second.wireKey && !r->second.completed && r->second.native.proven() &&
+                        r->second.generation==engine::groundItemIdentityGeneration() &&
+                        r->second.command.worldToken==environmentActorWorldToken_ && !memcmp(r->second.actor,cHand,20))
+                        preserves=r->second.native.preservesOwnedKit(it->second.items.empty()?0:&it->second.items[0],
+                            (unsigned)it->second.items.size());
+                if (!preserves) { it->second.dirty=true;continue; }
+            }
+        }
+        if (hostCommit && it->second.environment && it->second.environmentReplay && !replicaPickup) {
+            bool unfinished=false;
+            for (std::map<TransferId,WorldPickup>::const_iterator w=worldPickups_.begin();w!=worldPickups_.end();++w)
+                if (!memcmp(w->second.actor,cHand,20)) { unfinished=true;break; }
+            if (!unfinished) {
+                // Equal checkpoint replay is not authority to rewrite a kit.
+                // With no unfinished native obligation, only an actual complete
+                // no-op readback may re-ACK; a newer owned kit is never replaced.
+                static std::vector<InvItemEntry> actual;
+                if (!engine::inventoryCheckpointPending(cHand) && captureWorldPickupActor(cHand,actual) &&
+                    inventory_transaction::equivalentCheckpoint(it->second.items.empty()?0:&it->second.items[0],
+                        (unsigned)it->second.items.size(),actual.empty()?0:&actual[0],(unsigned)actual.size()) &&
+                    (ownsInventoryLocalHand(cHand) || engine::admitInventoryCheckpoint(cHand,it->second.revision,
+                        it->second.items.empty()?0:&it->second.items[0],(unsigned)it->second.items.size(),
+                        actual.empty()?0:&actual[0],(unsigned)actual.size(),false,false)))
+                    inventoryCheckpointAcks_[it->second.wireKey]=InventoryCheckpointAck(it->second.revision,true);
+                finishEnvironmentCheckpoint(it->second.wireKey,it->second.revision);
+                it->second.transaction=false;it->second.checkpoint=false;continue;
+            }
+        }
+        if (hostCommit && it->second.environment && ownsInventoryLocalHand(cHand) && !replicaPickup) {
+            bool ownAuthority=false;
+            for (std::map<TransferId,WorldPickup>::const_iterator w=worldPickups_.begin();w!=worldPickups_.end();++w)
+                if (!memcmp(w->second.actor,cHand,20)) { ownAuthority=true;break; }
+            if (!ownAuthority) {
+                // Grants preceding this reliable afterimage were already drained.
+                // It targets another observer: do not turn its broadcast into a
+                // pending local transaction or freeze a newer owned kit.
+                finishEnvironmentCheckpoint(it->second.wireKey,it->second.revision);
+                it->second.transaction=false;it->second.checkpoint=false;continue;
+            }
+        }
+        if (hostCommit && engine::environmentPickupActorPending(cHand)) {
+            if (!it->second.environment) { it->second.dirty=true;continue; }
+            bool correlated=replicaPickup && replicaPickup->native.proven();
+            for (std::map<TransferId,WorldPickup>::iterator pickup=worldPickups_.begin();
+                 pickup!=worldPickups_.end();++pickup) {
+                WorldPickup& w=pickup->second;
+                if (memcmp(w.actor,cHand,20)) continue;
+                correlated=false;
+                if (environment::relocatablePickupSource(w.source.object) && !replicaPickup) break;
+                static std::vector<InvItemEntry> actual;
+                if (!captureWorldPickupActor(cHand,actual)) break;
+                // Never replace unrelated changes made since the owned freeze.
+                if (!w.checkpointApplying && !replicaPickup && !inventory_transaction::equivalentCheckpoint(
+                        w.before.empty()?0:&w.before[0],(unsigned)w.before.size(),
+                        actual.empty()?0:&actual[0],(unsigned)actual.size())) break;
+                if (replicaPickup && replicaPickup->native.proven()) {
+                    correlated=it->second.checkpoint && !it->second.truncated &&
+                        it->second.revision>=replicaPickup->command.actorRevision;
+                } else if (w.retired) {
+                    std::vector<InvItemEntry>& after=it->second.items;
+                    const bool consumed=inventory_transaction::pickupConserved(w.before.empty()?0:&w.before[0],
+                        (unsigned)w.before.size(),after.empty()?0:&after[0],(unsigned)after.size(),w.source.object.item,w.request.quantity);
+                    const bool unchanged=inventory_transaction::equivalentCheckpoint(w.before.empty()?0:&w.before[0],
+                        (unsigned)w.before.size(),after.empty()?0:&after[0],(unsigned)after.size());
+                    correlated=it->second.checkpoint && !it->second.truncated && (consumed || unchanged) &&
+                        environmentPickupAuthority_->pickupRecoveryCurrent(w.request,w.source.object,consumed);
+                } else {
+                    u32 epoch=0,digest=0;
+                    correlated=w.verdict && !w.rejected && w.checkpoint<=it->second.revision &&
+                        environmentPickupAuthority_->pickupPublished(w.request,w.source.object,&epoch,&digest) &&
+                        epoch>=w.sourceEpoch && (epoch>w.sourceEpoch || digest==w.sourceDigest);
+                }
+                if (correlated) worldPickup=&w;
+                if (correlated && it->second.revision>w.checkpoint) w.checkpoint=it->second.revision;
+                break;
+            }
+            if (!correlated) { it->second.dirty=true;continue; }
+        }
+        const bool merchant=!isHostRole() && engine::isMerchantInventory(cHand);
+        const bool needsCheckpoint=hostCommit || merchant || engine::inventoryCheckpointPending(cHand);
+        if (needsCheckpoint) engine::setInventoryCheckpointPending(cHand,true);
+        // Additive rows cannot discharge either a transaction or a disconnected
+        // writer's checkpoint. Keep its gate and transaction context intact.
+        if (needsCheckpoint && it->second.truncated) { it->second.dirty=true; continue; }
+        // Neither a source loss nor a destination gain may reconcile around a
+        // pending exact physical drop/pickup, including late-loaded roots.
+        if (wdPendingDrop(k)) { it->second.dirty=true; continue; }
         const InvItemEntry* items = it->second.items.empty() ? 0 : &it->second.items[0];
         unsigned int n = (unsigned int)it->second.items.size();
         // An OPEN inventory panel on this container makes the reconcile unsafe: the
@@ -415,147 +1796,113 @@ void Replicator::applyInventories(GameWorld* gw) {
             guiDefer_.erase(k);
             guiDeferSaid_.erase(k);
         }
-        // Protocol 37 (the race that blinded the detector in run 141024): if this
-        // peer container's LOCAL contents differ from the transfer detector's
-        // baseline, a user mutation (possibly one end of a cross-owner drag) has not
-        // been adjudicated yet - reconciling NOW would undo the drag (the dupe/wipe)
-        // and the post-apply rebase would erase the evidence. Defer briefly (the
-        // detector scans at 400 ms / settles at 600 ms, so ~2 s covers pairing +
-        // intent authoring); on deadline fall through (genuine desync heal). Only
-        // active while the detector itself runs (xferSync on -> xferScanMs_ != 0).
-        if (xferScanMs_ != 0 && xferSeeded_.count(k) != 0 &&
-            engine::resolveObjectByHand(cHand) != 0) {
-            const unsigned long XFER_DEFER_MS = 3000;
-            InvItemEntry cur[64];
-            unsigned int nc = engine::captureContainerContents(gw, cHand, cur, 64, 0);
-            std::map<XKey, int> tot;
-            for (unsigned int i = 0; i < nc; ++i) {
-                int q = cur[i].quantity; if (q < 1) q = 1;
-                tot[XKey(std::string(cur[i].stringID), cur[i].itemType)] += q;
-            }
-            if (tot != xferBase_[k]) {
-                unsigned long now = nowMs();
-                unsigned long& since = xferDefer_[k];
-                if (since == 0) since = now;
-                if (now - since < XFER_DEFER_MS) {
-                    it->second.dirty = true; // re-visit next tick
-                    continue;
+        if (hostCommit && !it->second.truncated) {
+            for (std::map<u32,XferOut>::iterator orphan=xferOut_.begin();orphan!=xferOut_.end();) {
+                XferOut& operation=orphan->second;
+                bool actor=(!operation.srcPeer && !(operation.src<k) && !(k<operation.src)) ||
+                           (!operation.dstPeer && !(operation.dst<k) && !(k<operation.dst));
+                if (!operation.retired || !actor) { ++orphan; continue; }
+                // The complete host actor snapshot resolves the commit ambiguity.
+                // No guessed reversal: reconcile it after releasing exact reserves.
+                engine::finishItemTransfer(operation.verdictToken);
+                if (operation.operation!=1 && operation.operation!=2) {
+                    const int outstanding=operation.answered ?
+                        operation.appliedQty+operation.rollbackQty : operation.qty;
+                    if (operation.srcPeer) releaseXferLatch(operation.src,operation.key,+outstanding);
+                    if (operation.dstPeer) releaseXferLatch(operation.dst,operation.key,-outstanding);
                 }
-                char b[160]; _snprintf(b, sizeof(b) - 1,
-                    "[xfer] defer-expired hand=%u,%u,%u,%u,%u (unadjudicated local diff; applying)",
-                    k.t, k.c, k.cs, k.i, k.s);
-                b[sizeof(b) - 1] = '\0'; coop::logLine(b);
+                xferOut_.erase(orphan++);
             }
-            xferDefer_.erase(k);
         }
-        // Protocol 37: an active transfer latch means this snapshot may be STALE with
-        // respect to a cross-owner move (ours or an applied peer intent) the container's
-        // owner hasn't republished yet. Adjust the desired list by each latch - a taken
-        // item must not be re-added (the dupe), a given item must not be destroyed (the
-        // wipe) - until the owner catches up (raw desired == local for the key) or the
-        // grace deadline passes.
-        std::vector<InvItemEntry> adj;
-        std::map<Key, std::map<XKey, XferLatch> >::iterator lt = xferLatch_.find(k);
-        if (lt != xferLatch_.end() && !lt->second.empty() &&
-            engine::resolveObjectByHand(cHand) != 0) {
-            unsigned long now = nowMs();
-            // Local capture: totals for the catch-up check + entries for provenance.
-            InvItemEntry loc[64];
-            unsigned int nl = engine::captureContainerContents(gw, cHand, loc, 64, 0);
-            adj.assign(items, items + n);
-            for (std::map<XKey, XferLatch>::iterator le = lt->second.begin();
-                 le != lt->second.end(); ) {
-                const XKey& key = le->first;
-                int want = 0;
-                for (unsigned int i = 0; i < n; ++i)
-                    if (items[i].itemType == key.second &&
-                        strcmp(items[i].stringID, key.first.c_str()) == 0)
-                        want += (items[i].quantity < 1) ? 1 : (int)items[i].quantity;
-                int local = 0;
-                for (unsigned int i = 0; i < nl; ++i)
-                    if (loc[i].itemType == key.second &&
-                        strcmp(loc[i].stringID, key.first.c_str()) == 0)
-                        local += (loc[i].quantity < 1) ? 1 : (int)loc[i].quantity;
-                if (want == local || now > le->second.deadlineMs) {
-                    char b[200]; _snprintf(b, sizeof(b) - 1,
-                        "[xfer] latch-%s hand=%u,%u,%u,%u,%u sid='%s' delta=%d",
-                        (want == local) ? "caught-up" : "expired",
-                        k.t, k.c, k.cs, k.i, k.s, key.first.c_str(), le->second.delta);
-                    b[sizeof(b) - 1] = '\0'; coop::logLine(b);
-                    lt->second.erase(le++);
-                    continue;
-                }
-                int d = le->second.delta;
-                if (d < 0) {
-                    // We TOOK units: strip them from the desired list (loose stacks
-                    // first) so the reconcile doesn't re-fabricate them here.
-                    int strip = -d;
-                    for (int pass = 0; pass < 2 && strip > 0; ++pass) {
-                        for (unsigned int i = 0; i < adj.size() && strip > 0; ++i) {
-                            if (adj[i].itemType != key.second) continue;
-                            if ((int)adj[i].equipped != pass) continue;
-                            if (strcmp(adj[i].stringID, key.first.c_str()) != 0) continue;
-                            int have = adj[i].quantity; if (have < 1) have = 1;
-                            int cut = (strip < have) ? strip : have;
-                            adj[i].quantity = (u16)(have - cut);
-                            strip -= cut;
-                        }
-                    }
-                    for (unsigned int i = 0; i < adj.size(); )
-                        if (adj[i].quantity == 0) adj.erase(adj.begin() + i); else ++i;
-                } else if (d > 0) {
-                    // We GAVE units: keep them in the desired list so the reconcile
-                    // doesn't destroy them. Copy the real local entry (provenance).
-                    InvItemEntry e; memset(&e, 0, sizeof(e));
-                    bool found = false;
-                    for (int pass = 0; pass < 2 && !found; ++pass)
-                        for (unsigned int i = 0; i < nl; ++i) {
-                            if (loc[i].itemType != key.second) continue;
-                            if ((int)loc[i].equipped != pass) continue;
-                            if (strcmp(loc[i].stringID, key.first.c_str()) != 0) continue;
-                            e = loc[i]; found = true; break;
-                        }
-                    if (!found) {
-                        strncpy(e.stringID, key.first.c_str(), sizeof(e.stringID) - 1);
-                        e.itemType = key.second;
-                    }
-                    e.equipped = 0; e.slot = 0; e.section = 0;
-                    e.quantity = (u16)d;
-                    adj.push_back(e);
-                }
-                ++le;
+        if (engine::itemTransferPending(cHand)) {
+            it->second.dirty=true; continue;
+        }
+        // A stale parent-only list must never clear a newly transferred bag's contents.
+        // Wait for the authority snapshot as a whole; do not rewrite quantities/parent indices.
+        std::map<Key,std::map<XKey,XferLatch> >::iterator lt=xferLatch_.find(k);
+        if (lt!=xferLatch_.end()) {
+            static InvItemEntry local[INV_SNAPSHOT_ITEMS_MAX];
+            unsigned int nl=engine::captureContainerContents(gw,cHand,local,INV_SNAPSHOT_ITEMS_MAX,0,0,true);
+            for (std::map<XKey,XferLatch>::iterator l=lt->second.begin();l!=lt->second.end();) {
+                int want=0,have=0;
+                for (unsigned int j=0;j<n;++j)
+                    if (items[j].itemType==l->first.second &&
+                        strcmp(items[j].stringID,l->first.first.c_str())==0) want+=items[j].quantity;
+                for (unsigned int j=0;j<nl;++j)
+                    if (local[j].itemType==l->first.second &&
+                        strcmp(local[j].stringID,l->first.first.c_str())==0) have+=local[j].quantity;
+                bool unresolved=false;
+                for (std::map<u32,XferOut>::const_iterator x=xferOut_.begin();x!=xferOut_.end();++x)
+                    if (x->second.key==l->first &&
+                        ((!(x->second.src<k) && !(k<x->second.src)) ||
+                         (!(x->second.dst<k) && !(k<x->second.dst)))) { unresolved=true; break; }
+                // A timer is not a native verdict. Releasing this source latch
+                // after a lost ACK could restore already-transferred stock.
+                if (!unresolved && want==have) lt->second.erase(l++);
+                else ++l;
             }
-            if (lt->second.empty()) xferLatch_.erase(lt);
-            items = adj.empty() ? 0 : &adj[0];
-            n = (unsigned int)adj.size();
+            if (!lt->second.empty()) { it->second.dirty=true; continue; }
+            xferLatch_.erase(lt);
         }
-        // Join already reported remaining loot: a larger incoming list is the
-        // host's open-GUI echo. Keep the local remaining contents.
-        if (!isHostRole()) {
-            std::map<Key, LootCap>::iterator lr = lootRemain_.find(k);
-            unsigned int wantU = 0;
-            for (unsigned int ui = 0; ui < n; ++ui) {
-                int q = items[ui].quantity; if (q < 1) q = 1;
-                wantU += (unsigned int)q;
-            }
-            if (lr != lootRemain_.end() && wantU > lr->second.units) continue;
-        }
+        if (worldPickup) worldPickup->checkpointApplying=true;
+        if (replicaPickup)
+            for (std::map<WorldPickupReplicaId,WorldPickupReplica>::iterator r=worldPickupReplicas_.begin();
+                 r!=worldPickupReplicas_.end();++r)
+                if (r->first.first==it->second.wireKey && !r->second.completed && r->second.native.proven())
+                    r->second.checkpointApplying=true;
         engine::applyContainerContents(gw, cHand, items, n, it->second.truncated);
-        if (isHostRole() && censusContainers_.count(k) != 0) {
-            unsigned int au = 0; u32 ah = 0;
-            for (unsigned int ui = 0; ui < n; ++ui) {
-                int q = items[ui].quantity; if (q < 1) q = 1;
-                au += (unsigned int)q;
-                ah += invEntryHash(items[ui]);
+        if (needsCheckpoint) {
+            const bool ownCommit=hostCommit && ownsInventoryLocalHand(cHand);
+            bool matches=false;
+            if (hostCommit && it->second.environment && cHand[0]==1) {
+                // ENV commits require the same strict complete native tree as the
+                // original pickup proof, including host-owned actors on observers.
+                static std::vector<InvItemEntry> actual;
+                if (captureWorldPickupActor(cHand,actual))
+                    matches=ownCommit?inventory_transaction::equivalentCheckpoint(
+                        items,n,actual.empty()?0:&actual[0],(unsigned)actual.size()):
+                        engine::admitInventoryCheckpoint(cHand,it->second.revision,items,n,
+                            actual.empty()?0:&actual[0],(unsigned)actual.size(),false,false);
+            } else {
+                static InvItemEntry actual[INV_SNAPSHOT_ITEMS_MAX];u32 actualHash=0,wantedHash=0;
+                bool actualTruncated=false;
+                unsigned int actualCount=engine::captureContainerContents(gw,cHand,actual,
+                    INV_SNAPSHOT_ITEMS_MAX,&actualHash,&actualTruncated,true);
+                for (unsigned int r=0;r<n;++r) wantedHash+=invEntryHash(items[r]);
+                matches=ownCommit?!actualTruncated && ((actualCount==n && actualHash==wantedHash) ||
+                    inventory_transaction::equivalentCheckpoint(items,n,actual,actualCount)):
+                    engine::admitInventoryCheckpoint(cHand,it->second.revision,
+                        items,n,actual,actualCount,it->second.truncated,actualTruncated);
             }
-            LootCap cap; cap.units = au; cap.hash = ah; cap.ms = nowMs();
-            lootAdopt_[k] = cap;
-            InvPub& pub = invPub_[k];
-            pub.hash = ah; pub.pendingHash = ah; pub.lastSendMs = cap.ms;
-            pub.lastSentN = n; pub.lastSentUnits = au;
+            if (!matches) {
+                it->second.dirty=true; continue;
+            }
+            engine::setInventoryCheckpointPending(cHand,false);
+            if (it->second.checkpoint)
+                inventoryCheckpointAcks_[invWireKeyForLocal(k)]=InventoryCheckpointAck(it->second.revision,it->second.environment);
         }
-        // Keep the transfer detector blind to the reconcile we just performed.
-        xferRebase(gw, k);
+        if (replicaPickup) {
+            for (std::map<WorldPickupReplicaId,WorldPickupReplica>::iterator r=worldPickupReplicas_.begin();
+                 r!=worldPickupReplicas_.end();++r) {
+                if (!(r->first.first==it->second.wireKey) || r->second.completed || !r->second.native.proven() ||
+                    r->second.command.worldToken!=environmentActorWorldToken_ ||
+                    r->second.generation!=engine::groundItemIdentityGeneration() || memcmp(r->second.actor,cHand,20) ||
+                    r->second.command.actorRevision>it->second.revision) continue;
+                r->second.completed=true;
+                r->second.native.finishCheckpoint();
+                if (r->second.ownsReservation) engine::releaseEnvironmentPickupActor(cHand);
+                r->second.ownsReservation=false;
+            }
+        }
+        if (!it->second.truncated) {
+            if (hostCommit && ownsInventoryLocalHand(cHand)) {
+                u32 hash=0; for (unsigned int r=0;r<n;++r) hash+=invEntryHash(items[r]);
+                engine::observeInventoryRevision(cHand,hash);
+            } else engine::noteInventoryRevision(cHand,it->second.revision);
+        }
+        if (hostCommit && it->second.environment)
+            finishEnvironmentCheckpoint(it->second.wireKey,it->second.revision);
+        it->second.transaction=false;
         char b[160];
         _snprintf(b, sizeof(b) - 1,
             "[inv] APPLY hand=%u,%u,%u,%u,%u items=%u",
@@ -585,16 +1932,150 @@ static u32 worldTrackHash(const char* sid, u32 type, u16 qty, u16 qual) {
     return h ? h : 1u;
 }
 
-RootObject* Replicator::liveWorldProxy(const WorldProxy& wp) {
-    if (!wp.obj) return 0;
-    // No verified hand: nothing to check against, so this is the pre-existing
-    // pointer-trust behaviour. Rare (the mint round-trip nearly always succeeds)
-    // and visible in the log as "SPAWN ... hand=0,0".
-    if (!wp.hand[3] && !wp.hand[4]) return wp.obj;
-    RootObject* ro = engine::resolveObjectByHand(wp.hand);
-    // A DIFFERENT object behind our hand means the engine recycled the table slot
-    // after destroying our proxy, so ours is gone and this one is somebody else's.
-    return (ro == wp.obj) ? ro : 0;
+RootObject* Replicator::liveWorldProxy(GameWorld* gw,const WorldProxy& wp) const {
+    RootObject* ro=engine::resolveObjectByHand(wp.hand);
+    return engine::scenarioProxyIdentityMatches(wp.world,gw,wp.generation,
+        engine::groundItemIdentityGeneration(),wp.hand,wp.obj,ro) ? ro : 0;
+}
+
+bool Replicator::queryScenarioItemWitness(GameWorld* gw,unsigned int channel,const char* sid,
+                                         unsigned int type,const unsigned int sourceHand[5],
+                                         engine::ScenarioItemWitness* result) const {
+    if (!gw || !sid || !result) return false;
+    memset(result,0,sizeof(*result));
+    engine::ScenarioItemWitness candidate;
+    engine::ScenarioItemWitness* out=&candidate;
+    memset(out,0,sizeof(*out));
+    unsigned int matches=0;
+    if (channel==1 && sourceHand && (sourceHand[3] || sourceHand[4])) {
+        std::map<Key,WorldTrack>::const_iterator it=worldTrack_.find(keyForInvLocalHand(sourceHand));
+        if (it==worldTrack_.end() || it->second.baseline || !it->second.netId ||
+            it->second.itemType!=type || strcmp(it->second.stringID,sid)!=0) return false;
+        out->ownerId=localId_; out->eventId=it->second.netId;
+        memcpy(out->itemHand,sourceHand,sizeof(out->itemHand));
+        matches=1;
+    } else if (channel==1) {
+        for (std::map<std::pair<u32,u32>,WorldProxy>::const_iterator it=worldProxies_.begin();
+             it!=worldProxies_.end();++it) {
+            RootObject* live=liveWorldProxy(gw,it->second);
+            InvItemEntry row; unsigned int actual[5];
+            if (!live || !engine::readPhysicalItemMetadata(reinterpret_cast<Item*>(live),&row,actual) ||
+                !engine::physicalItemIsOnGround(reinterpret_cast<Item*>(live))) return false;
+            if (row.itemType!=type || strcmp(row.stringID,sid)!=0) continue;
+            if (++matches>1) return false;
+            out->ownerId=it->first.first; out->eventId=it->first.second;
+            memcpy(out->itemHand,actual,sizeof(actual));
+        }
+    } else if (channel==2) {
+        std::map<std::string,std::deque<GroundWeapon> >::const_iterator tracks=groundedWeapons_.find(sid);
+        if (tracks==groundedWeapons_.end()) return false;
+        unsigned int transitioned[5];
+        const unsigned int* nativeSource=sourceHand;
+        if (sourceHand && (sourceHand[3] || sourceHand[4]) &&
+            engine::readScenarioItemAfter(gw,sourceHand,transitioned)) nativeSource=transitioned;
+        for (std::deque<GroundWeapon>::const_iterator it=tracks->second.begin();it!=tracks->second.end();++it) {
+            if (nativeSource && (nativeSource[3] || nativeSource[4]) &&
+                memcmp(nativeSource,it->hand,sizeof(it->hand))!=0) continue;
+            if (++matches>1) return false;
+            out->ownerId=it->dropOwnerId; out->eventId=it->dropId;
+            memcpy(out->itemHand,it->hand,sizeof(it->hand));
+            memcpy(out->sourceHand,it->sourceHand,sizeof(it->sourceHand));
+        }
+    }
+    unsigned int root[5],actual[5]; bool inBag=false; void* physical=0; InvItemEntry row;
+    if (matches!=1 || !out->eventId ||
+        !engine::readPhysicalItemLocation(out->itemHand,root,&inBag,&physical) || inBag ||
+        !engine::readPhysicalItemMetadata(reinterpret_cast<Item*>(physical),&row,actual) ||
+        memcmp(actual,out->itemHand,sizeof(actual))!=0 || row.quantity!=1 ||
+        row.itemType!=type || strcmp(row.stringID,sid)!=0) return false;
+    out->claimOwner=localId_;
+    *result=*out;
+    return true;
+}
+
+bool Replicator::publishPendingGearDrop(GameWorld*, NetLink& net, const Key& key,
+                                        WorldDropPacket& p) {
+    unsigned int hand[5]={key.t,key.c,key.cs,key.i,key.s};
+    unsigned int root[5]; bool inBag=false; void* physical=0;
+    engine::readPhysicalItemLocation(hand,root,&inBag,&physical);
+    if (p.sourceEquipped==255) {
+        // The positive historical drop remains valid after an immediate pickup.
+        // Metadata recovery must not require that the item is STILL on the floor.
+        InvItemEntry item; unsigned int observed[5];
+        if (!physical || !engine::readPhysicalItemMetadata(
+                reinterpret_cast<Item*>(physical),&item,observed) ||
+            memcmp(hand,observed,sizeof(hand))!=0 ||
+            item.itemType!=p.itemType || strcmp(item.stringID,p.stringID)!=0) return false;
+        p.quality=item.quality; p.level=item.level;
+        strncpy(p.manufacturer,item.manufacturer,sizeof(p.manufacturer)-1);
+        strncpy(p.material,item.material,sizeof(p.material)-1);
+        // A later read cannot recreate the historical equipped slot.
+        p.sourceEquipped=0; p.sourceSlot=0; p.sourceSection=0;
+    }
+    net.queueWorldDrop(p);
+    trackGroundGear(std::string(p.stringID),p.ownerId,p.dropId,physical);
+    GroundWeapon& tracked=groundedWeapons_[std::string(p.stringID)].back();
+    memcpy(tracked.hand,hand,sizeof(tracked.hand));
+    unsigned int wireOwner[5]={p.oType,p.oContainer,p.oContainerSerial,p.oIndex,p.oSerial};
+    memcpy(tracked.sourceHand,wireOwner,sizeof(wireOwner));
+    char b[512]; _snprintf(b,sizeof(b)-1,
+        "[wd] DROP id=%u sid='%s' owner=%u,%u,%u,%u,%u pos=%.2f,%.2f,%.2f tracked=%u "
+        "level=%u equipped=%u slot=%u section=%u native=1 dropOwner=%u type=%u itemhand=%u,%u,%u,%u,%u",
+        p.dropId,p.stringID,p.oType,p.oContainer,p.oContainerSerial,p.oIndex,p.oSerial,
+        p.x,p.y,p.z,(unsigned)groundedWeapons_[std::string(p.stringID)].size(),
+        (unsigned)p.level,(unsigned)p.sourceEquipped,(unsigned)p.sourceSlot,
+        (unsigned)p.sourceSection,p.ownerId,p.itemType,hand[0],hand[1],hand[2],hand[3],hand[4]);
+    b[sizeof(b)-1]='\0'; coop::logLine(b);
+    return true;
+}
+
+bool Replicator::publishNativeGearPickup(GameWorld* gw, NetLink& net, u32 localId,
+                                         const engine::ItemDropEdge& edge) {
+    int ownerClass=ownerClassForHand(edge.ownerHand);
+    if (ownerClass==2 || (ownerClass==0 &&
+        (!edge.positionValid || !weAuthor(gw,localId,edge.x,edge.z)))) return false;
+    Key physical=keyForInvLocalHand(edge.beforeItemHand);
+    std::map<Key,WorldDropPacket>::iterator pending=pendingNpcDrops_.find(physical);
+    if (pending!=pendingNpcDrops_.end()) {
+        // The pickup captured the exact pre-pickup floor object, not a same-SID
+        // substitute. Its metadata can complete that object's pending DROP.
+        WorldDropPacket& p=pending->second;
+        if (p.sourceEquipped==255 && edge.metadataValid &&
+            p.itemType==edge.item.itemType && strcmp(p.stringID,edge.item.stringID)==0) {
+            p.quality=edge.item.quality; p.level=edge.item.level;
+            strncpy(p.manufacturer,edge.item.manufacturer,sizeof(p.manufacturer)-1);
+            strncpy(p.material,edge.item.material,sizeof(p.material)-1);
+            p.sourceEquipped=0; p.sourceSlot=0; p.sourceSection=0;
+        }
+        if (!publishPendingGearDrop(gw,net,physical,p)) return false;
+        pendingNpcDrops_.erase(pending);
+    }
+    std::map<std::string,std::deque<GroundWeapon> >::iterator sit=
+        groundedWeapons_.find(std::string(edge.item.stringID));
+    if (sit==groundedWeapons_.end()) return false;
+    for (std::deque<GroundWeapon>::iterator g=sit->second.begin();g!=sit->second.end();++g) {
+        if (memcmp(g->hand,edge.beforeItemHand,sizeof(g->hand))!=0) continue;
+        Key owner=invWireKeyForLocal(keyForInvLocalHand(edge.ownerHand));
+        WorldPickupPacket p; memset(&p,0,sizeof(p));
+        p.type=PKT_WORLD_PICKUP; p.ownerId=localId; p.pickupId=nextPickupId_++;
+        p.oType=owner.t; p.oContainer=owner.c; p.oContainerSerial=owner.cs;
+        p.oIndex=owner.i; p.oSerial=owner.s;
+        strncpy(p.stringID,edge.item.stringID,sizeof(p.stringID)-1);
+        p.itemType=edge.item.itemType; p.quality=edge.item.quality;
+        p.refDropOwnerId=g->dropOwnerId; p.refDropId=g->dropId;
+        net.queueWorldPickup(p);
+        sit->second.erase(g); // the fallback pointer census cannot publish it twice
+        char b[512]; _snprintf(b,sizeof(b)-1,
+            "[wd] PICKUP id=%u sid='%s' owner=%u,%u,%u,%u,%u ref=%u/%u native=1 pickupOwner=%u type=%u "
+            "beforeItemhand=%u,%u,%u,%u,%u afterItemhand=%u,%u,%u,%u,%u",
+            p.pickupId,p.stringID,p.oType,p.oContainer,p.oContainerSerial,p.oIndex,p.oSerial,
+            p.refDropOwnerId,p.refDropId,p.ownerId,p.itemType,
+            edge.beforeItemHand[0],edge.beforeItemHand[1],edge.beforeItemHand[2],edge.beforeItemHand[3],edge.beforeItemHand[4],
+            edge.itemHand[0],edge.itemHand[1],edge.itemHand[2],edge.itemHand[3],edge.itemHand[4]);
+        b[sizeof(b)-1]='\0'; coop::logLine(b);
+        return true;
+    }
+    return false;
 }
 
 void Replicator::publishWorldItems(GameWorld* gw, NetLink& net, u32 ownerId) {
@@ -603,8 +2084,8 @@ void Replicator::publishWorldItems(GameWorld* gw, NetLink& net, u32 ownerId) {
     //   (1) the query-free drop hook (engine::drainItemDrops) - a drop captured at
     //       Inventory::dropItem, so a TOWN drop is found even when the spatial query
     //       misses it (the core town-reliability fix); and
-    //   (2) the spatial scan (captureWorldItems) - best-effort, for pre-existing save
-    //       items / host runtime drops the drop hook didn't author.
+    //   (2) the spatial scan (captureWorldItems) - save-native discovery only.
+    //       Loading a block is not an item birth; only a captured drop may author it.
     // Both key a track by the item's LOCAL engine hand, so a drop found by BOTH sources
     // converges on ONE track (one netId) - no duplicate proxy. CULLING is now HANDLE-
     // based (engine::groundItemLiveness): a track is removed only when its real item is
@@ -626,20 +2107,13 @@ void Replicator::publishWorldItems(GameWorld* gw, NetLink& net, u32 ownerId) {
     std::set<RootObject*> proxyObjs;
     for (std::map<std::pair<u32, u32>, WorldProxy>::iterator pi = worldProxies_.begin();
          pi != worldProxies_.end(); ++pi) {
-        RootObject* live = liveWorldProxy(pi->second);
+        RootObject* live = liveWorldProxy(gw,pi->second);
         if (live) proxyObjs.insert(live);
     }
 
-    // ---- First-scan baseline (Phase 3 item-dup fix) ------------------------
-    // Every non-gear ground item present at the FIRST publish pass after a load
-    // is a SHARED save-native: the peer loaded the same save (or the host's
-    // connect-pushed save) and already holds an identical copy. Streaming it
-    // would mint a proxy on top of the peer's own native - the "rejoin/reload
-    // duplicated all items" report, compounding one layer per reload. Seed them
-    // as baseline tracks (identity + liveness only, NEVER emitted). Only items
-    // that appear AFTER this baseline (session drops via the hook, host runtime
-    // spawns) stream. resetSession() clears worldSeeded_ so each reload re-
-    // baselines the (possibly newly-baked) save-natives instead of re-streaming.
+    // Save-native items can first become visible on ANY scan after a zone loads.
+    // Seed them without streaming. Drop-hook edges below explicitly promote a
+    // real session drop, including one already visible on this first scan.
     if (!worldSeeded_) {
         worldSeeded_ = true;
         engine::WorldItemRaw raw[WORLD_ITEMS_MAX];
@@ -677,7 +2151,81 @@ void Replicator::publishWorldItems(GameWorld* gw, NetLink& net, u32 ownerId) {
         engine::ItemDropEdge de[64];
         unsigned int nde = engine::drainItemDrops(de, 64);
         for (unsigned int i = 0; i < nde; ++i) {
-            if (isGearType(de[i].itemType)) continue;
+            int nativeOwnerClass=ownerClassForHand(de[i].ownerHand);
+            if (!de[i].positionValid && (de[i].kind==1 || nativeOwnerClass==0)) {
+                engine::returnItemDrops(de+i,nde-i);
+                break; // retain the exact history; never authorize at the zero origin
+            }
+            if (isGearType(de[i].kind==2 ? de[i].item.itemType : de[i].itemType)) {
+                int ownerClass=ownerClassForHand(de[i].ownerHand);
+                if (ownerClass==2 || (ownerClass==0 &&
+                    !weAuthor(gw,ownerId,de[i].x,de[i].z))) continue;
+                if (de[i].kind==2) {
+                    bool blocked=pendingNpcDrops_.count(keyForInvLocalHand(de[i].beforeItemHand))!=0;
+                    if (!publishNativeGearPickup(gw,net,ownerId,de[i])) {
+                        if (blocked) {
+                            engine::returnItemDrops(de+i,nde-i);
+                            break; // do not discard/shortcut the remaining positive history
+                        }
+                        coop::logLine("[wd] PICKUP-UNTRACKED-NATIVE (no exact captured floor identity)");
+                    }
+                    continue;
+                }
+                if (de[i].kind!=1) continue;
+                Key item=keyForInvLocalHand(de[i].itemHand);
+                if (pendingNpcDrops_.count(item)) {
+                    coop::logLine("[wd] DROP-BLOCKED-NATIVE (earlier exact physical drop still pending)");
+                    engine::returnItemDrops(de+i,nde-i);
+                    break;
+                }
+                Key owner=invWireKeyForLocal(keyForInvLocalHand(de[i].ownerHand));
+                WorldDropPacket p; memset(&p,0,sizeof(p));
+                p.type=PKT_WORLD_DROP; p.ownerId=ownerId; p.dropId=nextDropId_++;
+                p.oType=owner.t; p.oContainer=owner.c; p.oContainerSerial=owner.cs;
+                p.oIndex=owner.i; p.oSerial=owner.s;
+                strncpy(p.stringID,de[i].stringID,sizeof(p.stringID)-1);
+                p.itemType=de[i].itemType; p.quality=de[i].quality;
+                p.x=de[i].x; p.y=de[i].y; p.z=de[i].z;
+                p.sourceEquipped=255; // local pending marker; never transmitted
+                if (de[i].metadataValid) {
+                    const InvItemEntry& metadata=de[i].item;
+                    p.quality=metadata.quality; p.level=metadata.level;
+                    p.sourceEquipped=metadata.equipped; p.sourceSlot=metadata.slot;
+                    p.sourceSection=metadata.section;
+                    strncpy(p.manufacturer,metadata.manufacturer,sizeof(p.manufacturer)-1);
+                    strncpy(p.material,metadata.material,sizeof(p.material)-1);
+                }
+                if (!de[i].itemHand[3] && !de[i].itemHand[4]) {
+                    coop::logLine("[wd] DROP-INVALID-NATIVE-HAND (inventory held; positive source identity missing)");
+                    p.sourceEquipped=255;
+                }
+                if (!publishPendingGearDrop(gw,net,item,p)) {
+                    pendingNpcDrops_.insert(std::make_pair(item,p));
+                    char b[200]; _snprintf(b,sizeof(b)-1,
+                        "[wd] DROP-PENDING id=%u sid='%s' owner=%u,%u,%u,%u,%u (captured metadata unreadable; bag held)",
+                        p.dropId,p.stringID,p.oType,p.oContainer,p.oContainerSerial,p.oIndex,p.oSerial);
+                    b[sizeof(b)-1]='\0'; coop::logLine(b);
+                }
+                continue;
+            }
+            if (de[i].kind==2) {
+                // Re-key only the exact mint named by the native before/after pickup edge.
+                for (std::map<std::pair<u32,u32>,WorldProxy>::iterator pi=worldProxies_.begin();
+                     pi!=worldProxies_.end();++pi) {
+                    WorldProxy& proxy=pi->second;
+                    if (proxy.world!=gw || proxy.generation!=engine::groundItemIdentityGeneration() ||
+                        memcmp(proxy.hand,de[i].beforeItemHand,sizeof(proxy.hand))!=0 ||
+                        proxy.obj!=de[i].physicalItem) continue;
+                    unsigned int root[5],actual[5]; bool inBag=false; void* physical=0; InvItemEntry row;
+                    if (engine::readPhysicalItemLocation(de[i].itemHand,root,&inBag,&physical) && inBag &&
+                        physical==proxy.obj && memcmp(root,de[i].ownerHand,sizeof(root))==0 &&
+                        engine::readPhysicalItemMetadata(reinterpret_cast<Item*>(physical),&row,actual) &&
+                        memcmp(actual,de[i].itemHand,sizeof(actual))==0)
+                        memcpy(proxy.hand,actual,sizeof(actual));
+                }
+                continue;
+            }
+            if (de[i].kind!=1) continue;
             if (de[i].itemHand[3] == 0 && de[i].itemHand[4] == 0) {
                 // Unresolved hand: this drop cannot be keyed, so the reliable discovery path
                 // gives up on it and only the (town-unreliable) spatial scan can still find
@@ -691,13 +2239,14 @@ void Replicator::publishWorldItems(GameWorld* gw, NetLink& net, u32 ownerId) {
                 b[sizeof(b) - 1] = '\0'; coop::logLine(b);
                 continue;
             }
-            // A drop from a PEER-owned squad copy is the peer's to author (it streams
-            // its own drop); authoring it here too would duplicate the proxy. World
-            // NPC (class 0) and our own squad (class 1) drops still stream.
-            if (ownerClassForHand(de[i].ownerHand) == 2) continue;
+            // Only the owner authors a squad drop; NPCs use cell authority.
+            int ownerClass = ownerClassForHand(de[i].ownerHand);
+            if (ownerClass == 2 ||
+                (ownerClass == 0 && !weAuthor(gw,ownerId,de[i].x,de[i].z))) continue;
             Key k; k.t = de[i].itemHand[0]; k.c = de[i].itemHand[1]; k.cs = de[i].itemHand[2];
             k.i = de[i].itemHand[3]; k.s = de[i].itemHand[4];
-            if (worldTrack_.find(k) != worldTrack_.end()) continue; // already tracked
+            std::map<Key, WorldTrack>::iterator prior = worldTrack_.find(k);
+            if (prior != worldTrack_.end() && !prior->second.baseline) continue;
             WorldTrack t; memset(&t, 0, sizeof(t));
             t.netId = nextWorldNetId_++; t.hash = 0; t.lastSendMs = 0;
             t.x = de[i].x; t.y = de[i].y; t.z = de[i].z; t.seen = true;
@@ -705,11 +2254,21 @@ void Replicator::publishWorldItems(GameWorld* gw, NetLink& net, u32 ownerId) {
             t.stringID[sizeof(t.stringID) - 1] = '\0';
             t.itemType = de[i].itemType; t.quantity = de[i].quantity; t.quality = de[i].quality;
             worldTrack_[k] = t;
-            if (dumpWi) { char b[200]; _snprintf(b, sizeof(b) - 1,
-                "[wi] DROP-CAP netId=%u sid='%s' qty=%u pos=%.2f,%.2f,%.2f (query-free)",
-                t.netId, t.stringID, t.quantity, t.x, t.y, t.z);
+            if (dumpWi) { char b[384]; _snprintf(b, sizeof(b) - 1,
+                "[wi] DROP-CAP netId=%u sid='%s' qty=%u pos=%.2f,%.2f,%.2f (query-free) author=%u type=%u itemhand=%u,%u,%u,%u,%u",
+                t.netId,t.stringID,t.quantity,t.x,t.y,t.z,ownerId,t.itemType,k.t,k.c,k.cs,k.i,k.s);
                 b[sizeof(b) - 1] = '\0'; coop::logLine(b); }
         }
+    }
+    // Retry unreadable descriptors fairly, retaining the positive source intent.
+    // Ready native drops were already published in queue order above.
+    unsigned int npcAttempts=(unsigned int)pendingNpcDrops_.size();
+    if (npcAttempts>64) npcAttempts=64;
+    for (unsigned int n=0;n<npcAttempts && !pendingNpcDrops_.empty();++n) {
+        std::map<Key,WorldDropPacket>::iterator it=pendingNpcDrops_.upper_bound(pendingNpcDropCursor_);
+        if (it==pendingNpcDrops_.end()) it=pendingNpcDrops_.begin();
+        pendingNpcDropCursor_=it->first;
+        if (publishPendingGearDrop(gw,net,it->first,it->second)) pendingNpcDrops_.erase(it);
     }
 
     // ---- Discovery 2: the spatial scan (best-effort) -----------------------
@@ -728,6 +2287,7 @@ void Replicator::publishWorldItems(GameWorld* gw, NetLink& net, u32 ownerId) {
                 WorldTrack t; memset(&t, 0, sizeof(t));
                 t.netId = nextWorldNetId_++; t.hash = 0; t.lastSendMs = 0;
                 t.x = raw[i].x; t.y = raw[i].y; t.z = raw[i].z; t.seen = true;
+                t.baseline = true; // a late streamed-in native, not a proven session drop
                 strncpy(t.stringID, raw[i].stringID, sizeof(t.stringID) - 1);
                 t.stringID[sizeof(t.stringID) - 1] = '\0';
                 t.itemType = raw[i].itemType; t.quantity = raw[i].quantity; t.quality = raw[i].quality;
@@ -800,9 +2360,10 @@ void Replicator::publishWorldItems(GameWorld* gw, NetLink& net, u32 ownerId) {
                 tr.hash = h; tr.lastSendMs = now;
                 tr.x = pos[0]; tr.y = pos[1]; tr.z = pos[2];
                 if (changed && dumpWi) {
-                    char b[200]; _snprintf(b, sizeof(b) - 1,
-                        "[wi] SEND netId=%u sid='%s' qty=%u pos=%.2f,%.2f,%.2f hash=%u",
-                        tr.netId, tr.stringID, tr.quantity, pos[0], pos[1], pos[2], h);
+                    char b[384]; _snprintf(b, sizeof(b) - 1,
+                        "[wi] SEND netId=%u sid='%s' qty=%u pos=%.2f,%.2f,%.2f hash=%u owner=%u type=%u hand=%u,%u,%u,%u,%u",
+                        tr.netId,tr.stringID,tr.quantity,pos[0],pos[1],pos[2],h,ownerId,tr.itemType,
+                        ihand[0],ihand[1],ihand[2],ihand[3],ihand[4]);
                     b[sizeof(b) - 1] = '\0'; coop::logLine(b);
                 }
             } else {
@@ -836,19 +2397,33 @@ void Replicator::publishWorldItems(GameWorld* gw, NetLink& net, u32 ownerId) {
         std::map<u32, std::vector<u32> > claims;
         for (std::map<std::pair<u32, u32>, WorldProxy>::iterator pi = worldProxies_.begin();
              pi != worldProxies_.end(); ) {
+            if (!pi->second.hand[3] && !pi->second.hand[4]) { ++pi; continue; } // unresolved mint, not proven dead
             bool pickedUp = false;
             // A proxy the engine has already destroyed reads as "not picked up", so
             // it falls through to the erase below and claims nothing. That is the
             // right way round: a zone unload must not be mistaken for a pickup, or
             // we would tell the author to destroy an item nobody took.
-            RootObject* live = liveWorldProxy(pi->second);
+            RootObject* live = liveWorldProxy(gw,pi->second);
             if (live && engine::groundObjectLiveness(live, 0, &pickedUp)) { ++pi; continue; }
             if (pickedUp) {
+                InvItemEntry row; unsigned int actual[5];
+                bool metadata=engine::readPhysicalItemMetadata(reinterpret_cast<Item*>(live),&row,actual);
+                unsigned int recipient[5]; bool inBag=false; void* physical=0;
+                if (!metadata || !engine::readPhysicalItemLocation(actual,recipient,&inBag,&physical) ||
+                    !inBag || physical!=live) { ++pi; continue; }
+                int recipientClass=ownerClassForHand(recipient);
+                if (recipientClass==2 || (recipientClass==0 &&
+                    !weAuthor(gw,ownerId,pi->second.x,pi->second.z))) { ++pi; continue; }
                 claims[pi->first.first].push_back(pi->first.second);
-                if (dumpWi) { char b[160]; _snprintf(b, sizeof(b) - 1,
-                    "[wi] CLAIM author=%u netId=%u (proxy consumed locally)",
-                    pi->first.first, pi->first.second);
-                    b[sizeof(b) - 1] = '\0'; coop::logLine(b); }
+                char b[512]; _snprintf(b,sizeof(b)-1,
+                    "[wi] CLAIM author=%u netId=%u (proxy consumed locally) claimOwner=%u type=%u itemhand=%u,%u,%u,%u,%u "
+                    "complete=%d afterItemhand=%u,%u,%u,%u,%u recipient=%u,%u,%u,%u,%u",
+                    pi->first.first,pi->first.second,ownerId,metadata ? row.itemType : 0,
+                    pi->second.sourceHand[0],pi->second.sourceHand[1],pi->second.sourceHand[2],
+                    pi->second.sourceHand[3],pi->second.sourceHand[4],metadata ? 1 : 0,
+                    pi->second.hand[0],pi->second.hand[1],pi->second.hand[2],pi->second.hand[3],pi->second.hand[4],
+                    recipient[0],recipient[1],recipient[2],recipient[3],recipient[4]);
+                b[sizeof(b)-1]='\0'; coop::logLine(b);
             } else if (dumpWi) { char b[160]; _snprintf(b, sizeof(b) - 1,
                 "[wi] PROXY-GONE author=%u netId=%u (destroyed, not claimed)",
                 pi->first.first, pi->first.second);
@@ -886,15 +2461,16 @@ void Replicator::applyWorldItems(GameWorld* gw, Inbound& in) {
                                                               (int)e->quantity, e->x, e->y, e->z,
                                                               wp.hand);
                 if (obj) {
-                    wp.obj = obj; wp.x = e->x; wp.y = e->y; wp.z = e->z; wp.hash = 0;
+                    wp.obj=obj; wp.world=gw; wp.x=e->x; wp.y=e->y; wp.z=e->z; wp.hash=0;
+                    wp.generation=engine::groundItemIdentityGeneration();
+                    memcpy(wp.sourceHand,wp.hand,sizeof(wp.hand));
                     worldProxies_[pk] = wp;
                 }
-                // hand=0,0 marks a proxy we can only track by pointer - the one
-                // remaining way a stale pointer can reach the engine.
-                char b2[224]; _snprintf(b2, sizeof(b2) - 1,
-                    "[wi] SPAWN owner=%u netId=%u ok=%d sid='%s' pos=%.2f,%.2f,%.2f hand=%u,%u",
-                    b->ownerId, e->netId, obj ? 1 : 0, e->stringID, e->x, e->y, e->z,
-                    wp.hand[3], wp.hand[4]);
+                // Unregistered mints are retained as unresolved, never used as owned pointers.
+                char b2[384]; _snprintf(b2,sizeof(b2)-1,
+                    "[wi] SPAWN owner=%u netId=%u ok=%d sid='%s' pos=%.2f,%.2f,%.2f hand=%u,%u,%u,%u,%u type=%u qty=%u",
+                    b->ownerId,e->netId,obj ? 1 : 0,e->stringID,e->x,e->y,e->z,
+                    wp.hand[0],wp.hand[1],wp.hand[2],wp.hand[3],wp.hand[4],e->itemType,e->quantity);
                 b2[sizeof(b2) - 1] = '\0';
                 if (dumpWi || !obj || (obj && !wp.hand[3] && !wp.hand[4])) coop::logLine(b2);
             } else {
@@ -905,7 +2481,7 @@ void Replicator::applyWorldItems(GameWorld* gw, Inbound& in) {
                     // dangling vtable, which is the worst-behaved use of a stale
                     // proxy we have - and the most frequent, since every snapshot
                     // that nudges an item comes through here.
-                    RootObject* live = liveWorldProxy(wp);
+                    RootObject* live = liveWorldProxy(gw,wp);
                     if (live) engine::updateWorldItemProxy(live, e->x, e->y, e->z);
                     wp.x = e->x; wp.y = e->y; wp.z = e->z;
                     if (dumpWi) { char b2[176]; _snprintf(b2, sizeof(b2) - 1,
@@ -936,8 +2512,9 @@ void Replicator::applyWorldItems(GameWorld* gw, Inbound& in) {
             std::map<std::pair<u32, u32>, WorldProxy>::iterator pit =
                 worldProxies_.find(std::make_pair(b->ownerId, *id));
             if (pit == worldProxies_.end()) continue;
-            if (testStale && pit->second.obj) {
-                engine::removeWorldItemProxy(gw, pit->second.obj);
+            RootObject* staleTestLive=liveWorldProxy(gw,pit->second);
+            if (testStale && staleTestLive) {
+                engine::removeWorldItemProxy(gw,staleTestLive);
                 char tb[144]; _snprintf(tb, sizeof(tb) - 1,
                     "[wi] TEST-STALE owner=%u netId=%u (proxy freed under the cull)",
                     b->ownerId, *id);
@@ -947,7 +2524,7 @@ void Replicator::applyWorldItems(GameWorld* gw, Inbound& in) {
             // mapping and leave the engine alone. Destroying it a second time is a
             // double-destroy on freed memory, which the engine notices - it logs
             // "alredy has destroy reason" - and does not survive reliably.
-            RootObject* live = liveWorldProxy(pit->second);
+            RootObject* live = liveWorldProxy(gw,pit->second);
             if (live) engine::removeWorldItemProxy(gw, live);
             worldProxies_.erase(pit);
             if (dumpWi) { char b2[144]; _snprintf(b2, sizeof(b2) - 1,
@@ -980,9 +2557,10 @@ void Replicator::applyWorldClaims(GameWorld* gw, Inbound& in, u32 localId) {
                                       tit->first.i, tit->first.s };
             RootObject* ro = engine::resolveObjectByHand(ihand);
             bool destroyed = (ro != 0) && engine::removeWorldItemProxy(gw, ro);
-            char b2[200]; _snprintf(b2, sizeof(b2) - 1,
-                "[wi] CLAIM-APPLY netId=%u from=%u sid='%s' destroyed=%d",
-                *id, b->ownerId, tit->second.stringID, destroyed ? 1 : 0);
+            char b2[384]; _snprintf(b2,sizeof(b2)-1,
+                "[wi] CLAIM-APPLY netId=%u from=%u sid='%s' destroyed=%d author=%u type=%u itemhand=%u,%u,%u,%u,%u",
+                *id,b->ownerId,tit->second.stringID,destroyed ? 1 : 0,b->authorId,tit->second.itemType,
+                ihand[0],ihand[1],ihand[2],ihand[3],ihand[4]);
             b2[sizeof(b2) - 1] = '\0'; coop::logLine(b2);
             // On success LEAVE the track: the next publish pass finds its liveness gone
             // and emits the ordinary cull, so a THIRD peer drops its proxy too, then
@@ -995,19 +2573,19 @@ void Replicator::applyWorldClaims(GameWorld* gw, Inbound& in, u32 localId) {
 }
 
 void Replicator::detectAndPublishWeaponDrops(GameWorld* gw, NetLink& net, u32 ownerId) {
-    if (ownHands_.empty()) return;
-    // Correlate the bag-loss with a FREE ground item anywhere in the interest sphere (not just
-    // at the feet): a UI drop lands at the cursor, which can be many metres away. A TRADE moves
-    // the item into another BAG (isInInventory=true), so it is never a free ground item - hence
-    // even a generous radius cannot mistake a trade for a drop.
-    const float        GROUND_R    = 60.0f;
-    const int          MAX_RETRY   = 30;    // ticks to keep looking for the ground copy
+    // Native DROP/PICKUP history must run first. A final-state census cannot
+    // reconstruct multiple mutations of one physical object in the same frame.
+    if (ownHands_.empty() || engine::hasPendingPhysicalGroundEdges()) return;
     static int dumpWd = -1;
     if (dumpWd < 0) { const char* e = getenv("KENSHICOOP_INV_DUMP"); dumpWd = (e && e[0] == '1') ? 1 : 0; }
     InvItemEntry items[INV_ITEMS_MAX];
     for (std::set<Key>::iterator it = ownHands_.begin(); it != ownHands_.end(); ++it) {
         unsigned int cHand[5] = { it->t, it->c, it->cs, it->i, it->s };
         if (engine::resolveObjectByHand(cHand) == 0) continue;
+        // A detached cursor item is not a ground drop. Preserve the census until
+        // native add/drop/destroy settles the removal; a completed trade is then
+        // absorbed by its transfer suppression before this census runs.
+        if (engine::itemTransferPending(cHand)) continue;
         unsigned int n = engine::captureContainerContents(gw, cHand, items, INV_ITEMS_MAX, 0);
         // Build this character's CURRENT GEAR census (copies per "sid", with provenance + type).
         std::map<std::string, WCensusItem> cur;
@@ -1033,20 +2611,9 @@ void Replicator::detectAndPublishWeaponDrops(GameWorld* gw, NetLink& net, u32 ow
         for (unsigned int i = 0; i < nwp; ++i) curPtrs[std::string(wsids[i])].push_back(wptrs[i]);
 
         WCensus& prevC = weaponCensus_[*it];
-        // ZERO-ROW READ = NO INFORMATION. A container that yields NO rows at all is
-        // mid-reload / not fully resolved, not stripped, so nothing may be concluded from
-        // it - neither an edge NOR a baseline. Note the test is the RAW row count, not the
-        // gear-only census: a character who really does drop all their gear but still
-        // carries food reads rows>0 with an empty gear map, and that IS a real full-strip
-        // the drop pass must see (gating on the gear map hid it).
-        //
-        // Committing a zero-row read as the baseline is the worse half. It used to happen
-        // on the FIRST read of every container, right at connect while inventories were
-        // still resolving: the baseline went in empty, and the next tick's real contents
-        // read as an INCREASE for every worn item - the burst of ref=0/0 PICKUPs at
-        // 20:59:54 in the logs (one per gear item per character). Those carry no drop
-        // identity, so the receiver could re-home an arbitrary same-sid ground item into
-        // the bag. Seeding is therefore deferred until a read we can trust.
+        // An initially empty native read can precede inventory population. Defer
+        // the pickup census seed until it repeats; no count loss publishes a DROP.
+        // Later increases are actionable only with the exact tracked Item* below.
         if (n == 0) {
             ++prevC.zeroReads;
             // A character genuinely carrying NOTHING also reads zero rows forever, and must
@@ -1142,19 +2709,26 @@ void Replicator::detectAndPublishWeaponDrops(GameWorld* gw, NetLink& net, u32 ow
                 strncpy(pkt.stringID, ce->first.c_str(), sizeof(pkt.stringID) - 1);
                 pkt.itemType = ce->second.itemType; pkt.quality = ce->second.quality;
                 // Match a newly-arrived pointer to a tracked ground instance for its identity.
-                bool matched = false;
+                unsigned int beforeHand[5]={0,0,0,0,0},afterHand[5]={0,0,0,0,0};
                 if (!added.empty()) {
                     void* got = added.front(); added.pop_front();
                     for (std::deque<GroundWeapon>::iterator g = q.begin(); g != q.end(); ++g) {
                         if (g->item == got) {
-                            pkt.refDropOwnerId = g->dropOwnerId; pkt.refDropId = g->dropId;
-                            q.erase(g); matched = true; break;
+                            InvItemEntry actual; unsigned int actualHand[5],root[5]; bool inBag=false; void* physical=0;
+                            if (!engine::readPhysicalItemMetadata(reinterpret_cast<Item*>(got),&actual,actualHand) ||
+                                !engine::readPhysicalItemLocation(actualHand,root,&inBag,&physical) || !inBag ||
+                                physical!=got || memcmp(root,cHand,sizeof(root))!=0 ||
+                                actual.itemType!=pkt.itemType || strcmp(actual.stringID,pkt.stringID)!=0) continue;
+                            unsigned int transition[5];
+                            bool sameHand=memcmp(actualHand,g->hand,sizeof(actualHand))==0;
+                            bool rekey=engine::readScenarioItemAfter(gw,g->hand,transition) &&
+                                memcmp(actualHand,transition,sizeof(actualHand))==0;
+                            if (!sameHand && !rekey) continue; // pointer equality alone cannot bind an occurrence
+                            pkt.refDropOwnerId=g->dropOwnerId; pkt.refDropId=g->dropId;
+                            memcpy(beforeHand,g->hand,sizeof(beforeHand)); memcpy(afterHand,actualHand,sizeof(afterHand));
+                            q.erase(g); break;
                         }
                     }
-                }
-                if (!matched && !q.empty()) { // couldn't pin the instance -> oldest same-sid copy
-                    pkt.refDropOwnerId = q.front().dropOwnerId; pkt.refDropId = q.front().dropId;
-                    q.pop_front();
                 }
                 // Still no identity: this bag gained a real object we never tracked on the
                 // ground (a save-native ground item, or loot). The peer has nothing to
@@ -1170,149 +2744,14 @@ void Replicator::detectAndPublishWeaponDrops(GameWorld* gw, NetLink& net, u32 ow
                         continue;
                     }
                 net.queueWorldPickup(pkt);
-                if (dumpWd) { char b[220]; _snprintf(b, sizeof(b) - 1,
-                    "[wd] PICKUP id=%u sid='%s' owner=%u,%u,%u,%u,%u ref=%u/%u prev=%d now=%d trackedLeft=%u",
-                    pkt.pickupId, pkt.stringID, it->t, it->c, it->cs, it->i, it->s,
-                    pkt.refDropOwnerId, pkt.refDropId, prevCount, ce->second.count, (unsigned)q.size());
+                if (dumpWd) { char b[512]; _snprintf(b, sizeof(b) - 1,
+                    "[wd] PICKUP id=%u sid='%s' owner=%u,%u,%u,%u,%u ref=%u/%u prev=%d now=%d trackedLeft=%u "
+                    "pickupOwner=%u type=%u beforeItemhand=%u,%u,%u,%u,%u afterItemhand=%u,%u,%u,%u,%u",
+                    pkt.pickupId,pkt.stringID,it->t,it->c,it->cs,it->i,it->s,
+                    pkt.refDropOwnerId,pkt.refDropId,prevCount,ce->second.count,(unsigned)q.size(),ownerId,pkt.itemType,
+                    beforeHand[0],beforeHand[1],beforeHand[2],beforeHand[3],beforeHand[4],
+                    afterHand[0],afterHand[1],afterHand[2],afterHand[3],afterHand[4]);
                     b[sizeof(b) - 1] = '\0'; coop::logLine(b); }
-            }
-        }
-        // Walk every previously-held weapon kind; a count DECREASE is a candidate drop.
-        for (std::map<std::string, WCensusItem>::iterator pe = prevC.items.begin();
-             pe != prevC.items.end(); ++pe) {
-            std::map<std::string, WCensusItem>::iterator ce = cur.find(pe->first);
-            int now = (ce != cur.end()) ? ce->second.count : 0;
-            int delta = pe->second.count - now;
-            if (delta <= 0) {
-                prevC.retries.erase(pe->first); prevC.retryArmMs.erase(pe->first);
-                continue;
-            }
-            // Protocol 37: a pending/applied cross-owner gear transfer must not be
-            // read as a ground DROP of the same sid (the count edge is the trade;
-            // the baseline update below absorbs it silently).
-            if (wdSuppressed(*it, pe->first.c_str(), nowMs())) {
-                prevC.retries.erase(pe->first); prevC.retryArmMs.erase(pe->first);
-                if (dumpWd) { char b[160]; _snprintf(b, sizeof(b) - 1,
-                    "[wd] decrease-suppressed (xfer) sid='%s' delta=%d", pe->first.c_str(), delta);
-                    b[sizeof(b) - 1] = '\0'; coop::logLine(b); }
-                continue;
-            }
-            float pos[3] = { 0, 0, 0 };
-            unsigned int gtype = pe->second.itemType;
-            bool onGround = engine::firstFreeGroundItemPos(gw, cHand, pe->first.c_str(),
-                                                           gtype, GROUND_R, pos) != 0;
-            if (!onGround) {
-                // The engine's spatial item query couldn't locate a free ground copy. This is
-                // common in towns and for equipped-then-dropped weapons (the query returns
-                // nothing even at a wide radius - see diagGroundScan). Debounce a few ticks to
-                // shrug off a 1-frame equip/swap transient WITHOUT committing the lower count.
-                int& r = prevC.retries[pe->first];
-                if (r == 0) {
-                    r = MAX_RETRY;
-                    prevC.retryArmMs[pe->first] = nowMs(); // start the absolute hold ceiling
-                    if (dumpWd) engine::diagGroundScan(gw, cHand, pe->first.c_str(), GROUND_R);
-                }
-                // Protocol 37: while the transfer detector is still watching an
-                // unresolved LOSS of this sid from this container, the count edge may
-                // be a bag-to-bag trade mid-detection - keep holding rather than
-                // committing the drop-fallback (the detector either fires the intent,
-                // which registers a suppression, or folds the diff and releases us).
-                if (r <= 1 && xferPendingLoss(*it, pe->first.c_str())) r = MAX_RETRY;
-                if (--r > 0) {
-                    if (dumpWd) { char b[160]; _snprintf(b, sizeof(b) - 1,
-                        "[wd] decrease-pending hand=%u,%u,%u,%u,%u sid='%s' prev=%d now=%d retry=%d",
-                        it->t, it->c, it->cs, it->i, it->s, pe->first.c_str(),
-                        pe->second.count, now, r); b[sizeof(b) - 1] = '\0'; coop::logLine(b); }
-                    cur[pe->first] = pe->second;        // hold the old count so we re-check next tick
-                    curPtrs[pe->first] = prevC.ptrs[pe->first]; // and keep the departed Item* handle(s)
-                    continue;
-                }
-                // Debounce expired: the weapon really LEFT this owned character (we never mutate
-                // owned inventories ourselves, so this is a genuine user action). Author the drop
-                // at the OWNER's position as the mirror target - the weapon was dropped at its
-                // feet, so the peer relocating its own copy there reproduces the drop. (A rare
-                // intra-squad trade would be mirrored as a drop here; reconcile then corrects it.)
-                prevC.retries.erase(pe->first); prevC.retryArmMs.erase(pe->first);
-                // ...unless the departed object is still ALIVE and still INSIDE a
-                // container. Then it did not hit the ground at all: it was moved into
-                // another inventory - dressing a corpse, stuffing a chest. Authoring a
-                // drop for that makes the peer relocate (or, failing that, FABRICATE) a
-                // second copy on the ground beside the very container it was just put
-                // into, so the item ends up worn AND lying next to the body. That is the
-                // reported duplicate, and the author's own bookkeeping calls it out one
-                // prune later: "everLive=0: not a free ground item" (session 00:36-00:46,
-                // four clothing drops, none of which ever read as a ground object).
-                //
-                // Only a POSITIVE read suppresses. A dead or unreadable handle keeps the
-                // old behaviour, because "the engine streamed the object out" is exactly
-                // the case this fallback was written for.
-                {
-                    std::deque<void*>& dq = prevC.ptrs[pe->first];
-                    bool inBag = false;
-                    if (!dq.empty() && dq.front()) {
-                        bool picked = false;
-                        if (engine::groundObjectLiveness(
-                                reinterpret_cast<RootObject*>(dq.front()), 0, &picked) == 0 &&
-                            picked)
-                            inBag = true;
-                    }
-                    if (inBag) {
-                        char b[216]; _snprintf(b, sizeof(b) - 1,
-                            "[wd] decrease-moved hand=%u,%u,%u,%u,%u sid='%s' delta=%d "
-                            "(still in a container, never on the ground; no drop authored)",
-                            it->t, it->c, it->cs, it->i, it->s, pe->first.c_str(), delta);
-                        b[sizeof(b) - 1] = '\0'; coop::logLine(b);
-                        continue;
-                    }
-                }
-                if (!engine::objectWorldPos(cHand, pos)) {
-                    if (dumpWd) { char b[160]; _snprintf(b, sizeof(b) - 1,
-                        "[wd] decrease-nopos hand=%u,%u,%u,%u,%u sid='%s' (owner pos unresolved; skip)",
-                        it->t, it->c, it->cs, it->i, it->s, pe->first.c_str());
-                        b[sizeof(b) - 1] = '\0'; coop::logLine(b); }
-                    continue;
-                }
-                if (dumpWd) { char b[200]; _snprintf(b, sizeof(b) - 1,
-                    "[wd] drop-fallback hand=%u,%u,%u,%u,%u sid='%s' (no ground copy; owner pos=%.1f,%.1f,%.1f)",
-                    it->t, it->c, it->cs, it->i, it->s, pe->first.c_str(), pos[0], pos[1], pos[2]);
-                    b[sizeof(b) - 1] = '\0'; coop::logLine(b); }
-            } else {
-                prevC.retries.erase(pe->first); prevC.retryArmMs.erase(pe->first);
-            }
-            // The departed weapon's REAL Item* is the prior tick's handle for this sid; after a
-            // UI drop it persists as the now-grounded object (conservation). Remember it so a
-            // later PICKUP intent re-homes this exact object without a spatial re-query.
-            std::deque<void*>& departed = prevC.ptrs[pe->first];
-            for (int d = 0; d < delta; ++d) {
-                void* di = departed.empty() ? 0 : departed.front();
-                // Prefer the REAL dropped object's position (the exact cursor-drop spot) over
-                // the owner-feet fallback - and it's query-free, so both clients agree. But a
-                // town-dropped item frequently reports its transform as (0,0,0) the frame it
-                // grounds; that sentinel must NOT clobber the good owner-feet fallback (else the
-                // peer relocates its copy to world origin and it's invisible near the player).
-                float dpos[3] = { pos[0], pos[1], pos[2] };
-                if (di) { float ip[3]; if (engine::itemWorldPos(di, ip) &&
-                          !(ip[0] == 0.0f && ip[1] == 0.0f && ip[2] == 0.0f)) {
-                    dpos[0] = ip[0]; dpos[1] = ip[1]; dpos[2] = ip[2]; } }
-                WorldDropPacket pkt; memset(&pkt, 0, sizeof(pkt));
-                pkt.type = (u8)PKT_WORLD_DROP; pkt.ownerId = ownerId; pkt.dropId = nextDropId_++;
-                pkt.oType = it->t; pkt.oContainer = it->c; pkt.oContainerSerial = it->cs;
-                pkt.oIndex = it->i; pkt.oSerial = it->s;
-                strncpy(pkt.stringID, pe->first.c_str(), sizeof(pkt.stringID) - 1);
-                pkt.itemType = gtype; pkt.quality = pe->second.quality;
-                strncpy(pkt.manufacturer, pe->second.manufacturer, sizeof(pkt.manufacturer) - 1);
-                strncpy(pkt.material,     pe->second.material,     sizeof(pkt.material) - 1);
-                pkt.x = dpos[0]; pkt.y = dpos[1]; pkt.z = dpos[2];
-                net.queueWorldDrop(pkt);
-                if (di) {
-                    trackGroundGear(pe->first, ownerId, pkt.dropId, di, /*authored*/ true);
-                    departed.pop_front();
-                }
-                char b[220]; _snprintf(b, sizeof(b) - 1,
-                    "[wd] DROP id=%u sid='%s' owner=%u,%u,%u,%u,%u pos=%.2f,%.2f,%.2f tracked=%u",
-                    pkt.dropId, pkt.stringID, it->t, it->c, it->cs, it->i, it->s,
-                    pkt.x, pkt.y, pkt.z, (unsigned)groundedWeapons_[pe->first].size());
-                b[sizeof(b) - 1] = '\0'; coop::logLine(b);
             }
         }
         prevC.items = cur;
@@ -1320,89 +2759,102 @@ void Replicator::detectAndPublishWeaponDrops(GameWorld* gw, NetLink& net, u32 ow
     }
 }
 
-void Replicator::applyWeaponDrops(GameWorld* gw, Inbound& in) {
-    std::deque<InboundWorldDrop> got;
-    in.drainWorldDrops(got);
-    if (got.empty()) return;
-    for (std::deque<InboundWorldDrop>::iterator it = got.begin(); it != got.end(); ++it) {
-        const WorldDropPacket& p = it->pkt;
-        std::pair<u32, u32> id(p.ownerId, p.dropId);
-        if (appliedDrops_.count(id) != 0) continue; // idempotent (reliable resend / replay)
-        appliedDrops_.insert(id);
-        // Bounded (step 6): ids are per-sender monotonic, so evicting the smallest
-        // discards the oldest - far outside any plausible reliable-channel replay.
-        if (appliedDrops_.size() > 4096) appliedDrops_.erase(appliedDrops_.begin());
-        Key ok; ok.t = p.oType; ok.c = p.oContainer; ok.cs = p.oContainerSerial;
-        ok.i = p.oIndex; ok.s = p.oSerial;
-        if (ownHands_.count(ok) != 0) continue;     // we own this char -> we dropped it locally
-        unsigned int ownerHand[5] = { p.oType, p.oContainer, p.oContainerSerial,
-                                      p.oIndex, p.oSerial };
-        void* dropped = 0;
-        int moved = engine::relocateWeaponToGround(gw, ownerHand, p.stringID, p.itemType,
-                                                   p.x, p.y, p.z, &dropped);
-        // BACKSTOP: no local copy to relocate. If the owner container does not resolve here
-        // at all, the bag simply is not loaded yet - do nothing (fabricating would mint into
-        // a container we cannot see, and the sender's resend will retry). But if it DOES
-        // resolve, then this client genuinely lacks the item, which historically meant the
-        // drop was silently lost (moved=0 and the weapon existed only on the dropper's
-        // ground). Rebuild it from the intent's own provenance and drop that.
-        // A worn CONTAINER (backpack) is exempt: fabricating one mints an EMPTY bag, so a
-        // "heal" would trade a missing backpack for a silently emptied one PLUS a duplicate
-        // once the real object turns up. Only relocation preserves the nested contents, so a
-        // container that cannot be relocated is reported LOST rather than rebuilt.
-        bool healed = false;
-        if (moved == 0 && !engine::isContainerItemType(p.itemType) &&
-            engine::resolveObjectByHand(ownerHand) != 0) {
-            moved = engine::fabricateWeaponToGround(gw, ownerHand, p.stringID, p.itemType,
-                                                    (int)p.quality, p.manufacturer, p.material,
-                                                    p.x, p.y, p.z, &dropped);
-            healed = (moved > 0);
-        }
-        // Track the relocated REAL object under the drop's SHARED identity so a later PICKUP
-        // intent naming (ownerId, dropId) re-homes this exact handle back into the owner's bag
-        // (no spatial re-query, which fails in towns; no FIFO-by-sid guess between duplicates).
-        if (moved > 0 && dropped)
-            trackGroundGear(std::string(p.stringID), p.ownerId, p.dropId, dropped,
-                            /*authored*/ false);
-        // Keep the transfer detector blind to the relocation we just made.
-        if (moved > 0) xferRebase(gw, ok);
-        char b[240]; _snprintf(b, sizeof(b) - 1,
-            "[wd] APPLY id=%u sid='%s' owner=%u,%u,%u,%u,%u moved=%d pos=%.2f,%.2f,%.2f tracked=%u",
-            p.dropId, p.stringID, p.oType, p.oContainer, p.oContainerSerial, p.oIndex,
-            p.oSerial, moved, p.x, p.y, p.z,
-            (unsigned)groundedWeapons_[std::string(p.stringID)].size());
-        b[sizeof(b) - 1] = '\0'; coop::logLine(b);
-        // Distinguish "conserved" from "rebuilt" and from "still lost": a HEAL means the
-        // race beat the publish hold, and a LOST means even fabrication failed.
-        if (healed) {
-            char h[200]; _snprintf(h, sizeof(h) - 1,
-                "[wd] APPLY-HEALED id=%u sid='%s' (no local copy; rebuilt from intent provenance)",
-                p.dropId, p.stringID);
-            h[sizeof(h) - 1] = '\0'; coop::logLine(h);
-        } else if (moved == 0) {
-            char h[200]; _snprintf(h, sizeof(h) - 1,
-                "[wd] APPLY-LOST id=%u sid='%s' (no local copy and no rebuild; drop not mirrored)",
-                p.dropId, p.stringID);
-            h[sizeof(h) - 1] = '\0'; coop::logLine(h);
+void Replicator::applyGroundGear(GameWorld* gw, Inbound& in) {
+    // Retry existing failures fairly before accepting new history.
+    unsigned int attempts=(unsigned int)pendingDrops_.size();
+    if (attempts>64) attempts=64;
+    for (unsigned int n=0;n<attempts && !pendingDrops_.empty();++n) {
+        std::map<std::pair<u32,u32>,WorldDropPacket>::iterator it=
+            pendingDrops_.upper_bound(pendingDropCursor_);
+        if (it==pendingDrops_.end()) it=pendingDrops_.begin();
+        pendingDropCursor_=it->first;
+        if (tryApplyWeaponDrop(gw,it->second)) {
+            appliedDrops_.insert(it->first);
+            pendingDrops_.erase(it);
         }
     }
+    retryPendingPickups(gw);
+    std::deque<InboundGroundGear> got;
+    in.drainGroundGear(got);
+    for (std::deque<InboundGroundGear>::const_iterator it=got.begin();it!=got.end();++it) {
+        if (it->type==PKT_WORLD_PICKUP) {
+            applyWeaponPickup(gw,it->pickup);
+            continue;
+        }
+        const WorldDropPacket& p=it->drop;
+        std::pair<u32,u32> id(p.ownerId,p.dropId);
+        if (appliedDrops_.count(id) || pendingDrops_.count(id)) continue;
+        char b[160]; _snprintf(b,sizeof(b)-1,
+            "[wd] DROP-RECEIVED id=%u from=%u sid='%s' (pending physical relocation)",
+            p.dropId,p.ownerId,p.stringID);
+        b[sizeof(b)-1]='\0'; coop::logLine(b);
+        if (tryApplyWeaponDrop(gw,p)) appliedDrops_.insert(id);
+        else pendingDrops_.insert(std::make_pair(id,p));
+    }
+    while (appliedDrops_.size()>4096) appliedDrops_.erase(appliedDrops_.begin());
 }
 
-// TEST-ONLY fault injection: KENSHICOOP_WD_FORGET_TRACK=1 makes the DROP AUTHOR discard its
-// ground track the moment it is created, reproducing the state the player's session was
-// actually in - a real, identified pickup arrives and the author has no handle for the object.
-// Without this lever there is no deterministic way to gate the site-anchored recovery, because
-// losing a track in the wild depends on the engine streaming an object out from under us.
-//
-// Only the AUTHORED side forgets, and that asymmetry is the whole point: the PICKER needs its
-// own track to put an identity on the intent at all. Forgetting on both sides instead
-// reproduced a different bug - the picker could name nothing, suppressed the intent as
-// increase-untracked, and the author was never even asked.
-static bool injectForgetTrack(bool authored) {
-    static int on = -1;
-    if (on < 0) { const char* e = getenv("KENSHICOOP_WD_FORGET_TRACK"); on = (e && e[0] == '1') ? 1 : 0; }
-    return on == 1 && authored;
+bool Replicator::tryApplyWeaponDrop(GameWorld* gw, const WorldDropPacket& p) {
+    Key wire; wire.t=p.oType; wire.c=p.oContainer; wire.cs=p.oContainerSerial;
+    wire.i=p.oIndex; wire.s=p.oSerial;
+    unsigned int ownerHand[5];
+    if (!resolveInvWireHand(wire,ownerHand)) return false;
+    Key local=keyForInvLocalHand(ownerHand);
+    if (ownHands_.count(local)) return true;
+    // A deferred pickup must return its exact object before a later drop can
+    // select anything from that inventory. Its referenced earlier DROP is
+    // exempt, otherwise the pickup and its own prerequisite would deadlock.
+    for (std::deque<PendingPickup>::const_iterator pp=pendingPickups_.begin();
+         pp!=pendingPickups_.end();++pp) {
+        if (pp->refOwnerId==p.ownerId && pp->refDropId==p.dropId) continue;
+        if (pp->itemType==p.itemType && pp->sid==p.stringID &&
+            pp->targetHand[0]==p.oType && pp->targetHand[1]==p.oContainer &&
+            pp->targetHand[2]==p.oContainerSerial && pp->targetHand[3]==p.oIndex &&
+            pp->targetHand[4]==p.oSerial) return false;
+    }
+    InvItemEntry identity; memset(&identity,0,sizeof(identity));
+    strncpy(identity.stringID,p.stringID,sizeof(identity.stringID)-1);
+    identity.itemType=p.itemType; identity.quantity=1;
+    identity.quality=p.quality; identity.level=p.level;
+    identity.equipped=p.sourceEquipped; identity.slot=p.sourceSlot;
+    identity.section=p.sourceSection;
+    strncpy(identity.manufacturer,p.manufacturer,sizeof(identity.manufacturer)-1);
+    strncpy(identity.material,p.material,sizeof(identity.material)-1);
+    std::deque<GroundWeapon>& tracks=groundedWeapons_[std::string(p.stringID)];
+    GroundWeapon* partial=0;
+    for (std::deque<GroundWeapon>::iterator g=tracks.begin();g!=tracks.end();++g)
+        if (g->dropOwnerId==p.ownerId && g->dropId==p.dropId) { partial=&*g; break; }
+    void* dropped=0; int moved=0;
+    if (partial) {
+        unsigned int root[5]; bool inBag=false;
+        if (engine::readPhysicalItemLocation(partial->hand,root,&inBag,&dropped) && !inBag) {
+            engine::updateWorldItemProxy(engine::resolveObjectByHand(partial->hand),p.x,p.y,p.z);
+            float position[3];
+            if (engine::itemWorldPos(dropped,position)) {
+                float dx=position[0]-p.x,dy=position[1]-p.y,dz=position[2]-p.z;
+                moved=dx*dx+dy*dy+dz*dz<=0.25f ? 1 : 0;
+            }
+        }
+    } else {
+        moved=engine::relocateWeaponToGround(gw,ownerHand,identity,p.x,p.y,p.z,&dropped);
+        if (dropped) trackGroundGear(std::string(p.stringID),p.ownerId,p.dropId,dropped);
+    }
+    if (!moved || !dropped) return false;
+    unsigned int itemHand[5]={0,0,0,0,0};
+    engine::readObjectHand(reinterpret_cast<RootObject*>(dropped),itemHand);
+    unsigned int wireOwner[5]={p.oType,p.oContainer,p.oContainerSerial,p.oIndex,p.oSerial};
+    for (std::deque<GroundWeapon>::iterator it=tracks.begin();it!=tracks.end();++it)
+        if (it->dropOwnerId==p.ownerId && it->dropId==p.dropId)
+            memcpy(it->sourceHand,wireOwner,sizeof(wireOwner));
+    char b[512]; _snprintf(b,sizeof(b)-1,
+        "[wd] APPLY id=%u sid='%s' owner=%u,%u,%u,%u,%u moved=%d pos=%.2f,%.2f,%.2f tracked=%u dropOwner=%u type=%u itemhand=%u,%u,%u,%u,%u",
+        p.dropId,p.stringID,p.oType,p.oContainer,p.oContainerSerial,p.oIndex,
+        p.oSerial,moved,p.x,p.y,p.z,(unsigned)tracks.size(),p.ownerId,p.itemType,
+        itemHand[0],itemHand[1],itemHand[2],itemHand[3],itemHand[4]);
+    b[sizeof(b)-1]='\0'; coop::logLine(b);
+    return true;
 }
+
 
 void Replicator::parkPendingPickup(const unsigned int targetHand[5], const char* sid,
                                    unsigned int itemType, u32 refOwnerId, u32 refDropId) {
@@ -1410,63 +2862,37 @@ void Replicator::parkPendingPickup(const unsigned int targetHand[5], const char*
     for (std::deque<PendingPickup>::iterator it = pendingPickups_.begin();
          it != pendingPickups_.end(); ++it)
         if (it->refOwnerId == refOwnerId && it->refDropId == refDropId) return;
-    if (pendingPickups_.size() >= WD_PENDING_PICKUPS_MAX) pendingPickups_.pop_front();
     PendingPickup pp;
-    for (int k = 0; k < 5; ++k) pp.targetHand[k] = targetHand[k];
+    for (int k=0;k<5;++k) pp.targetHand[k]=targetHand[k]; // canonical wire hand
     pp.sid = sid ? sid : ""; pp.itemType = itemType;
     pp.refOwnerId = refOwnerId; pp.refDropId = refDropId; pp.sinceMs = nowMs();
     pendingPickups_.push_back(pp);
 }
 
 void Replicator::trackGroundGear(const std::string& sid, u32 dropOwnerId, u32 dropId,
-                                 void* item, bool authored) {
-    if (injectForgetTrack(authored)) {
-        char b[160]; _snprintf(b, sizeof(b) - 1,
-            "[wd] TRACK-FORGET-INJECTED sid='%s' drop=%u/%u (test lever)",
-            sid.c_str(), dropOwnerId, dropId);
-        b[sizeof(b) - 1] = '\0'; coop::logLine(b);
-        return;
-    }
+                                 void* item) {
     GroundWeapon g;
-    g.dropOwnerId = dropOwnerId; g.dropId = dropId; g.item = item;
-    for (int k = 0; k < 5; ++k) { g.hand[k] = 0; g.pendingHand[k] = 0; }
-    g.pendingType = 0; g.pendingSinceMs = 0; g.deadReads = 0;
-    g.firstDeadMs = 0; g.createdMs = nowMs(); g.everLive = false;
-    // The object's save-stable hand, so the re-home can re-resolve it. A runtime-minted
-    // item may have no useful hand; the raw pointer stays as the fallback.
-    if (item) engine::readObjectHand(reinterpret_cast<RootObject*>(item), g.hand);
+    g.dropOwnerId=dropOwnerId; g.dropId=dropId; g.item=item;
+    memset(g.hand,0,sizeof(g.hand));
+    memset(g.sourceHand,0,sizeof(g.sourceHand));
+    // This is the LOCAL native full hand of the actual relocated object. It is
+    // not a claim that item hands are save-stable or shared between clients.
+    if (item) {
+        InvItemEntry metadata;
+        engine::readPhysicalItemMetadata(reinterpret_cast<Item*>(item),&metadata,g.hand);
+    }
     groundedWeapons_[sid].push_back(g);
 }
 
 namespace {
-// Does the container at cHand hold (sid, type)? Tri-state on purpose: a container that
-// yields NO rows is UNREADABLE (mid-resolve), which must never be read as "does not hold
-// it" - that is the misreading that would license destroying the last copy.
-//   1 = holds it, 0 = readable and does NOT hold it, -1 = unreadable.
-int containerHoldsItemState(GameWorld* gw, const unsigned int cHand[5], const char* sid,
-                            unsigned int typeCat) {
-    if (!sid || !sid[0]) return -1;
-    InvItemEntry items[INV_ITEMS_MAX];
-    unsigned int n = engine::captureContainerContents(gw, cHand, items, INV_ITEMS_MAX, 0);
-    if (n == 0) return -1;
-    for (unsigned int i = 0; i < n; ++i) {
-        if (typeCat != 0 && items[i].itemType != typeCat) continue;
-        if (strcmp(items[i].stringID, sid) == 0) return 1;
-    }
-    return 0;
-}
 
-// TEST-ONLY fault injection. A live re-home refusal depends on the state of a bag we do not
-// control (an occupied equip slot, no room), so these levers are the only way to gate the
-// recovery deterministically - and the absence of that recovery is precisely what turned a
-// refusal into a permanent duplicate.
+// Existing diagnostic refusal levers retain the exact intent pending. They are
+// not proof of native inventory rejection or gameplay conservation; real-engine
+// scenarios must exercise the native mutation and verify physical identity.
 //   KENSHICOOP_WD_REFUSE_REHOME=1     refuse ONCE   -> exercises the retry
-//   KENSHICOOP_WD_REFUSE_REHOME_ALL=1 refuse ALWAYS -> exercises verify-then-destroy, the
-//                                     branch that retires our ground copy against the bag
-//                                     we can actually read
-// Consulted by BOTH re-home attempts (the pickup apply and the reconcile retry), or "refuse
-// always" would be quietly satisfied by the retry.
-bool injectRehomeRefusal() {
+//   KENSHICOOP_WD_REFUSE_REHOME_ALL=1 refuse ALWAYS -> pending/held, never copy or destroy.
+// Consulted by both initial and pending exact physical re-home attempts.
+bool injectRehomeRefusal(const char* sid,u32 refOwner,u32 refId) {
     static int mode = -1; // 0 = off, 1 = first only, 2 = always
     if (mode < 0) {
         const char* all = getenv("KENSHICOOP_WD_REFUSE_REHOME_ALL");
@@ -1475,7 +2901,9 @@ bool injectRehomeRefusal() {
     }
     if (mode == 0) return false;
     if (mode == 1) mode = 0;
-    coop::logLine("[wd] REHOME-REFUSE-INJECTED (test lever: re-home refused)");
+    char b[240]; _snprintf(b,sizeof(b)-1,
+        "[wd] REHOME-REFUSE-INJECTED (test lever: re-home refused) sid='%s' ref=%u/%u",sid,refOwner,refId);
+    b[sizeof(b)-1]='\0'; coop::logLine(b);
     return true;
 }
 
@@ -1490,7 +2918,7 @@ bool injectRehomeRefusal() {
 // from the one bad read erases the track and answers the peer with nothing, leaving our ground
 // copy next to the item the peer now holds; parking it lets the next read - which succeeds -
 // finish the re-home.
-static bool injectTransientDead() {
+static bool injectTransientDead(const char* sid,u32 refOwner,u32 refId) {
     static int budget = -1;
     if (budget < 0) {
         const char* e = getenv("KENSHICOOP_WD_TRANSIENT_DEAD");
@@ -1499,198 +2927,108 @@ static bool injectTransientDead() {
     }
     if (budget == 0) return false;
     --budget;
-    coop::logLine("[wd] TRANSIENT-DEAD-INJECTED (test lever: this read reports the object gone)");
+    char b[240]; _snprintf(b,sizeof(b)-1,
+        "[wd] TRANSIENT-DEAD-INJECTED (test lever: this read reports the object gone) sid='%s' ref=%u/%u",
+        sid,refOwner,refId);
+    b[sizeof(b)-1]='\0'; coop::logLine(b);
     return true;
 }
 
-// Resolve a tracked ground item to a LIVE free ground object, or 0 if it is no longer one.
-// The CACHED pointer is tried first and on purpose: it is the object we actually relocated,
-// and the liveness probe is SEH-guarded so a dangling pointer simply reads as dead. Trusting
-// the HAND first was wrong - a ground item's hand does not necessarily resolve back to that
-// item (runtime-minted items have host-only hands), and whatever it did resolve to was then
-// read through an Item* cast, so an unrelated object's bytes decided liveness. That is what
-// made the author discard live ground tracks and answer a real pickup with "untracked",
-// leaving its copy on the ground: the duplicate the player saw.
-RootObject* resolveGroundGear(const unsigned int hand[5], void* cached) {
-    bool pickedUp = false;
-    RootObject* ro = reinterpret_cast<RootObject*>(cached);
-    if (ro && engine::groundObjectLiveness(ro, 0, &pickedUp)) return ro;
-    if (pickedUp) return 0; // it really has entered a bag - not ours to re-home any more
-    // The cached pointer is dead or unreadable (the engine streamed the object out and back,
-    // say). The hand is the only other handle we have, so try it - but only now.
-    bool haveHand = false;
-    for (int k = 0; k < 5; ++k) if (hand[k] != 0) { haveHand = true; break; }
-    if (!haveHand) return 0;
-    RootObject* byHand = engine::resolveObjectByHand(hand);
-    if (!byHand || byHand == ro) return 0;
-    if (!engine::groundObjectLiveness(byHand, 0, &pickedUp)) return 0;
-    return byHand;
+// Accept only this locally recorded full native identity and an actual onGround
+// item. A recycled pointer, cursor object, or unloaded handle is never a substitute.
+void* resolveGroundGear(const unsigned int hand[5]) {
+    unsigned int owner[5]; bool inBag=false; void* physical=0;
+    return engine::readPhysicalItemLocation(hand,owner,&inBag,&physical) && !inBag ? physical : 0;
 }
 } // namespace
 
 void Replicator::retryPendingPickups(GameWorld* gw) {
-    if (pendingPickups_.empty()) return;
-    unsigned long now = nowMs();
-    for (std::deque<PendingPickup>::iterator it = pendingPickups_.begin();
-         it != pendingPickups_.end(); ) {
-        int moved = 0;
-        const char* how = "site";
-        // Prefer the named instance if its track resolves again - that re-homes the EXACT object
-        // the picker took, where the site scan can only match template + proximity.
-        std::map<std::string, std::deque<GroundWeapon> >::iterator sit =
-            groundedWeapons_.find(it->sid);
-        if (sit != groundedWeapons_.end()) {
-            for (std::deque<GroundWeapon>::iterator g = sit->second.begin();
-                 g != sit->second.end(); ++g) {
-                if (g->dropOwnerId != it->refOwnerId || g->dropId != it->refDropId) continue;
-                RootObject* ro = resolveGroundGear(g->hand, g->item);
-                if (!ro) break;
-                moved = injectRehomeRefusal()
-                            ? 0 : engine::addItemPtrToInventory(gw, it->targetHand, ro);
-                if (moved) { how = "track"; sit->second.erase(g); }
-                break;
+    unsigned long now=nowMs();
+    unsigned int attempts=(unsigned int)pendingPickups_.size();
+    if (attempts>64) attempts=64;
+    for (unsigned int n=0;n<attempts;++n) {
+        PendingPickup& pp=pendingPickups_.front();
+        std::pair<u32,u32> drop(pp.refOwnerId,pp.refDropId);
+        Key wire=keyForInvLocalHand(pp.targetHand);
+        unsigned int targetHand[5];
+        bool keep=true;
+        if (pendingDrops_.count(drop) || !resolveInvWireHand(wire,targetHand)) {
+            pp.sinceMs=now; // zone waiting is not a failed re-home attempt
+        } else {
+            int moved=0; unsigned int before[5]={0,0,0,0,0},after[5]={0,0,0,0,0};
+            std::map<std::string,std::deque<GroundWeapon> >::iterator sit=groundedWeapons_.find(pp.sid);
+            if (sit!=groundedWeapons_.end()) {
+                for (std::deque<GroundWeapon>::iterator g=sit->second.begin();g!=sit->second.end();++g) {
+                    if (g->dropOwnerId!=pp.refOwnerId || g->dropId!=pp.refDropId) continue;
+                    void* ro=resolveGroundGear(g->hand);
+                    InvItemEntry row; unsigned int actual[5];
+                    if (ro && engine::readPhysicalItemMetadata(reinterpret_cast<Item*>(ro),&row,actual) &&
+                        row.itemType==pp.itemType && strcmp(row.stringID,pp.sid.c_str())==0) {
+                        memcpy(before,g->hand,sizeof(before));
+                        moved=injectRehomeRefusal(pp.sid.c_str(),pp.refOwnerId,pp.refDropId) ? 0 :
+                            engine::addItemPtrToInventory(gw,targetHand,ro);
+                        if (moved) {
+                            engine::readObjectHand(reinterpret_cast<RootObject*>(ro),after);
+                            sit->second.erase(g);
+                        }
+                    }
+                    break;
+                }
+            }
+            if (moved) {
+                char b[512]; _snprintf(b,sizeof(b)-1,
+                    "[wd] PICKUP-RETRY-OK sid='%s' ref=%u/%u via=track afterMs=%lu type=%u "
+                    "target=%u,%u,%u,%u,%u beforeItemhand=%u,%u,%u,%u,%u afterItemhand=%u,%u,%u,%u,%u",
+                    pp.sid.c_str(),pp.refOwnerId,pp.refDropId,(unsigned long)(now-pp.sinceMs),pp.itemType,
+                    targetHand[0],targetHand[1],targetHand[2],targetHand[3],targetHand[4],
+                    before[0],before[1],before[2],before[3],before[4],after[0],after[1],after[2],after[3],after[4]);
+                b[sizeof(b)-1]='\0'; coop::logLine(b);
+                keep=false;
             }
         }
-        if (!moved && !injectRehomeRefusal())
-            moved = engine::pickupWorldItemIntoInventory(gw, it->targetHand, it->sid.c_str(),
-                                                         it->itemType, WD_REHOME_SCAN_R);
-        if (moved) {
-            char b[220]; _snprintf(b, sizeof(b) - 1,
-                "[wd] PICKUP-RETRY-OK sid='%s' ref=%u/%u via=%s afterMs=%lu",
-                it->sid.c_str(), it->refOwnerId, it->refDropId, how,
-                (unsigned long)(now - it->sinceMs));
-            b[sizeof(b) - 1] = '\0'; coop::logLine(b);
-            Key tk; tk.t = it->targetHand[0]; tk.c = it->targetHand[1]; tk.cs = it->targetHand[2];
-            tk.i = it->targetHand[3]; tk.s = it->targetHand[4];
-            xferRebase(gw, tk); // keep the drag detector blind to our own relocation
-            it = pendingPickups_.erase(it);
-            continue;
+        if (keep) {
+            // deque end insertion preserves references. Swap the string rather
+            // than allocate/copy it on every retry as we rotate for fairness.
+            pendingPickups_.push_back(PendingPickup());
+            PendingPickup& next=pendingPickups_.back();
+            memcpy(next.targetHand,pp.targetHand,sizeof(next.targetHand));
+            next.sid.swap(pp.sid); next.itemType=pp.itemType;
+            next.refOwnerId=pp.refOwnerId; next.refDropId=pp.refDropId; next.sinceMs=pp.sinceMs;
         }
-        if (now - it->sinceMs < WD_REHOME_MAX_MS) { ++it; continue; }
-        // Out of patience. Unconditional, because this is the state the player SEES: the peer
-        // holds the item and we still have a copy somewhere we could not reach.
-        char b[240]; _snprintf(b, sizeof(b) - 1,
-            "[wd] PICKUP-GAVEUP sid='%s' ref=%u/%u afterMs=%lu (peer took it; our copy could not "
-            "be re-homed - expect a duplicate)", it->sid.c_str(), it->refOwnerId, it->refDropId,
-            (unsigned long)(now - it->sinceMs));
-        b[sizeof(b) - 1] = '\0'; coop::logLine(b);
-        it = pendingPickups_.erase(it);
+        pendingPickups_.pop_front();
     }
 }
 
 void Replicator::reconcileGroundGear(GameWorld* gw) {
-    // Ordered FIRST and outside the groundedWeapons_ guard below: a parked pickup exists
-    // precisely because there is no track for it, so gating it on a non-empty track map would
-    // never retry the case it was written for.
+    // Unreadable/unloaded is not destruction. Retain each exact physical track
+    // until a positively observed pickup consumes it or the session is reset.
     retryPendingPickups(gw);
-    if (groundedWeapons_.empty()) return;
-    static int dumpWd = -1;
-    if (dumpWd < 0) { const char* e = getenv("KENSHICOOP_INV_DUMP"); dumpWd = (e && e[0] == '1') ? 1 : 0; }
-    unsigned long now = nowMs();
-    for (std::map<std::string, std::deque<GroundWeapon> >::iterator sit = groundedWeapons_.begin();
-         sit != groundedWeapons_.end(); ++sit) {
-        std::deque<GroundWeapon>& q = sit->second;
-        for (std::deque<GroundWeapon>::iterator g = q.begin(); g != q.end(); ) {
-            RootObject* ro = resolveGroundGear(g->hand, g->item);
-            if (!ro) {
-                // Not reading as a free ground item. Do NOT conclude anything yet - a single
-                // bad read is exactly what used to make us forget a live ground copy and
-                // answer a real pickup with "untracked". Only a REPEATED failure retires the
-                // track (nothing is on the ground then, so there is no duplicate to resolve).
-                if (++g->deadReads == 1) g->firstDeadMs = now;
-                // The read count is denominated in ENGINE TICKS (~100-125 Hz), so on its own it
-                // retires a track ~25 ms after the drop that created it. The streak has to
-                // survive real time too, or a momentary unreadable frame costs the author its
-                // only handle on the object and the peer's pickup is answered with nothing.
-                unsigned long deadFor = now - g->firstDeadMs;
-                unsigned long hold = g->everLive ? WD_DEAD_HOLD_MS : WD_NEVER_LIVE_MAX_MS;
-                if (g->deadReads < WD_DEAD_READS_MAX || deadFor < hold) { ++g; continue; }
-                char b[240]; _snprintf(b, sizeof(b) - 1,
-                    "[wd] ground-prune sid='%s' drop=%u/%u (%u consecutive reads over %lums, "
-                    "everLive=%d: not a free ground item)", sit->first.c_str(), g->dropOwnerId,
-                    g->dropId, g->deadReads, deadFor, g->everLive ? 1 : 0);
-                b[sizeof(b) - 1] = '\0'; coop::logLine(b);
-                g = q.erase(g);
-                continue;
-            }
-            g->deadReads = 0; g->firstDeadMs = 0; g->everLive = true;
-            bool pending = false;
-            for (int k = 0; k < 5; ++k) if (g->pendingHand[k] != 0) { pending = true; break; }
-            if (!pending) { ++g; continue; }
-            // A peer took this item but our own bag refused the object. Retry: the refusal is
-            // often transient (the container was still resolving, or a reconcile has since
-            // freed the equip slot).
-            int moved = injectRehomeRefusal() ? 0
-                                             : engine::addItemPtrToInventory(gw, g->pendingHand, ro);
-            if (moved) {
-                char b[200]; _snprintf(b, sizeof(b) - 1,
-                    "[wd] REHOME-RETRY-OK sid='%s' drop=%u/%u afterMs=%lu",
-                    sit->first.c_str(), g->dropOwnerId, g->dropId,
-                    (unsigned long)(now - g->pendingSinceMs));
-                b[sizeof(b) - 1] = '\0'; coop::logLine(b);
-                Key tk; tk.t = g->pendingHand[0]; tk.c = g->pendingHand[1];
-                tk.cs = g->pendingHand[2]; tk.i = g->pendingHand[3]; tk.s = g->pendingHand[4];
-                xferRebase(gw, tk); // keep the drag detector blind to our own relocation
-                g = q.erase(g);
-                continue;
-            }
-            if (now - g->pendingSinceMs < WD_REHOME_MAX_MS) { ++g; continue; }
-            // Out of patience. The peer holds the item and we still have it on the ground:
-            // that is a DUPLICATE - but only once we can SEE our own copy in the target
-            // container may we destroy the ground one. Until then, keeping a duplicate beats
-            // destroying the only instance (the reconcile cannot rebuild a truncated read,
-            // a weapon with fabrication disabled, or a backpack at all).
-            int inBag = containerHoldsItemState(gw, g->pendingHand, sit->first.c_str(),
-                                                g->pendingType);
-            if (inBag == 1) {
-                bool destroyed = engine::removeWorldItemProxy(gw, ro);
-                char b[220]; _snprintf(b, sizeof(b) - 1,
-                    "[wd] REHOME-DEDUPE sid='%s' drop=%u/%u destroyed=%d (bag already holds it)",
-                    sit->first.c_str(), g->dropOwnerId, g->dropId, destroyed ? 1 : 0);
-                b[sizeof(b) - 1] = '\0'; coop::logLine(b);
-                if (destroyed) { g = q.erase(g); continue; }
-            } else if (inBag == -1) {
-                // Target unreadable (not loaded / mid-resolve). Neither conclusion is safe,
-                // so extend the window rather than decide on a blind read.
-                g->pendingSinceMs = now;
-                if (dumpWd) { char b[200]; _snprintf(b, sizeof(b) - 1,
-                    "[wd] REHOME-WAIT sid='%s' drop=%u/%u (target container unreadable)",
-                    sit->first.c_str(), g->dropOwnerId, g->dropId);
-                    b[sizeof(b) - 1] = '\0'; coop::logLine(b); }
-                ++g;
-                continue;
-            } else {
-                char b[240]; _snprintf(b, sizeof(b) - 1,
-                    "[wd] REHOME-DUPE-RISK sid='%s' drop=%u/%u (bag refused it and does NOT "
-                    "hold it; leaving our ground copy rather than losing the item)",
-                    sit->first.c_str(), g->dropOwnerId, g->dropId);
-                b[sizeof(b) - 1] = '\0'; coop::logLine(b);
-            }
-            // Stop retrying; the track stays so the item is never orphaned.
-            for (int k = 0; k < 5; ++k) g->pendingHand[k] = 0;
-            g->pendingSinceMs = 0;
-            ++g;
-        }
-    }
+
 }
 
-void Replicator::applyWeaponPickups(GameWorld* gw, Inbound& in) {
-    std::deque<InboundWorldPickup> got;
-    in.drainWorldPickups(got);
-    if (got.empty()) return;
-    for (std::deque<InboundWorldPickup>::iterator it = got.begin(); it != got.end(); ++it) {
-        const WorldPickupPacket& p = it->pkt;
+void Replicator::applyWeaponPickup(GameWorld* gw, const WorldPickupPacket& p) {
         std::pair<u32, u32> id(p.ownerId, p.pickupId);
-        if (appliedPickups_.count(id) != 0) continue; // idempotent (reliable resend / replay)
+        if (appliedPickups_.count(id) != 0) return;
         appliedPickups_.insert(id);
         if (appliedPickups_.size() > 4096) appliedPickups_.erase(appliedPickups_.begin());
         Key ok; ok.t = p.oType; ok.c = p.oContainer; ok.cs = p.oContainerSerial;
         ok.i = p.oIndex; ok.s = p.oSerial;
-        if (ownHands_.count(ok) != 0) continue;        // we own this char -> we picked it up locally
-        unsigned int targetHand[5] = { p.oType, p.oContainer, p.oContainerSerial,
-                                       p.oIndex, p.oSerial };
+        unsigned int wireHand[5]={p.oType,p.oContainer,p.oContainerSerial,p.oIndex,p.oSerial};
+        unsigned int targetHand[5];
+        bool targetLoaded=resolveInvWireHand(ok,targetHand);
+        if (targetLoaded && ownHands_.count(keyForInvLocalHand(targetHand))) return;
+        if (p.refDropId &&
+            (!targetLoaded || pendingDrops_.count(std::make_pair(p.refDropOwnerId,p.refDropId)))) {
+            parkPendingPickup(wireHand,p.stringID,p.itemType,p.refDropOwnerId,p.refDropId);
+            char b[180]; _snprintf(b,sizeof(b)-1,
+                "[wd] PICKUP-WAIT-DROP id=%u ref=%u/%u (physical drop or target not loaded)",
+                p.pickupId,p.refDropOwnerId,p.refDropId);
+            b[sizeof(b)-1]='\0'; coop::logLine(b);
+            return;
+        }
+        if (!targetLoaded) return;
         std::deque<GroundWeapon>& q = groundedWeapons_[std::string(p.stringID)];
-        int moved = 0;
+        int moved=0; unsigned int before[5]={0,0,0,0,0},after[5]={0,0,0,0,0};
         std::deque<GroundWeapon>::iterator pick = q.end();
         if (p.refDropId != 0) {
             // Re-home the EXACT instance the picker named (both clients tracked it under this
@@ -1704,61 +3042,36 @@ void Replicator::applyWeaponPickups(GameWorld* gw, Inbound& in) {
             // Re-resolve rather than trust the cached Item*: it may name an object the engine
             // has since despawned, and a dead pointer into addItemPtrToInventory is how a
             // re-home "succeeded" at nothing while our ground copy stayed put.
-            RootObject* ro = injectTransientDead() ? 0
-                                                   : resolveGroundGear(pick->hand, pick->item);
+            memcpy(before,pick->hand,sizeof(before));
+            void* ro=injectTransientDead(p.stringID,p.refDropOwnerId,p.refDropId) ? 0 : resolveGroundGear(pick->hand);
+            InvItemEntry row; unsigned int actual[5];
+            if (ro && (!engine::readPhysicalItemMetadata(reinterpret_cast<Item*>(ro),&row,actual) ||
+                row.itemType!=p.itemType || strcmp(row.stringID,p.stringID)!=0)) ro=0;
             if (!ro) {
-                // One unreadable read is NOT proof the object left the ground - the engine
-                // streams objects out and back, and reconcileGroundGear deliberately needs a
-                // sustained streak before it believes the same thing. Erasing here on a single
-                // read threw away the handle AND the intent together, leaving our ground copy
-                // with nothing left to retire it. Park the intent and keep trying.
+                // Unreadable or streamed out is not destroyed. Retain this
+                // exact physical reference AND its pickup intent.
                 why = "deferred";
-                parkPendingPickup(targetHand, p.stringID, p.itemType,
+                parkPendingPickup(wireHand, p.stringID, p.itemType,
                                   p.refDropOwnerId, p.refDropId);
             } else {
-                moved = injectRehomeRefusal() ? 0
-                                             : engine::addItemPtrToInventory(gw, targetHand, ro);
+                moved=injectRehomeRefusal(p.stringID,p.refDropOwnerId,p.refDropId) ? 0 :
+                    engine::addItemPtrToInventory(gw,targetHand,ro);
                 if (moved) {
+                    engine::readObjectHand(reinterpret_cast<RootObject*>(ro),after);
                     q.erase(pick); // re-homed; stop tracking it on the ground
                 } else {
-                    // The object is alive but our bag refused it (occupied equip slot, no
-                    // room, container still resolving). Leaving it here is what showed up as
-                    // an item duplicated on the author's ground. Arm the bounded retry;
-                    // reconcileGroundGear finishes the job - and only ever destroys our
-                    // ground copy once it has read the item in the target bag.
-                    why = "refused";
-                    for (int k = 0; k < 5; ++k) pick->pendingHand[k] = targetHand[k];
-                    pick->pendingType    = p.itemType;
-                    pick->pendingSinceMs = nowMs();
+                    // Keep the exact object AND the intent, holding the target
+                    // snapshot until the real inventory accepts this object.
+                    why="refused";
+                    parkPendingPickup(wireHand,p.stringID,p.itemType,
+                                      p.refDropOwnerId,p.refDropId);
                 }
             }
         } else if (p.refDropId != 0) {
-            // The picker NAMED a drop we no longer have tracked. The intent is trustworthy -
-            // a real object really did leave the ground over there - so answering "untracked"
-            // and doing nothing is not neutral: our copy stays on the ground and the item is
-            // duplicated for the rest of the session. That is what the player hit picking up
-            // boots on the join. Since the identity is real but our handle for it is not, fall
-            // back to WHERE rather than WHICH: relocate a free ground item of the same
-            // (sid,type) lying near the picking character. Unlike the FIFO guess this replaces,
-            // it is anchored to the pickup site, and it can only ever fire for an identified
-            // intent - an identity-less one still gets nothing.
-            moved = injectRehomeRefusal()
-                        ? 0
-                        : engine::pickupWorldItemIntoInventory(gw, targetHand, p.stringID,
-                                                               p.itemType, WD_REHOME_SCAN_R);
-            // A miss here is not a verdict either: this scan is the spatial query that fails in
-            // towns, so answering "untracked" and stopping is how a town pickup left a permanent
-            // duplicate. Park it and retry - the track may also come back before the deadline.
-            // A miss here is not a verdict either: this scan is the spatial query that fails in
-            // towns, so answering "untracked" and stopping is how a town pickup left a permanent
-            // duplicate. Park it and retry - the track may also come back before the deadline.
-            if (moved) {
-                why = "recovered-by-site";
-            } else {
-                why = "deferred";
-                parkPendingPickup(targetHand, p.stringID, p.itemType,
-                                  p.refDropOwnerId, p.refDropId);
-            }
+            // No exact physical reference: wait for its drop/loaded track.
+            // A same-template object nearby does not prove this item's identity.
+            why="deferred";
+            parkPendingPickup(wireHand,p.stringID,p.itemType,p.refDropOwnerId,p.refDropId);
         } else {
             // NO FALLBACK for an identity-less pickup. Re-homing "the oldest same-sid copy" on
             // a ref=0/0 intent means a bogus pickup TELEPORTS an unrelated ground item into a
@@ -1767,43 +3080,25 @@ void Replicator::applyWeaponPickups(GameWorld* gw, Inbound& in) {
             // peer's own snapshot still converges its bag, and our ground copy is left alone.
             why = "no-identity";
         }
-        char b[260]; _snprintf(b, sizeof(b) - 1,
-            "[wd] PICKUP-APPLY id=%u sid='%s' owner=%u,%u,%u,%u,%u ref=%u/%u moved=%d why=%s trackedLeft=%u",
-            p.pickupId, p.stringID, p.oType, p.oContainer, p.oContainerSerial, p.oIndex,
-            p.oSerial, p.refDropOwnerId, p.refDropId, moved, why, (unsigned)q.size());
+        char b[640]; _snprintf(b,sizeof(b)-1,
+            "[wd] PICKUP-APPLY id=%u sid='%s' owner=%u,%u,%u,%u,%u ref=%u/%u moved=%d why=%s trackedLeft=%u "
+            "pickupOwner=%u type=%u target=%u,%u,%u,%u,%u beforeItemhand=%u,%u,%u,%u,%u afterItemhand=%u,%u,%u,%u,%u",
+            p.pickupId,p.stringID,p.oType,p.oContainer,p.oContainerSerial,p.oIndex,p.oSerial,
+            p.refDropOwnerId,p.refDropId,moved,why,(unsigned)q.size(),p.ownerId,p.itemType,
+            targetHand[0],targetHand[1],targetHand[2],targetHand[3],targetHand[4],
+            before[0],before[1],before[2],before[3],before[4],after[0],after[1],after[2],after[3],after[4]);
         b[sizeof(b) - 1] = '\0'; coop::logLine(b);
         // Keep the transfer detector blind to the relocation we just made.
-        Key tk; tk.t = p.oType; tk.c = p.oContainer; tk.cs = p.oContainerSerial;
-        tk.i = p.oIndex; tk.s = p.oSerial;
-        xferRebase(gw, tk);
-    }
+
 }
 
 // ---- Protocol 37: cross-owner transfer intents ------------------------------
 
-void Replicator::xferRebase(GameWorld* gw, const Key& k) {
-    unsigned int cHand[5];
-    resolveInvLocalHand(k, cHand);
-    std::map<XKey, int>& base = xferBase_[k];
-    base.clear();
-    if (engine::resolveObjectByHand(cHand) != 0) {
-        InvItemEntry items[64];
-        unsigned int n = engine::captureContainerContents(gw, cHand, items, 64, 0);
-        for (unsigned int i = 0; i < n; ++i) {
-            int q = items[i].quantity; if (q < 1) q = 1;
-            base[XKey(std::string(items[i].stringID), items[i].itemType)] += q;
-        }
-    }
-    xferSeeded_[k] = true;
-    xferPend_.erase(k);
-}
 
 bool Replicator::xferPendingLoss(const Key& k, const char* sid) {
-    std::map<Key, std::map<XKey, XferPend> >::iterator pit = xferPend_.find(k);
-    if (pit == xferPend_.end()) return false;
-    for (std::map<XKey, XferPend>::iterator e = pit->second.begin();
-         e != pit->second.end(); ++e)
-        if (e->second.delta < 0 && e->first.first == sid) return true;
+    for (std::map<u32,XferOut>::const_iterator x=xferOut_.begin();x!=xferOut_.end();++x)
+        if (!(x->second.src < k) && !(k < x->second.src) && x->second.key.first == sid)
+            return true;
     return false;
 }
 
@@ -1816,198 +3111,162 @@ bool Replicator::wdSuppressed(const Key& k, const char* sid, unsigned long now) 
 }
 
 bool Replicator::wdPendingDrop(const Key& k) const {
-    std::map<Key, WCensus>::const_iterator it = weaponCensus_.find(k);
-    if (it == weaponCensus_.end()) return false;
-    unsigned long now = nowMs();
-    // A non-zero retry budget means the census saw gear LEAVE this container and is still
-    // hunting the ground copy that would let it author the drop intent.
-    //
-    // But the budget is FRAME-denominated and xferPendingLoss re-arms it, so it can cycle
-    // indefinitely while the transfer detector holds an unresolved loss. The drop verdict can
-    // afford to wait; the inventory snapshot cannot, because this predicate gates the whole
-    // container. Honour the hold only within WD_HOLD_MAX_MS of the FIRST arm - past that we
-    // publish and accept the (recoverable, and heal-backstopped) race rather than starving
-    // the peer's view of the bag. Observed unbounded: 280 consecutive holds on one container.
-    for (std::map<std::string, int>::const_iterator r = it->second.retries.begin();
-         r != it->second.retries.end(); ++r) {
-        if (r->second <= 0) continue;
-        std::map<std::string, unsigned long>::const_iterator a =
-            it->second.retryArmMs.find(r->first);
-        if (a == it->second.retryArmMs.end()) return true; // armed without a stamp: honour it
-        if (now - a->second < WD_HOLD_MAX_MS) return true;
+    unsigned int hand[5]={k.t,k.c,k.cs,k.i,k.s};
+    if (engine::physicalGroundMutationPending(hand)) return true;
+    Key wire=invWireKeyForLocal(k);
+    for (std::map<Key,WorldDropPacket>::const_iterator d=pendingNpcDrops_.begin();
+         d!=pendingNpcDrops_.end();++d) {
+        const WorldDropPacket& p=d->second;
+        Key owner; owner.t=p.oType; owner.c=p.oContainer; owner.cs=p.oContainerSerial;
+        owner.i=p.oIndex; owner.s=p.oSerial;
+        if (!(owner<wire) && !(wire<owner)) return true;
+    }
+    for (std::map<std::pair<u32,u32>,WorldDropPacket>::const_iterator d=pendingDrops_.begin();
+         d!=pendingDrops_.end();++d) {
+        const WorldDropPacket& p=d->second;
+        Key owner; owner.t=p.oType; owner.c=p.oContainer; owner.cs=p.oContainerSerial;
+        owner.i=p.oIndex; owner.s=p.oSerial;
+        if ((!(owner<wire) && !(wire<owner)) || (!(owner<k) && !(k<owner))) return true;
+    }
+    for (std::deque<PendingPickup>::const_iterator p=pendingPickups_.begin();
+         p!=pendingPickups_.end();++p) {
+        Key target=keyForInvLocalHand(p->targetHand);
+        if (!(target<wire) && !(wire<target)) return true;
     }
     return false;
 }
 
 void Replicator::detectAndPublishTransfers(GameWorld* gw, NetLink& net, u32 ownerId) {
-    const unsigned long XFER_SCAN_MS   = 400;   // detector cadence
-    const unsigned long XFER_SETTLE_MS = 600;   // a diff must persist (mid-drag cursor hold)
-    const unsigned long XFER_PEND_MS   = 6000;  // unpaired diff folds back into the baseline
-    const unsigned long XFER_GRACE_MS  = 10000; // reconcile-suppression latch lifetime
     unsigned long now = nowMs();
-    if (xferScanMs_ != 0 && now - xferScanMs_ < XFER_SCAN_MS) return;
-    xferScanMs_ = now;
-    static int dumpX = -1;
-    if (dumpX < 0) { const char* e = getenv("KENSHICOOP_INV_DUMP"); dumpX = (e && e[0] == '1') ? 1 : 0; }
-
-    // Tracked set: every container we author + census chests/corpses (host) +
-    // every peer container we have received a snapshot for. Both ends of any
-    // drag a player can perform live in this union (corpse take included).
-    std::set<Key> tracked = ownedContainers_;
-    tracked.insert(ownHands_.begin(), ownHands_.end());
-    tracked.insert(censusContainers_.begin(), censusContainers_.end());
-    for (std::map<Key, InvRecv>::iterator ri = invRecv_.begin(); ri != invRecv_.end(); ++ri)
-        tracked.insert(ri->first);
-    if (tracked.empty()) return;
-
-    // Capture this scan's per-item totals for each resolvable container.
-    InvItemEntry items[64];
-    std::map<Key, std::map<XKey, int> > cur;
-    for (std::set<Key>::iterator it = tracked.begin(); it != tracked.end(); ++it) {
-        unsigned int cHand[5];
-        if (!resolveInvLocalHand(*it, cHand)) continue;
-        std::map<XKey, int>& tot = cur[*it];
-        unsigned int n = engine::captureContainerContents(gw, cHand, items, 64, 0);
-        for (unsigned int i = 0; i < n; ++i) {
-            int q = items[i].quantity; if (q < 1) q = 1;
-            tot[XKey(std::string(items[i].stringID), items[i].itemType)] += q;
+    engine::configureInventoryTransactions(isHostRole(),moneySync_ || storeSync_,moneySync_);
+    engine::NativeShopIntent shop[64];
+    unsigned int shops=engine::drainNativeShopTransactions(shop,64);
+    for (unsigned int si=0;si<shops;++si) {
+        // Freeze was established by the native hook. Publish that exact, still
+        // frozen actor BEFORE its intent; a periodic snapshot may predate a
+        // legitimate native change immediately before enqueue.
+        const unsigned int* actorHand=shop[si].operation==2 ?
+            shop[si].source : shop[si].destination;
+        static InvItemEntry actorRows[INV_SNAPSHOT_ITEMS_MAX];
+        bool actorTruncated=false; u32 actorHash=0;
+        unsigned int actorCount=engine::captureContainerContents(gw,actorHand,actorRows,
+            INV_SNAPSHOT_ITEMS_MAX,&actorHash,&actorTruncated,true);
+        if (actorTruncated || !engine::transactionInventory(actorHand) ||
+            !ownsInventoryLocalHand(actorHand)) {
+            // No request or native mutation escaped; release only this refused
+            // enqueue's actor gate, never an unrelated received checkpoint.
+            engine::setInventoryCheckpointPending(actorHand,false);
+            coop::logLine("[shop] REFUSE unavailable complete native actor publication");
+            continue;
         }
-        if (!xferSeeded_[*it]) { xferBase_[*it] = tot; xferSeeded_[*it] = true; cur.erase(*it); }
+        shop[si].actorRevision=engine::observeInventoryRevision(actorHand,actorHash);
+        u32 actorWire[5]; u8 actorKind;
+        inventorySnapshotIdentity(keyForInvLocalHand(actorHand),actorWire,actorKind);
+        net.queueInvSnapshot(ownerId,actorKind,actorWire,actorRows,actorCount,0,
+                             shop[si].actorRevision);
+        InvXferPacket packet; memset(&packet,0,sizeof(packet));
+        packet.type=PKT_INV_XFER; packet.ownerId=ownerId; packet.xferId=nextXferId_++;
+        Key source=keyForInvLocalHand(shop[si].source),destination=keyForInvLocalHand(shop[si].destination);
+        Key ws=invWireKeyForLocal(source),wd=invWireKeyForLocal(destination);
+        packet.sType=ws.t; packet.sContainer=ws.c; packet.sContainerSerial=ws.cs;
+        packet.sIndex=ws.i; packet.sSerial=ws.s;
+        packet.dType=wd.t; packet.dContainer=wd.c; packet.dContainerSerial=wd.cs;
+        packet.dIndex=wd.i; packet.dSerial=wd.s;
+        memcpy(packet.stringID,shop[si].item.stringID,sizeof(packet.stringID));
+        packet.itemType=shop[si].item.itemType; packet.quantity=shop[si].item.quantity;
+        packet.quality=shop[si].item.quality; packet.level=shop[si].item.level;
+        memcpy(packet.manufacturer,shop[si].item.manufacturer,sizeof(packet.manufacturer));
+        memcpy(packet.material,shop[si].item.material,sizeof(packet.material));
+        packet.operation=shop[si].operation; packet.sourceRevision=shop[si].revision;
+        packet.actorRevision=shop[si].actorRevision;
+        if (packet.operation==2) packet.sourceRevision=packet.actorRevision;
+        packet.quotedTotal=shop[si].quotedTotal;
+        XferOut pending; pending.src=source; pending.dst=destination;
+        pending.key=XKey(std::string(packet.stringID),packet.itemType); pending.qty=packet.quantity;
+        pending.srcPeer=!ownsInventoryLocalHand(shop[si].source);
+        pending.dstPeer=!ownsInventoryLocalHand(shop[si].destination);
+        pending.peerId=0; pending.sentMs=now; pending.rollbackQty=0; pending.appliedQty=0;
+        pending.answered=false; pending.bagItem=0; pending.verdictToken=0;
+        pending.hasCanonicalBag=false; pending.operation=packet.operation;
+        pending.retired=false;
+        xferOut_[packet.xferId]=pending;
+        std::vector<InvItemEntry> noContents;
+        net.queueInvXfer(packet,noContents);
     }
 
-    // Refresh the pend set: per container, per item key, the current diff vs baseline.
-    // A diff that returns to zero (cursor put the item back) drops its pend; a diff
-    // that CHANGES restarts its settle clock; a diff that outlives XFER_PEND_MS never
-    // paired - fold it into the baseline (a lone loss is a drop/consume, a lone gain
-    // is loot/craft: the owner's own snapshot channel carries those).
-    for (std::map<Key, std::map<XKey, int> >::iterator ci = cur.begin(); ci != cur.end(); ++ci) {
-        const Key& k = ci->first;
-        std::map<XKey, int>& base = xferBase_[k];
-        std::map<XKey, XferPend>& pend = xferPend_[k];
-        std::set<XKey> keys;
-        for (std::map<XKey, int>::iterator b = base.begin(); b != base.end(); ++b) keys.insert(b->first);
-        for (std::map<XKey, int>::iterator c = ci->second.begin(); c != ci->second.end(); ++c) keys.insert(c->first);
-        for (std::set<XKey>::iterator ky = keys.begin(); ky != keys.end(); ++ky) {
-            std::map<XKey, int>::iterator bi = base.find(*ky);
-            std::map<XKey, int>::iterator cv = ci->second.find(*ky);
-            int delta = ((cv != ci->second.end()) ? cv->second : 0)
-                      - ((bi != base.end()) ? bi->second : 0);
-            std::map<XKey, XferPend>::iterator pe = pend.find(*ky);
-            if (delta == 0) {
-                if (pe != pend.end()) pend.erase(pe);
-                continue;
-            }
-            if (pe == pend.end()) {
-                XferPend p; p.delta = delta; p.sinceMs = now;
-                pend[*ky] = p;
-            } else if (pe->second.delta != delta) {
-                pe->second.delta = delta; pe->second.sinceMs = now;
-            } else if (now - pe->second.sinceMs >= XFER_PEND_MS) {
-                // Never paired: fold into the baseline and stop watching.
-                if (cv != ci->second.end()) base[*ky] = cv->second; else base.erase(*ky);
-                if (dumpX) { char b[200]; _snprintf(b, sizeof(b) - 1,
-                    "[xfer] fold hand=%u,%u,%u,%u,%u sid='%s' delta=%d (unpaired)",
-                    k.t, k.c, k.cs, k.i, k.s, ky->first.c_str(), delta);
-                    b[sizeof(b) - 1] = '\0'; coop::logLine(b); }
-                pend.erase(*ky);
-            }
+    // Exact native remove/add pairs, not coincidental same-template count changes.
+    // In particular this also catches food taken from or deposited into a backpack.
+    static engine::ItemTransferEdge edges[256]; // game thread only
+    unsigned int ne = engine::drainItemTransfers(edges, 256);
+    for (unsigned int i = 0; i < ne; ++i) {
+        std::vector<InvItemEntry> contents;
+        engine::takeItemTransferContents(edges[i].contentsSlot, contents);
+        struct Fire { Key src, dst; XKey key; int qty; } f;
+        f.src = keyForInvLocalHand(edges[i].src);
+        f.dst = keyForInvLocalHand(edges[i].dst);
+        f.key = XKey(std::string(edges[i].item.stringID), edges[i].item.itemType);
+        f.qty = edges[i].item.quantity;
+        if (f.qty <= 0) { engine::finishItemTransfer(edges[i].verdictToken); continue; }
+        // Returning a cursor item to the same owner's inventory is not a transfer.
+        // There is no remote quantity change to commit or reverse.
+        if (!(f.src < f.dst) && !(f.dst < f.src)) {
+            engine::finishItemTransfer(edges[i].verdictToken); continue;
         }
-    }
-
-    // PAIR pass: a settled LOSS of an item key in one container + the matching settled
-    // GAIN in another is a completed drag between the two. Collect first (rebase
-    // invalidates the pend iterators), then act.
-    struct Fire { Key src; Key dst; XKey key; int qty; };
-    std::vector<Fire> fires;
-    // Per (container, item-key), not whole containers: take-all from a corpse
-    // is many sid pairs at once; consuming src+dst after the first item left
-    // the rest unpaired until the 3 s snapshot defer put them back.
-    std::set<std::pair<Key, XKey> > usedLoss;
-    std::set<std::pair<Key, XKey> > usedGain;
-    for (std::map<Key, std::map<XKey, XferPend> >::iterator li = xferPend_.begin();
-         li != xferPend_.end(); ++li) {
-        if (cur.find(li->first) == cur.end()) continue;
-        for (std::map<XKey, XferPend>::iterator le = li->second.begin();
-             le != li->second.end(); ++le) {
-            if (le->second.delta >= 0) continue;
-            if (now - le->second.sinceMs < XFER_SETTLE_MS) continue;
-            if (usedLoss.count(std::make_pair(li->first, le->first))) continue;
-            for (std::map<Key, std::map<XKey, XferPend> >::iterator gi = xferPend_.begin();
-                 gi != xferPend_.end(); ++gi) {
-                if (gi == li || cur.find(gi->first) == cur.end())
-                    continue;
-                std::map<XKey, XferPend>::iterator ge = gi->second.find(le->first);
-                if (ge == gi->second.end() || ge->second.delta <= 0) continue;
-                if (now - ge->second.sinceMs < XFER_SETTLE_MS) continue;
-                if (usedGain.count(std::make_pair(gi->first, ge->first))) continue;
-                Fire f; f.src = li->first; f.dst = gi->first; f.key = le->first;
-                f.qty = -le->second.delta;
-                if (ge->second.delta < f.qty) f.qty = ge->second.delta;
-                fires.push_back(f);
-                usedLoss.insert(std::make_pair(f.src, f.key));
-                usedGain.insert(std::make_pair(f.dst, f.key));
-                break;
-            }
-        }
-    }
-
-    for (unsigned int i = 0; i < fires.size(); ++i) {
-        const Fire& f = fires[i];
-        bool srcOwn = ownedContainers_.count(f.src) != 0 || ownHands_.count(f.src) != 0
-                   || censusContainers_.count(f.src) != 0;
-        bool dstOwn = ownedContainers_.count(f.dst) != 0 || ownHands_.count(f.dst) != 0
-                   || censusContainers_.count(f.dst) != 0;
+        bool srcOwn = ownsInventoryLocalHand(edges[i].src);
+        bool dstOwn = ownsInventoryLocalHand(edges[i].dst);
         if (!srcOwn || !dstOwn) {
             // At least one end is peer-authored: the single-writer snapshots cannot
             // carry this move - author the reliable transfer intent.
             InvXferPacket pkt; memset(&pkt, 0, sizeof(pkt));
             pkt.type = (u8)PKT_INV_XFER; pkt.ownerId = ownerId; pkt.xferId = nextXferId_++;
-            pkt.sType = f.src.t; pkt.sContainer = f.src.c; pkt.sContainerSerial = f.src.cs;
-            pkt.sIndex = f.src.i; pkt.sSerial = f.src.s;
-            pkt.dType = f.dst.t; pkt.dContainer = f.dst.c; pkt.dContainerSerial = f.dst.cs;
-            pkt.dIndex = f.dst.i; pkt.dSerial = f.dst.s;
+            Key ws = invWireKeyForLocal(f.src), wd = invWireKeyForLocal(f.dst);
+            pkt.sType = ws.t; pkt.sContainer = ws.c; pkt.sContainerSerial = ws.cs;
+            pkt.sIndex = ws.i; pkt.sSerial = ws.s;
+            pkt.dType = wd.t; pkt.dContainer = wd.c; pkt.dContainerSerial = wd.cs;
+            pkt.dIndex = wd.i; pkt.dSerial = wd.s;
             strncpy(pkt.stringID, f.key.first.c_str(), sizeof(pkt.stringID) - 1);
             pkt.itemType = f.key.second;
-            pkt.quantity = (u16)((f.qty > 65535) ? 65535 : f.qty);
-            // Provenance/quality/grade off the moved stack (it lives in dst now) - a peer
-            // may need them if it has to fabricate a missing non-gear copy.
-            pkt.level = GRADE_NA;
-            unsigned int dHand[5] = { f.dst.t, f.dst.c, f.dst.cs, f.dst.i, f.dst.s };
-            unsigned int nd = engine::captureContainerContents(gw, dHand, items, 64, 0);
-            for (unsigned int j = 0; j < nd; ++j) {
-                if (items[j].itemType != f.key.second) continue;
-                if (strcmp(items[j].stringID, f.key.first.c_str()) != 0) continue;
-                pkt.quality = items[j].quality;
-                pkt.level   = items[j].level;
-                strncpy(pkt.manufacturer, items[j].manufacturer, sizeof(pkt.manufacturer) - 1);
-                strncpy(pkt.material,     items[j].material,     sizeof(pkt.material) - 1);
-                break;
-            }
-            net.queueInvXfer(pkt);
+            pkt.quantity = (u16)f.qty;
+            pkt.quality = edges[i].item.quality;
+            pkt.level = edges[i].item.level;
+            memcpy(pkt.manufacturer, edges[i].item.manufacturer, sizeof(pkt.manufacturer));
+            memcpy(pkt.material, edges[i].item.material, sizeof(pkt.material));
+            pkt.contentsPresent = engine::isContainerItemType(pkt.itemType) ? 1 : 0;
+            pkt.operation=!isHostRole() && ownerClassForHand(edges[i].src)==0 ? 3 : 0;
+            pkt.sourceRevision=engine::inventoryRevision(edges[i].src);
+            net.queueInvXfer(pkt, contents);
             // Latch the pending move on each PEER end so applyInventories cannot
             // reconcile it back while the owner's snapshots are still stale.
             if (!srcOwn) {
                 XferLatch& L = xferLatch_[f.src][f.key];
-                L.delta -= f.qty; L.deadlineMs = now + XFER_GRACE_MS;
+                L.delta -= f.qty;
                 if (L.delta == 0) xferLatch_[f.src].erase(f.key);
             }
             if (!dstOwn) {
                 XferLatch& L = xferLatch_[f.dst][f.key];
-                L.delta += f.qty; L.deadlineMs = now + XFER_GRACE_MS;
+                L.delta += f.qty;
                 if (L.delta == 0) xferLatch_[f.dst].erase(f.key);
             }
             // A gear trade must not be read by the W2 weapon census as a ground
             // drop (src) / pickup (dst) of the same sid.
             if (isGearType(f.key.second)) {
-                wdSuppress_[std::make_pair(f.src, f.key.first)] = now + XFER_GRACE_MS;
-                wdSuppress_[std::make_pair(f.dst, f.key.first)] = now + XFER_GRACE_MS;
+                const unsigned long gearSuppressMs=10000;
+                wdSuppress_[std::make_pair(f.src, f.key.first)] = now + gearSuppressMs;
+                wdSuppress_[std::make_pair(f.dst, f.key.first)] = now + gearSuppressMs;
             }
-            // Protocol 50: remember what this intent latched, so the verdict has
-            // something to undo. Recorded even for a peer that will never answer -
-            // applyXferAcks sweeps the unanswered on the same wall clock.
+            // Own inventory publication stays pinned until the receiver decides.
             XferOut o;
+            o.operation=pkt.operation;
+            o.retired=false;
             o.src = f.src; o.dst = f.dst; o.key = f.key; o.qty = f.qty;
             o.srcPeer = !srcOwn; o.dstPeer = !dstOwn; o.sentMs = now;
+            std::map<Key, InvRecv>::const_iterator authority =
+                invRecv_.find(!srcOwn ? f.src : f.dst);
+            o.peerId = authority != invRecv_.end() ? authority->second.ownerId : MAX_PLAYERS;
+            o.rollbackQty = 0; o.appliedQty = 0; o.answered = false;
+            o.bagItem = engine::isContainerItemType(pkt.itemType) ? edges[i].transferredItem : 0;
+            o.verdictToken = edges[i].verdictToken;
+            o.hasCanonicalBag = false;
             xferOut_[pkt.xferId] = o;
             char b[240]; _snprintf(b, sizeof(b) - 1,
                 "[xfer] SEND id=%u sid='%s' type=%u qty=%d src=%u,%u,%u,%u,%u(%s) dst=%u,%u,%u,%u,%u(%s)",
@@ -2015,154 +3274,307 @@ void Replicator::detectAndPublishTransfers(GameWorld* gw, NetLink& net, u32 owne
                 f.src.t, f.src.c, f.src.cs, f.src.i, f.src.s, srcOwn ? "own" : "peer",
                 f.dst.t, f.dst.c, f.dst.cs, f.dst.i, f.dst.s, dstOwn ? "own" : "peer");
             b[sizeof(b) - 1] = '\0'; coop::logLine(b);
-        }
-        // Own<->own moves need no intent (our own snapshots carry both ends); either
-        // way the baselines absorb the move so the detector never re-fires on it.
-        xferRebase(gw, f.src);
-        xferRebase(gw, f.dst);
+        } else engine::finishItemTransfer(edges[i].verdictToken);
     }
 }
 
-void Replicator::applyTransfers(GameWorld* gw, Inbound& in, NetLink& net, u32 localId) {
+void Replicator::applyTransfers(GameWorld* gw, Inbound& in, NetLink& net, u32 localId,bool legacy) {
     std::deque<InboundInvXfer> got;
     in.drainInvXfers(got);
-    if (got.empty()) return;
-    const unsigned long XFER_GRACE_MS = 10000;
-    unsigned long now = nowMs();
     for (std::deque<InboundInvXfer>::iterator it = got.begin(); it != got.end(); ++it) {
         const InvXferPacket& p = it->pkt;
-        if (p.ownerId == localId) continue; // never act on our own (relay safety)
-        std::pair<u32, u32> id(p.ownerId, p.xferId);
-        if (appliedXfers_.count(id) != 0) continue; // idempotent (reliable resend / replay)
-        appliedXfers_.insert(id);
-        if (appliedXfers_.size() > 4096) appliedXfers_.erase(appliedXfers_.begin());
-        Key sk; sk.t = p.sType; sk.c = p.sContainer; sk.cs = p.sContainerSerial;
-        sk.i = p.sIndex; sk.s = p.sSerial;
-        Key dk; dk.t = p.dType; dk.c = p.dContainer; dk.cs = p.dContainerSerial;
-        dk.i = p.dIndex; dk.s = p.dSerial;
-        // Either end may be a mine the peer emptied, whose hand is its own.
-        unsigned int sHand[5]; resolveInvLocalHand(sk, sHand);
-        unsigned int dHand[5]; resolveInvLocalHand(dk, dHand);
-        // Relocate OUR copy of the real item between the same two containers - the
-        // conservation move (never fabricates or destroys), so gear survives.
-        int moved = engine::moveItemBetweenContainers(gw, sHand, dHand, p.stringID,
-                                                      p.itemType, (int)p.quantity);
-        int fab = 0;
-        if (moved < (int)p.quantity) {
-            // Our src copy is short (desync) - fabricate the shortfall into dst so the
-            // trade still lands. Non-gear always did this; gear joined once spike 451
-            // made weapon fabrication work (armour always could). Dupe safety: the
-            // latch below keeps stale snapshots from reconciling the fab away, and
-            // wdSuppress_ keeps the W2 weapon census from reading the count edge as a
-            // ground pickup. KENSHICOOP_WEAPON_FAB=0 restores gear-never-fabricates
-            // (weapons also die inside createItemAndAdd on the same env).
-            // A worn CONTAINER (backpack) NEVER fabricates: the template mints an EMPTY bag,
-            // so the trade would land as a contents-less duplicate the moment our real copy
-            // resolves. A short container transfer stays short and reconcile corrects it.
-            static int gearFab = -1;
-            if (gearFab < 0) { const char* e = getenv("KENSHICOOP_WEAPON_FAB"); gearFab = (e && e[0] == '0') ? 0 : 1; }
-            if ((!isGearType(p.itemType) || gearFab) && !engine::isContainerItemType(p.itemType))
-                fab = engine::addItemsToContainerBySid(gw, dHand, p.stringID, p.itemType,
-                                                       (int)p.quantity - moved, (int)p.quality,
-                                                       p.manufacturer, p.material, p.level);
+        if (!isHostRole() && environment::pickupCommitRecipient(p,it->ownerId,localId)) {
+            if (nativeValueValid(p) && it->contents.empty()) admitEnvironmentPickupReplica(p);
+            continue;
         }
-        XKey key(std::string(p.stringID), p.itemType);
-        // Latch OUR peer end(s) too: an in-flight stale snapshot (captured by its
-        // owner before this transfer) must not reconcile the relocation away.
-        bool srcOwn = ownedContainers_.count(sk) != 0 || ownHands_.count(sk) != 0
-                   || censusContainers_.count(sk) != 0;
-        bool dstOwn = ownedContainers_.count(dk) != 0 || ownHands_.count(dk) != 0
-                   || censusContainers_.count(dk) != 0;
-        int applied = moved + fab;
-        if (applied > 0) {
+        if (p.ownerId == localId) continue;
+        if (p.operation && !isHostRole()) continue;
+        if (p.operation==INV_OP_WORLD_PICKUP) {
+            const TransferId id=inventory_transaction::operationId(p);
+            if (it->ownerId!=p.ownerId || !nativeValueValid(p) || !it->contents.empty() ||
+                (!transactionIntents_.count(id) && transactionIntents_.size()>=4096)) {
+#ifdef KENSHICOOP_HARNESS
+                traceEnvironmentPickupStage(p,"request_packet_rejected",
+                    (it->ownerId==p.ownerId?1u:0u)|(nativeValueValid(p)?2u:0u)|(it->contents.empty()?4u:0u));
+#endif
+                continue;
+            }
+            traceEnvironmentPickupStage(p,"request_received",it->ownerId);
+            if (inventory_transaction::remember(transactionIntents_,p)==inventory_transaction::CONFLICT) {
+                coop::logLine("[environment-pickup] REJECT changed-payload operation replay");continue;
+            }
+            std::map<TransferId,InboundInvXferAck>::const_iterator done=appliedXfers_.find(id);
+            if (done!=appliedXfers_.end()) { net.queueInvXferAck(done->second.pkt);continue; }
+            if (worldPickups_.count(id)) continue;
+            if (!admitEnvironmentPickup(p)) {
+                InvXferAckPacket ack;memset(&ack,0,sizeof(ack));
+                ack.type=PKT_INV_XFER_ACK;ack.operation=INV_OP_WORLD_PICKUP;ack.wallet=-1;
+                ack.xferOwnerId=p.ownerId;ack.xferId=p.xferId;ack.requested=p.quantity;
+                ack.worldToken=p.worldToken;ack.worldLoadId=p.worldLoadId;
+                InboundInvXferAck& result=appliedXfers_[id];result.ownerId=0;result.pkt=ack;
+                net.queueInvXferAck(ack);
+            }
+            continue;
+        }
+        if (!legacy) continue;
+        if (inventory_transaction::remember(transactionIntents_,p)==inventory_transaction::CONFLICT) {
+            coop::logLine("[xfer] REJECT conflicting operation replay"); continue;
+        }
+        TransferId id=inventory_transaction::operationId(p);
+        std::map<TransferId, InboundInvXferAck>::iterator done = appliedXfers_.find(id);
+        if (done != appliedXfers_.end()) {
+            // The reliable stream already carries the original commerce commit.
+            // Never build a NEW actor snapshot for an old operation ID: the
+            // actor may have consumed or moved its purchase since that commit.
+            if (p.operation==1 || p.operation==2) continue;
+            if (done->second.pkt.ownerId == localId)
+                queueXferVerdict(gw, net, p, done->second);
+        } else if (pendingXfers_.find(id)==pendingXfers_.end()) {
+            InboundInvXfer& pending = pendingXfers_[id];
+            pending.ownerId = it->ownerId; pending.pkt = p;
+            pending.contents.swap(it->contents);
+        }
+    }
+    if (!isHostRole() && environmentPickupAuthority_) environmentPickupAuthority_->pickupControlsDrained();
+    if (!isHostRole())
+        for (std::map<std::pair<Key,u32>,WorldPickupReplicaBefore>::iterator before=worldPickupReplicaBefores_.begin();
+             before!=worldPickupReplicaBefores_.end();) {
+            bool bound=false;
+            for (std::map<WorldPickupReplicaId,WorldPickupReplica>::const_iterator replica=worldPickupReplicas_.begin();
+                 replica!=worldPickupReplicas_.end();++replica)
+                if (replica->first.first==before->first.first &&
+                    replica->second.command.actorRevision==before->first.second) { bound=true;break; }
+            unsigned int local[5];
+            if (bound || !resolveInvWireHand(before->first.first,local)) { ++before;continue; }
+            std::map<Key,InvRecv>::const_iterator after=invRecv_.find(keyForInvLocalHand(local));
+            // All reliable grants preceding this complete HOST afterimage have
+            // now been drained. An unaddressed broadcast before is not a live
+            // obligation and need not consume replay storage on every reconnect.
+            if (after!=invRecv_.end() && after->second.ownerId==0 && after->second.environment &&
+                after->second.checkpoint && after->second.revision>=before->first.second)
+                worldPickupReplicaBefores_.erase(before++);
+            else ++before;
+        }
+    if (!legacy) return;
+    unsigned long now = nowMs();
+    for (std::map<TransferId, InboundInvXfer>::iterator it = pendingXfers_.begin();
+         it != pendingXfers_.end();) {
+        const InvXferPacket& p = it->second.pkt;
+        // HOST may have detached shop stock into its own native drag cursor.
+        // Keep the request queued until the physical baseline is whole again;
+        // rejection here would consume the operation without a stock conflict.
+        if ((p.operation==INV_OP_BUY || p.operation==INV_OP_SELL) &&
+            engine::nativeInventoryCursorActive()) { ++it; continue; }
+        Key sk; sk.t=p.sType; sk.c=p.sContainer; sk.cs=p.sContainerSerial; sk.i=p.sIndex; sk.s=p.sSerial;
+        Key dk; dk.t=p.dType; dk.c=p.dContainer; dk.cs=p.dContainerSerial; dk.i=p.dIndex; dk.s=p.dSerial;
+        unsigned int sHand[5], dHand[5];
+        // A hand which is still streaming is not a rejection and must not consume the id.
+        if (!resolveInvWireHand(sk,sHand) || !resolveInvWireHand(dk,dHand)) { ++it; continue; }
+        sk = keyForInvLocalHand(sHand); dk = keyForInvLocalHand(dHand);
+        bool srcOwn = ownsInventoryLocalHand(sHand);
+        bool dstOwn = ownsInventoryLocalHand(dHand);
+        // Observers consume the owners' final snapshots, not a third physical mutation.
+        if (!p.operation && !srcOwn && !dstOwn) { pendingXfers_.erase(it++); continue; }
+        // Canonical contents/physical transfers cannot commit around another
+        // unresolved exact floor mutation at either inventory root.
+        if (wdPendingDrop(sk) || wdPendingDrop(dk)) { ++it; continue; }
+        bool authorized=true;
+        if (p.operation) {
+            const Key& actor=p.operation==2 ? sk : dk;
+            const Key actorWire=invWireKeyForLocal(actor);
+            if (inventoryResyncPeers_.count(p.ownerId) ||
+                inventoryResyncActors_.count(actorWire) ||
+                inventoryAwaitingActorAck_.count(actorWire)) { ++it; continue; }
+            std::map<Key,InvRecv>::const_iterator known=invRecv_.find(actor);
+            if (known==invRecv_.end() || known->second.dirty) { ++it; continue; }
+            authorized=known->second.ownerId==p.ownerId;
+            if (p.operation==1 || p.operation==2) {
+                if (p.actorRevision && known->second.revision<p.actorRevision) { ++it; continue; }
+                authorized=authorized && p.actorRevision &&
+                           known->second.revision==p.actorRevision;
+            }
+            if (p.operation==1) authorized=authorized && engine::isMerchantInventory(sHand);
+            if (p.operation==2) authorized=authorized && engine::isMerchantInventory(dHand);
+            if (p.operation==3) authorized=authorized && srcOwn &&
+                                                     !engine::isMerchantInventory(sHand);
+            // Catch a HOST native extraction or purchase that happened since the
+            // last periodic publication before checking the client's revision.
+            if (srcOwn) {
+                static InvItemEntry current[INV_SNAPSHOT_ITEMS_MAX]; u32 hash=0; bool truncated=false;
+                engine::captureContainerContents(gw,sHand,current,INV_SNAPSHOT_ITEMS_MAX,&hash,&truncated,true);
+                if (truncated) authorized=false;
+                else engine::observeInventoryRevision(sHand,hash);
+            }
+        } else if (isHostRole() && (engine::isMerchantInventory(sHand) ||
+                   engine::isMerchantInventory(dHand) || ownerClassForHand(sHand)==0)) {
+            // Operation zero cannot be used to bypass shop prices or extraction
+            // revisions by disguising a world-container request as a squad drag.
+            authorized=false;
+        }
+        std::vector<InvItemEntry> actualBag;
+        bool bag = engine::isContainerItemType(p.itemType);
+        // A sender-owned source carries its exact contents at native hand-off.
+        // A receiver-owned source supplies its own actual contents in the verdict.
+        int wallet=-1,moved=0;
+        if (authorized) {
+            if (p.operation==1 || p.operation==2)
+                moved=engine::commitNativeShopTransaction(gw,sHand,dHand,p,&wallet);
+            else if (p.operation==3)
+                moved=engine::commitNativeExtraction(gw,sHand,dHand,p);
+            else moved=(!bag || p.contentsPresent) ? engine::moveItemBetweenContainers(
+                gw,sHand,dHand,p.stringID,p.itemType,p.quantity,true,
+                bag && !srcOwn ? &it->second.contents : 0,
+                bag && srcOwn ? &actualBag : 0) : 0;
+        }
+        if (moved && p.operation==2) engine::noteInventoryRevision(sHand,0);
+        XKey key(std::string(p.stringID),p.itemType);
+        if (moved > 0 && p.operation!=1 && p.operation!=2) {
             if (!srcOwn) {
-                XferLatch& L = xferLatch_[sk][key];
-                L.delta -= applied; L.deadlineMs = now + XFER_GRACE_MS;
-                if (L.delta == 0) xferLatch_[sk].erase(key);
+                XferLatch& l=xferLatch_[sk][key]; l.delta-=moved;
             }
             if (!dstOwn) {
-                XferLatch& L = xferLatch_[dk][key];
-                L.delta += applied; L.deadlineMs = now + XFER_GRACE_MS;
-                if (L.delta == 0) xferLatch_[dk].erase(key);
+                XferLatch& l=xferLatch_[dk][key]; l.delta+=moved;
             }
         }
         if (isGearType(p.itemType)) {
-            wdSuppress_[std::make_pair(sk, key.first)] = now + XFER_GRACE_MS;
-            wdSuppress_[std::make_pair(dk, key.first)] = now + XFER_GRACE_MS;
+            wdSuppress_[std::make_pair(sk,key.first)]=now+10000;
+            wdSuppress_[std::make_pair(dk,key.first)]=now+10000;
         }
-        // Keep the transfer detector blind to the relocation we just made.
-        xferRebase(gw, sk);
-        xferRebase(gw, dk);
-        // Protocol 50: answer. The author cannot know any of this - only the
-        // receiver knows whether its own copy of the source actually held the
-        // item - so state it rather than let a deadline stand in for it.
-        InvXferAckPacket ack; memset(&ack, 0, sizeof(ack));
-        ack.type        = (u8)PKT_INV_XFER_ACK;
-        ack.ownerId     = localId;
-        ack.xferOwnerId = p.ownerId;
-        ack.xferId      = p.xferId;
-        ack.applied     = (u16)((applied < 0) ? 0 : (applied > 65535 ? 65535 : applied));
-        ack.requested   = p.quantity;
-        ack.verdict     = (u8)((applied <= 0) ? XFER_ACK_REJECT
-                             : (applied >= (int)p.quantity) ? XFER_ACK_ACCEPT
-                             : XFER_ACK_PARTIAL);
-        net.queueInvXferAck(ack);
-        char b[240]; _snprintf(b, sizeof(b) - 1,
-            "[xfer] APPLY id=%u from=%u sid='%s' type=%u qty=%u moved=%d fab=%d ack=%u",
-            p.xferId, p.ownerId, p.stringID, p.itemType, (unsigned)p.quantity,
-            moved, fab, (unsigned)ack.verdict);
-        b[sizeof(b) - 1] = '\0'; coop::logLine(b);
+        InvXferAckPacket ack; memset(&ack,0,sizeof(ack));
+        ack.type=(u8)PKT_INV_XFER_ACK;
+        ack.operation=p.operation; ack.wallet=wallet;
+        ack.ownerId=p.operation ? localId : (srcOwn || dstOwn) ? localId : MAX_PLAYERS;
+        ack.xferOwnerId=p.ownerId; ack.xferId=p.xferId;
+        ack.applied=(u16)moved; ack.requested=p.quantity;
+        ack.verdict=(u8)(moved == 0 ? XFER_ACK_REJECT :
+                         moved == p.quantity ? XFER_ACK_ACCEPT : XFER_ACK_PARTIAL);
+        ack.contentsPresent = bag && srcOwn && moved > 0 ? 1 : 0;
+        InboundInvXferAck& result = appliedXfers_[it->first];
+        result.ownerId = ack.ownerId; result.pkt = ack;
+        if (ack.contentsPresent) result.contents.swap(actualBag);
+        if (ack.ownerId == localId) queueXferVerdict(gw, net, p, result);
+        char b[240]; _snprintf(b,sizeof(b)-1,
+            "[xfer] APPLY id=%u from=%u sid='%s' type=%u qty=%u moved=%d ack=%u authority=%d",
+            p.xferId,p.ownerId,p.stringID,p.itemType,(unsigned)p.quantity,moved,
+            (unsigned)ack.verdict,(int)(ack.ownerId == localId));
+        b[sizeof(b)-1]='\0'; coop::logLine(b);
+        pendingXfers_.erase(it++);
     }
 }
 
-void Replicator::applyXferAcks(GameWorld* gw, Inbound& in, u32 localId) {
-    std::deque<InboundInvXferAck> got;
-    in.drainInvXferAcks(got);
-    unsigned long now = nowMs();
-    for (std::deque<InboundInvXferAck>::iterator it = got.begin(); it != got.end(); ++it) {
-        const InvXferAckPacket& a = it->pkt;
-        if (a.xferOwnerId != localId) continue;      // not answering us (relay safety)
-        std::map<u32, XferOut>::iterator o = xferOut_.find(a.xferId);
-        if (o == xferOut_.end()) continue;           // already settled or swept
-        const XferOut& x = o->second;
-        // Back out this intent's latch contribution, and do it for EVERY
-        // verdict - the latch exists only to bridge the window where the
-        // receiver had not answered yet, and the answer has arrived:
-        //   accepted - the receiver's snapshots now carry the move, so holding
-        //              the latch for the rest of the grace only delays
-        //              convergence
-        //   partial  - the units the receiver refused are units its snapshots
-        //              still show where they were, and we want to converge on
-        //              that, not defend our optimistic copy of them
-        //   rejected - the same thing at full size. Dropping the latch is what
-        //              lets applyInventories put our local copy back the way
-        //              the owner sees it; that is the rollback, through the
-        //              reconcile path rather than a second mutation that could
-        //              itself dupe.
-        if (x.srcPeer) releaseXferLatch(x.src, x.key, +x.qty);
-        if (x.dstPeer) releaseXferLatch(x.dst, x.key, -x.qty);
-        const char* vn = (a.verdict == XFER_ACK_ACCEPT)  ? "accept"
-                       : (a.verdict == XFER_ACK_PARTIAL) ? "partial" : "reject";
-        char b[224]; _snprintf(b, sizeof(b) - 1,
-            "[xfer] ACK id=%u from=%u verdict=%s applied=%u/%u waitedMs=%lu sid='%s'",
-            a.xferId, a.ownerId, vn, (unsigned)a.applied, (unsigned)a.requested,
-            now - x.sentMs, x.key.first.c_str());
-        b[sizeof(b) - 1] = '\0'; coop::logLine(b);
-        xferOut_.erase(o);
-        (void)gw;
+void Replicator::resyncInventoryPeer(GameWorld* gw,NetLink& net,u32 peer) {
+    (void)gw; (void)net;
+    if (isHostRole() && peer>0 && peer<MAX_PLAYERS) inventoryResyncPeers_.insert(peer);
+}
+
+void Replicator::retireInventoryPeer(GameWorld* gw,u32 owner) {
+    (void)gw;
+    // Core retires packet revisions and transfer journals after this callback.
+    // Retire the corresponding engine admission too, before invRecv_ disappears:
+    // a new writer may restart at revision 1, and old local stock is not a quote.
+    for (std::map<Key,InvRecv>::const_iterator it=invRecv_.begin();it!=invRecv_.end();++it) {
+        if (it->second.ownerId!=owner) continue;
+        const Key& k=it->first;
+        unsigned int hand[5]={k.t,k.c,k.cs,k.i,k.s};
+        engine::retireInventoryRevision(hand);
     }
-    // Sweep intents nobody answered. The latches themselves already expire on
-    // XFER_GRACE_MS; this only stops the pending map growing over a session and
-    // records that the channel went unanswered, which is the signal that the
-    // peer is an older build (or that the "reliable" channel was not).
-    const unsigned long XFER_ACK_WAIT_MS = 15000;    // > XFER_GRACE_MS
-    for (std::map<u32, XferOut>::iterator i = xferOut_.begin(); i != xferOut_.end(); ) {
-        if (now - i->second.sentMs < XFER_ACK_WAIT_MS) { ++i; continue; }
-        char b[176]; _snprintf(b, sizeof(b) - 1,
-            "[xfer] ACK-MISSING id=%u sid='%s' qty=%d (fell back to the wall clock)",
-            i->first, i->second.key.first.c_str(), i->second.qty);
-        b[sizeof(b) - 1] = '\0'; coop::logLine(b);
-        xferOut_.erase(i++);
+    for (std::map<u32,XferOut>::iterator it=xferOut_.begin();it!=xferOut_.end();++it) {
+        XferOut& pending=it->second;
+        if (pending.peerId!=owner && pending.peerId!=MAX_PLAYERS &&
+            !(owner==0 && !isHostRole())) continue;
+        pending.retired=true;
+        coop::logLine("[xfer] RETIRE awaiting complete host actor resnapshot; native grant reserved");
+    }
+}
+
+void Replicator::applyXferAcks(GameWorld* gw, u32 localId) {
+    if (receivedXferAcks_.empty() && xferOut_.empty()) return;
+    std::deque<InboundInvXferAck> got; got.swap(receivedXferAcks_);
+    for (std::deque<InboundInvXferAck>::iterator it=got.begin();it!=got.end();++it) {
+        const InvXferAckPacket& a=it->pkt;
+        if (a.xferOwnerId != localId) continue;
+        if (a.operation==INV_OP_WORLD_PICKUP) {
+            std::map<TransferId,WorldPickup>::iterator pending=worldPickups_.find(
+                inventory_transaction::operationId(a.xferOwnerId,a.xferId,a.worldToken,a.worldLoadId));
+            if (!isHostRole() && a.ownerId==0 && nativeValueValid(a) &&
+                pending!=worldPickups_.end() && !pending->second.verdict &&
+                inventory_transaction::worldPickupAckMatches(pending->second.request,a)) {
+                pending->second.verdict=true;pending->second.rejected=a.applied==0;
+                pending->second.checkpoint=a.worldCheckpoint;
+                pending->second.sourceEpoch=a.worldEpoch;pending->second.sourceDigest=a.worldDigest;
+                traceEnvironmentPickupStage(pending->second.request,a.applied?"accepted_verdict_received":"rejected_verdict_received",
+                    a.worldCheckpoint,pending->second.actor);
+            }
+            continue;
+        }
+        std::map<u32,XferOut>::iterator o=xferOut_.find(a.xferId);
+        if (o==xferOut_.end() || o->second.answered) continue;
+        XferOut& x=o->second;
+        if (x.peerId == MAX_PLAYERS) {
+            // A trade can precede the peer's first periodic inventory publication.
+            // Its authority snapshot is ingested atomically with the verdict.
+            std::map<Key,InvRecv>::const_iterator authority =
+                invRecv_.find(x.srcPeer ? x.src : x.dst);
+            if (authority != invRecv_.end()) x.peerId = authority->second.ownerId;
+        }
+        if (a.ownerId != x.peerId) continue;
+        if (x.retired) continue;
+        if (a.operation!=x.operation || a.requested!=x.qty) continue;
+        x.answered=true;
+        x.appliedQty = a.applied < x.qty ? a.applied : x.qty;
+        x.rollbackQty=(x.operation==1 || x.operation==2) ? 0 : x.qty-x.appliedQty;
+        if (a.applied && a.contentsPresent && x.bagItem) {
+            x.canonicalBag.swap(it->contents);
+            x.hasCanonicalBag = true;
+        }
+        char b[200]; _snprintf(b,sizeof(b)-1,
+            "[xfer] ACK id=%u from=%u applied=%u/%d rollback=%d sid='%s'",
+            a.xferId,a.ownerId,(unsigned)a.applied,x.qty,x.rollbackQty,x.key.first.c_str());
+        b[sizeof(b)-1]='\0'; coop::logLine(b);
+    }
+    for (std::map<u32,XferOut>::iterator it=xferOut_.begin();it!=xferOut_.end();) {
+        XferOut& x=it->second;
+        if (x.retired || !x.answered) { ++it; continue; }
+        if (x.operation==1 || x.operation==2) {
+            // There was no optimistic commerce mutation on JOIN. HOST endpoint
+            // snapshots, not a second item grant or wallet delta, commit it.
+            xferOut_.erase(it++); continue;
+        }
+        unsigned int source[5],destination[5];
+        if ((resolveInvLocalHand(x.src,source) && wdPendingDrop(keyForInvLocalHand(source))) ||
+            (resolveInvLocalHand(x.dst,destination) && wdPendingDrop(keyForInvLocalHand(destination)))) {
+            ++it; continue;
+        }
+        if (x.hasCanonicalBag) {
+            if (!engine::applyTransferredBagContents(gw, x.bagItem, x.canonicalBag)) { ++it; continue; }
+            x.hasCanonicalBag = false;
+        }
+        if (x.rollbackQty > 0) {
+            unsigned int src[5],dst[5];
+            if (!resolveInvLocalHand(x.src,src) || !resolveInvLocalHand(x.dst,dst)) { ++it; continue; }
+            int undone=engine::moveItemBetweenContainers(gw,dst,src,x.key.first.c_str(),
+                x.key.second,x.rollbackQty,true,0,0,x.bagItem,false);
+            if (undone > 0) {
+                if (x.srcPeer) releaseXferLatch(x.src,x.key,+undone);
+                if (x.dstPeer) releaseXferLatch(x.dst,x.key,-undone);
+                x.rollbackQty-=undone;
+            }
+            if (x.rollbackQty > 0) { ++it; continue; }
+        }
+        // The owner's canonical snapshot was ingested with this verdict. Release only
+        // this intent; another pending move on the same endpoint keeps its own latch.
+        if (x.srcPeer) {
+            releaseXferLatch(x.src, x.key, +x.appliedQty);
+            std::map<Key, InvRecv>::iterator r = invRecv_.find(x.src);
+            if (r != invRecv_.end()) r->second.dirty = true;
+        }
+        if (x.dstPeer) {
+            releaseXferLatch(x.dst, x.key, -x.appliedQty);
+            std::map<Key, InvRecv>::iterator r = invRecv_.find(x.dst);
+            if (r != invRecv_.end()) r->second.dirty = true;
+        }
+        engine::finishItemTransfer(x.verdictToken);
+        xferOut_.erase(it++);
     }
 }
 
@@ -2170,8 +3582,8 @@ void Replicator::applyXferAcks(GameWorld* gw, Inbound& in, u32 localId) {
 // detectAndPublishTransfers added, so a lone intent lands the latch back on
 // zero and it is erased; a second, still-unanswered intent on the same
 // container and item leaves its own contribution behind to be cleared by its
-// own verdict. The deadline is deliberately untouched: it belongs to whatever
-// is left, not to what we just removed.
+// own verdict. Only an authenticated verdict or a complete reconnect actor
+// checkpoint discharges an unresolved native reservation; elapsed time cannot.
 void Replicator::releaseXferLatch(const Key& k, const XKey& key, int delta) {
     std::map<Key, std::map<XKey, XferLatch> >::iterator lt = xferLatch_.find(k);
     if (lt == xferLatch_.end()) return;

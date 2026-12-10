@@ -36,6 +36,15 @@
 namespace coop {
 
 // ---- Shared helpers (ScenarioSupport.cpp; docs at the definitions) ----------
+// The reported Hub-bar table by its complete native registry membership,
+// exact template/pose and persistent room UID, never an old save's hand hash.
+bool readReportedEnvironmentTable(GameWorld*,unsigned int nativeHand[5],
+    RootObject**,float position[3],const char** reason);
+// Streamed Squin18,35: deterministic real persistent merchant-room/furnishing
+// descriptors from the complete loaded registry, never the saved Hub fixture.
+bool readStreamedSquinEnvironmentTarget(const ScenarioContext&,unsigned int room[5],
+    unsigned int furnishing[5],RootObject**,float position[3],const char** reason);
+
 
 // One "SCENARIO <kind> hand=i,s,t,c,cs pos=x,y,z" line for character 'c'.
 bool logScenarioLine(const char* kind, Character* c);
@@ -80,6 +89,10 @@ Scenario* makeWorldItemScenario(const std::string& name); // ScenarioWorldItems.
 Scenario* makeCharStateScenario(const std::string& name); // ScenarioCharState.cpp
 Scenario* makeProbeScenario(const std::string& name);     // ScenarioProbes.cpp
 Scenario* makeBuildingScenario(const std::string& name);  // ScenarioBuildings.cpp
+Scenario* makeProceduralScenario(const std::string& name); // ScenarioProcedural.cpp
+Scenario* makeEnvironmentItemsScenario(const std::string& name); // ScenarioEnvironmentItems.cpp
+Scenario* makeEnvironmentItemPickupObserver(); // ScenarioEnvironmentItems.cpp
+Scenario* makeEnvironmentVisitScenario(const std::string& name); // ScenarioEnvironmentVisit.cpp
 Scenario* makeSessionScenario(const std::string& name);   // ScenarioSession.cpp
 
 } // namespace coop

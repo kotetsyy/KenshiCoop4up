@@ -16,6 +16,7 @@
 #define KENSHICOOP_INTERP_H
 
 #include "../../netproto/Wire.h"
+#include "../core/SourceCapture.h"
 
 namespace coop {
 
@@ -60,7 +61,16 @@ public:
     // time; the positive gap (arrivalMs - nowMs) is the packet's queueing lag,
     // tracked peak-hold so renderDelay still covers path jitter even though the
     // interval stats no longer contain it.
-    void push(const EntityState& e, unsigned long nowMs, unsigned long arrivalMs = 0);
+    // Source chronology is checked before mapped time, including clock rebases.
+    // True only when this full sample becomes latest; bind its author then.
+    bool push(const EntityState& e, const SourceCapture& source,
+              unsigned long nowMs, unsigned long arrivalMs = 0);
+    const SourceCapture& source() const { return source_; }
+
+    // Commit a successful native placement without inventing a full snapshot.
+    // Clears history at or below this inclusive source floor. Older/unrelated
+    // sources and an already-empty equal floor are unchanged and return false.
+    bool commitPosition(const SourceCapture& source);
 
     // Produce the render-time pose at 'nowMs' into 'out' (identity + locomotion
     // copied from the latest snapshot, transform interpolated). Returns false if
@@ -75,12 +85,13 @@ public:
     // from the newest ring entry) plus a velocity estimate (units/sec) from the two
     // newest snapshots. The walk-drive aims a lead point = newest + vel*lead so the
     // engine keeps a continuous gait instead of stopping at a delayed target.
-    // Returns false if there is no usable data. vx/vy/vz may be null.
-    bool latest(EntityState* out, float* vx, float* vy, float* vz) const;
+    // Source jumps beyond cfg.snapDistSq have zero velocity, just as sample()
+    // refuses to extrapolate them. Returns false if unusable; vx/vy/vz may be null.
+    bool latest(const InterpConfig& cfg, EntityState* out, float* vx, float* vy, float* vz) const;
 
     // Sender-stamped duration of the newest ring segment (ms; 0 = fewer than
-    // two snapshots). This is the stream's CURRENT per-entity cadence: ~50 ms
-    // on the 20 Hz near tier, ~500+ ms on the round-robin mid tier. The
+    // two snapshots). Actual spacing follows fresh captures, not the nominal
+    // 100 Hz sender: frame cadence and mid-band selection gaps still apply. The
     // walk-drive scales its lead point and the walk/rest debounce by it so a
     // sparsely-sampled NPC keeps a continuous gait instead of reaching the
     // lead point and idling until the next sample (Phase 2 mid-band tier).
@@ -89,6 +100,9 @@ public:
         unsigned long dt = at(count_ - 1).t - at(count_ - 2).t;
         return dt;
     }
+    // Largest capture gap still retained in the ring. Sparse mid-band bursts
+    // contain 10 ms segments but return only once per rotation.
+    unsigned long maxSegMs() const { return maxIntervalMs_; }
 
     // LOCAL arrival time of the newest snapshot (0 = nothing received yet). The
     // ring times above are the SENDER's clock; this is the only thing that says
@@ -100,9 +114,12 @@ public:
 
     bool empty() const { return count_ == 0; }
 
-    // Drop the ring so the next push is a fresh rest pose (carry drop: old
-    // walk samples must not smear from the new ground point).
+    // Drop pose history, retaining source chronology so delayed captures cannot
+    // reseed it (carry drop: old walk samples must not smear from the new point).
     void clear();
+
+    // Authenticated owner/world/incarnation retirement also drops chronology.
+    void retireSource();
 
     // Ring fill (0..CAP). A young ring (< CAP) means this entity was (re-)
     // acquired within the last ~16 samples - its first reconciliation snap
@@ -124,11 +141,13 @@ private:
     int           count_;
     int           head_;             // index of the next write slot
     unsigned long lastArrival_;
+    unsigned long maxIntervalMs_;    // cached maximum retained capture gap
     float         avgIntervalMs_;
     float         jitterMs_;
     float         lagMs_;            // peak-decayed queueing lag (arrival - ring time)
     EntityState   last_;             // most recent full state (identity/locomotion)
     bool          haveLast_;
+    SourceCapture source_;           // newest accepted full capture or position floor
     int           lastMode_;         // SampleMode of the last sample() call
     unsigned long lastDelay_;        // renderDelay used by the last sample() call
 };

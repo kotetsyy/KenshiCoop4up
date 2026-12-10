@@ -24,20 +24,50 @@
 #include <vector>
 #include "Interp.h"
 #include "../../netproto/Wire.h"
+#include "../../netproto/EnvironmentItems.h"
 #include "../core/Inbound.h"
 #include "../net/NetLink.h"
 #include "SyncContext.h" // Phase 6: per-tick channel call environment
 #include "SyncTuning.h"  // Phase 6d: owned per-channel send-cadence tunables
+#include "SpeedAdmission.h"
+#include "NpcCensusLedger.h"
+#include "../core/InventorySnapshotRevision.h"
+#include "../core/InventoryTransactionRules.h"
+#include "../game/EngineEnvironmentItems.h"
 
 class GameWorld;
 class Character;
 class RootObject;
+class Item;
 
 namespace coop {
+namespace engine { struct ItemDropEdge; struct ScenarioItemWitness; }
+class ProceduralWorldSync;
+class EnvironmentItemsSync;
 
 class Replicator {
 public:
     Replicator();
+    bool queryScenarioItemWitness(GameWorld*,unsigned int channel,const char* sid,
+                                  unsigned int type,const unsigned int sourceHand[5],
+                                  engine::ScenarioItemWitness* out) const;
+    // Native witness: round-tripped root; JOIN also proves the complete applied HOST contents.
+    bool queryScenarioInventoryRoot(GameWorld* gw,const unsigned int local[5],unsigned int canonical[5]) const;
+#ifdef KENSHICOOP_HARNESS
+    // Current authenticated inventory identity only, not stock checkpoint readiness.
+    // Caller must separately admit the live world/load; never reads or opens stock.
+    bool queryScenarioBodyBinding(GameWorld* gw,const unsigned int local[5],unsigned int canonical[5]) const;
+    // Read-only retained HOST operation + fresh native source/actor conservation;
+    // returns the genuine admitted request, never READY or a catalogue forecast.
+    bool queryScenarioEnvironmentHostNativePickup(GameWorld*,const InvXferPacket& expected,
+        const unsigned int oldChildHand[5],InvXferPacket& admitted) const;
+    // Harness-only scalar snapshot; Plugin admits the exact live world/load.
+    bool queryScenarioSpeedConsensus(float* consensus,bool* paused) const {
+        if (!consensus || !paused) return false;
+        *consensus=speedEffMult_;*paused=speedEffPaused_;
+        return true;
+    }
+#endif
 
     // Stage 1/2 stream only the squad leader; later stages stream the whole squad.
     void setLeaderOnly(bool v) { leaderOnly_ = v; }
@@ -97,6 +127,13 @@ public:
         Key k; k.t = h[0]; k.c = h[1]; k.cs = h[2]; k.i = h[3]; k.s = h[4];
         if (allSquad_.find(k) == allSquad_.end()) return 0;
         return (ownHands_.find(k) != ownHands_.end()) ? 1 : 2;
+    }
+
+    bool ownsInventoryLocalHand(const unsigned int h[5]) const {
+        Key k = keyForInvLocalHand(h);
+        return ownedContainers_.count(k) != 0 || ownHands_.count(k) != 0 ||
+               censusContainers_.count(k) != 0 ||
+               (isHostRole() && ownerClassForHand(h) == 0);
     }
 
     // Scenario support (assault_mint): the hand of the MINTED proxy nearest the
@@ -201,7 +238,7 @@ public:
     void clearOwnedContainers() { ownedContainers_.clear(); }
 
     // BEFORE engine: drain received entities into their interpolation buffers.
-    void ingest(Inbound& in);
+    void ingest(GameWorld* gw, Inbound& in);
 
     // BEFORE engine: drain received container-contents snapshots (Phase 4a) into the
     // per-container latest-snapshot cache (marks them dirty for applyInventories).
@@ -210,7 +247,7 @@ public:
     // BEFORE engine (join side): drain reliable transition events and latch them
     // onto the matching tracked body (death = held down permanently; revive clears).
     // gw is needed by the EVT_RECRUIT re-key (restoring a suppressed local body).
-    void applyEvents(GameWorld* gw, Inbound& in);
+    void applyEvents(GameWorld* gw, Inbound& in, u32 ownerId);
 
     // BEFORE engine: capture the locally-owned squad and publish it (host side).
     // Also detects per-entity bodyState transitions (KO/death/revive) and queues the
@@ -221,6 +258,10 @@ public:
     // reliable snapshot when the content fingerprint changed (or a periodic safety
     // resend elapsed). No-op when no owned container is registered / resolves.
     void publishInventories(GameWorld* gw, NetLink& net, u32 ownerId);
+
+    // BEFORE engine: finish transfer commits once their native inventory settles,
+    // independently of ordinary inventory sync.
+    void publishDeferredInventoryCommits(GameWorld* gw, NetLink& net, u8 localOwnerId);
 
     // BEFORE engine (BOTH clients since the W1 bidir fix): scan the interest sphere for
     // free ground items WE author (peer proxies are filtered by the echo guard), assign/
@@ -253,29 +294,12 @@ public:
     // handle per sid so the conservation channel can re-home the exact object on pickup.
     void detectAndPublishWeaponDrops(GameWorld* gw, NetLink& net, u32 ownerId);
 
-    // AFTER engine (Phase W2): drain received DROP intents and relocate THIS client's own
-    // copy of the weapon to the ground (Inventory::dropItem, no fabrication). Idempotent by
-    // (ownerId,dropId); never acts on a character we own (we already dropped it locally).
-    // Runs BEFORE applyInventories so the relocation beats the debounced removal reconcile.
-    // Tracks the relocated Item* so a later pickup can re-home that exact object.
-    void applyWeaponDrops(GameWorld* gw, Inbound& in);
+    // AFTER engine, BEFORE inventory reconciliation: consume reliable native
+    // DROP/PICKUP in arrival order, relocating only exact existing objects.
+    void applyGroundGear(GameWorld* gw, Inbound& in);
 
-    // AFTER engine (Phase W3): drain received PICKUP intents and re-home THIS client's tracked
-    // ground copy of the weapon back into the picking character's bag (no fabrication, no
-    // spatial re-query - uses the remembered Item* handle). Idempotent by (ownerId,pickupId);
-    // never acts on a character we own (we already picked it up locally). Runs BEFORE
-    // applyInventories so the re-home beats the inventory reconcile.
-    void applyWeaponPickups(GameWorld* gw, Inbound& in);
-
-    // BEFORE engine, every tick (Phase W3 convergence): keep groundedWeapons_ honest.
-    // Nothing used to prune it, so a cached ground Item* survived the object's despawn and
-    // a later re-home handed a dead pointer to the engine. Two jobs:
-    //   1) PRUNE tracks whose object no longer resolves as a free ground item. Nothing is
-    //      left on the ground, so there is nothing to duplicate.
-    //   2) RETRY a re-home that failed (bag refused the object) and, once past
-    //      WD_REHOME_MAX_MS, resolve the split - but ONLY after reading the item in the
-    //      target container, so the ground copy is destroyed strictly as a duplicate and
-    //      never as the last instance.
+    // Retry unresolved exact physical pickups. Unloading is not destruction;
+    // a refused destination never authorizes timeout deletion or fabrication.
     void reconcileGroundGear(GameWorld* gw);
 
     // BEFORE engine, after publishInventories (protocol 37, BOTH clients): detect a
@@ -297,15 +321,11 @@ public:
     // fabricate-into-dst if our src copy is missing). Idempotent by
     // (ownerId, xferId); skips intents we authored. Runs BEFORE applyInventories
     // so the relocation beats the reconcile.
-    void applyTransfers(GameWorld* gw, Inbound& in, NetLink& net, u32 localId);
+    void applyTransfers(GameWorld* gw, Inbound& in, NetLink& net, u32 localId,bool legacy);
 
-    // AFTER applyTransfers (protocol 50): drain verdicts for intents WE authored
-    // and settle them on the receiver's word instead of on a deadline. Accept
-    // clears our latches now; reject clears them too, which is what lets the
-    // owner's next snapshot reconcile our optimistic local move away. Unanswered
-    // intents are swept on the old wall clock, so a peer that never replies
-    // behaves exactly as before.
-    void applyXferAcks(GameWorld* gw, Inbound& in, u32 localId);
+    // AFTER applyTransfers: settle verdicts ingested atomically with their preceding
+    // canonical snapshots. Return rejected units before unpinning the inventories.
+    void applyXferAcks(GameWorld* gw, u32 localId);
 
     // BEFORE engine, after publishOwned (phase 2 vitals sync): stream each OWNED
     // player-squad member's medical model (blood, bleed, limb flesh/bandaging,
@@ -398,7 +418,7 @@ public:
     void publishSquadMoves(GameWorld* gw, NetLink& net, u32 ownerId);
     void announceSquadClaim(NetLink& net, u32 ownerId,
                             const unsigned int wire[][5],
-                            const unsigned int local[][5], unsigned n);
+                            const unsigned int local[][5], unsigned n, unsigned playerCount);
 
     // Display nick for a network player (HELLO/WELCOME). Applied onto the
     // first claimed / owned squad body so F2 nicks show on nametags.
@@ -575,6 +595,7 @@ public:
 
     // Runtime-fixture sync master enable (KENSHICOOP_FIXTURE_SYNC).
     void setFixtureSync(bool v) { fixtureSync_ = v; }
+    void setProceduralWorld(ProceduralWorldSync* world) { proceduralWorld_=world; }
 
     // Phase 6c: drive the change-gated SAMPLED channels (faction, doors, placed
     // buildings, placed-building doors, production, research) from one
@@ -609,6 +630,19 @@ public:
     // baseline is not traffic. Edge-only caches (weaponCensus_, hostBody_)
     // are deliberately untouched: re-seeding would author phantom edges.
     void onPeerConnected(NetLink& net, u32 ownerId);
+    void onPeerDisconnected(GameWorld*,u32 ownerId);
+    void retireInventoryPeer(GameWorld*,u32 ownerId);
+    void resyncInventoryPeer(GameWorld*,NetLink&,u32 ownerId);
+    bool encodeEnvironmentActor(const unsigned int local[5],u32* owner,unsigned int wire[5]) const;
+    bool resolveEnvironmentActor(u32 owner,const unsigned int wire[5],unsigned int local[5]) const;
+    void setEnvironmentActorScope(GameWorld*,u64 world,u32 load,bool host,bool live);
+    void beginEnvironmentActorBindings();
+    bool resolveEnvironmentActorAnchor(const EnvironmentAnchor&,unsigned int localHand[5]);
+    bool queryClaimedActor(const unsigned int local[5],u32* owner,unsigned int canonical[5]) const;
+    void bindEnvironmentPickups(EnvironmentItemsSync*);
+    // Narrow ENV dependency; does not publish ordinary inventory/transfer channels.
+    void updateEnvironmentPickups(GameWorld*,NetLink&,bool ordinaryInventorySync);
+    void publishInventoryCheckpointAcks(NetLink&,u32 owner);
 
     // AFTER publishOwned (protocol 20, HOST only - the world-detection
     // authority): for every DRIVEN copy currently in stealth mode, read its
@@ -648,6 +682,14 @@ public:
     // enforcement; when speedSync is off the channel degrades to offset logging
     // (no lever to compose with).
     void syncTime(GameWorld* gw, Inbound& in, NetLink& net, u32 ownerId, bool isHost);
+    // Join-load barrier: pause the host simulation without changing
+    // the voted multiplier or the speed sent to the join. A join reports the
+    // LOAD_GO id in its clock packet only after the new world is live.
+    void setBootstrapHold(bool hold) { bootstrapHold_ = hold; }
+    void setReadyLoadId(u32 id) { readyLoadIdOut_ = id; }
+    u32 peerReadyLoadId(u32 ownerId) const {
+        return ownerId < MAX_PLAYERS ? peerReadyLoadIds_[ownerId] : 0;
+    }
 
     // Game-clock sync master enable (KENSHICOOP_TIME_SYNC).
     void setTimeSync(bool v) { timeSync_ = v; }
@@ -796,12 +838,15 @@ public:
 
     // Stage 2 smoothness oracle: emit a "SCENARIO SMOOTH ..." summary describing
     // how often the driven body moved per frame while its source was in motion.
-    // Per-frame interpolation keeps zeroFrac low; raw 20 Hz stepping makes it high.
+    // Per-frame interpolation avoids the gaps from raw snapshot stepping.
     void logSmoothSummary();
 
 private:
     struct Key {
         u32 t, c, cs, i, s;
+        bool operator==(const Key& o) const {
+            return t == o.t && c == o.c && cs == o.cs && i == o.i && s == o.s;
+        }
         bool operator<(const Key& o) const {
             if (t != o.t) return t < o.t;
             if (c != o.c) return c < o.c;
@@ -828,13 +873,17 @@ private:
         unsigned int walkStallF;     // consecutive frames the ordered body advanced ~nothing
         bool         suppressed;     // NPC pulled off the local AI update list
         unsigned long lastSeenMs;    // last ingest for this hand (stale-entry pruning)
+        u32          streamOwner;     // authenticated sender of the latest actor stream
         // Stage 5 rest-pose reproduction.
         u16          issuedTask;     // task we last committed (TASK_NONE = none)
+        Key          issuedPoseSubject; // full subject of the committed pose, not task alone
+        u32          issuedPoseOwner; // subject hands are scoped to accepted stream author
         bool         taskApplied;    // a fixture-resolved pose is currently held
         bool         taskBad;        // task not reproducible here (fixture missing/drift)
         unsigned long taskTick;      // when the task was issued (drift grace timer)
         unsigned int taskRetries;    // far-fixture (r=3) attempts (interp-lag retry)
         bool         fixtureXlateLogged; // one [pose] fixture-xlate line per body
+        unsigned long poseObserveTick;
         unsigned long taskNoneTick;  // first tick of the current sustained host->NONE
                                      //   streak (0 = not in one); after TASK_CLEAR_MS
                                      //   of continuous NONE the held pose is released
@@ -889,6 +938,10 @@ private:
         unsigned long carryNoSeeTick; // first tick a locally-carrying copy's stream
                                       //   stopped reporting TASK_CARRY_BODY (the
                                       //   debounced host-side-drop detector)
+        // A reliable DROP supersedes delayed carry samples for this exact body.
+        // Only a later reliable PICKUP can start that carry lifecycle again.
+        u32 carryReleaseOwner;
+        unsigned int carryReleasedBody[5];
         // Furniture occupancy sync (protocol 19):
         unsigned long furnHealTick;   // last self-heal enter attempt (throttle)
         unsigned long furnNoSeeTick;  // first tick a locally-occupying copy's stream
@@ -954,16 +1007,16 @@ private:
                                      //   edge-detect against this (a cooldown-exempt combat
                                      //   snap keyed on the level fired 67x at drift 0.0).
         // Last tick this body's stream cadence classified MID-tier. A body
-        // that just handed off mid -> near (raid walking into the 20 Hz
+        // that just handed off mid -> near (raid walking into the full-rate
         // bubble) may owe one large reconciliation snap for divergence
         // accrued under sparse mid coverage - classed to the mid ledger
         // (like young-ring coverage snaps), not steady-state near tracking.
         unsigned long midSeenMs;
         Driven() : fresh(false), haveActual(false), lx(0), ly(0), lz(0), parked(false),
                    haveDest(false), dx(0), dy(0), dz(0), walkHalted(false), walkStallF(0),
-                   suppressed(false), lastSeenMs(0),
-                   issuedTask(TASK_NONE), taskApplied(false), taskBad(false),
-                   taskTick(0), taskRetries(0), fixtureXlateLogged(false),
+                   suppressed(false), lastSeenMs(0), streamOwner(OWNER_ID_ALL),
+                   issuedTask(TASK_NONE), issuedPoseOwner(OWNER_ID_ALL), taskApplied(false), taskBad(false),
+                   taskTick(0), taskRetries(0), fixtureXlateLogged(false), poseObserveTick(0),
                    taskNoneTick(0), detached(false), downApplied(false),
                    visFollowMs(0),
                    koLatched(false), deathLatched(false), carriedDown(false),
@@ -973,7 +1026,7 @@ private:
                    combatOverTick(0), npcSnapTick(0), hadCarry(false),
                    goalsCleared(false),
                    trusted(false), agreeStreak(0),
-                   carryHealTick(0), carryNoSeeTick(0),
+                   carryHealTick(0), carryNoSeeTick(0), carryReleaseOwner(OWNER_ID_ALL),
                    furnHealTick(0), furnNoSeeTick(0), furnPeerTick(0),
                    haveChainOwner(false), chainHealTick(0),
                    sneakTick(0), proneTick(0), crawlDrive(false),
@@ -984,6 +1037,9 @@ private:
                    prevInterpMode(-1), midSeenMs(0) {
             chainOwner[0] = chainOwner[1] = chainOwner[2] = chainOwner[3] = chainOwner[4] = 0;
             lastCarried[0] = lastCarried[1] = lastCarried[2] = lastCarried[3] = lastCarried[4] = 0;
+            memset(carryReleasedBody, 0, sizeof(carryReleasedBody));
+            issuedPoseSubject.t = issuedPoseSubject.c = issuedPoseSubject.cs =
+                issuedPoseSubject.i = issuedPoseSubject.s = 0;
         }
     };
 
@@ -994,7 +1050,7 @@ private:
     // isSquad: player-squad members are NEVER town-AI-detached (the detach
     // re-containers the body OUT of its squad tab - a new hand - which breaks
     // every hand-keyed protocol on a squad member; observed on bed_pose).
-    void applyRest(Character* c, Driven& d, const EntityState& out,
+    void applyRest(GameWorld* gw, Character* c, Driven& d, const EntityState& out,
                    bool haveActual, float ax, float ay, float az, unsigned long now,
                    bool isSquad);
 
@@ -1011,6 +1067,15 @@ private:
     void ageOutStaleTargets(unsigned long now);
 
     std::map<Key, Driven> targets_;
+    // Drain consumers refresh admitted domains from the ingress snapshot;
+    // neither an old local deque nor a cached row may revive a retired source.
+    SourceCapture actorSources_[MAX_PLAYERS];
+    void refreshActorSources(Inbound& in);
+    bool currentActorSource(const SourceCapture& source) const;
+    void retireActorSource(u32 owner, bool all);
+    bool actorPositionSource(GameWorld* gw, const Key& k,
+                             const SourceCapture& source, float x, float z) const;
+    bool commitActorPosition(const Key& k, const SourceCapture& source);
     // Host side: last bodyState we published per owned entity (+ when it was last
     // captured, so long-gone entities age out), so we can emit a reliable event on
     // the rising/falling edge (KO/death/revive) exactly once.
@@ -1090,6 +1155,32 @@ private:
     // (r=1 forever - the fight only renders on the attacker's client).
     // Refilled every drive tick; pruned alongside drivenSeen_.
     std::map<Character*, Key> canonicalOf_;
+    struct EnvironmentActorBinding {
+        EnvironmentAnchor anchor;
+        Key local;
+        u32 epoch;
+        bool ambiguous;
+    };
+    std::map<Key,EnvironmentActorBinding> environmentActorBindings_;
+    struct EnvironmentPickupActorBinding {
+        EnvironmentAnchor anchor;
+        Key local;
+        unsigned generation;
+    };
+    std::map<Key,EnvironmentPickupActorBinding> environmentPickupActorBindings_;
+    struct EnvironmentActorCheckpointImage {
+        u32 revision;
+        unsigned generation;
+        std::vector<InvItemEntry> items;
+        inventory_transaction::EnvironmentCheckpointPrecedence precedence;
+        EnvironmentActorCheckpointImage():revision(0),generation(0) {}
+    };
+    std::map<Key,EnvironmentActorCheckpointImage> environmentActorCheckpointImages_;
+    u32 environmentActorEpoch_;
+    GameWorld* environmentActorWorld_;
+    u64 environmentActorWorldToken_;
+    u32 environmentActorLoad_;
+    bool environmentActorHost_;
     // Last LOCAL hand reported for each wire key, so the [rekey] translation
     // line is emitted on change rather than every drive tick.
     std::map<Key, Key>        rekeyLogged_;
@@ -1118,6 +1209,7 @@ private:
     float                     peerCam_[3];    // host: latest peer camera center
     unsigned long             peerCamMs_;     // host: its arrival time (0 = none)
     std::set<Key>             censusHands_;   // join: latest existence set
+    NpcCensusLedger<InboundNpcCensus> npcCensusLedger_;
     // Whose claim censusHands_ is. Under presence authority a census only
     // speaks for the cells its sender owns, so enforcement has to know who
     // sent it. Defaults to the host, which is who it always was.
@@ -1143,11 +1235,10 @@ private:
     // authors - the host half of the tie-break. Pairs with cellYields_, which
     // counts the join half.
     unsigned long             hostDriveRefusals_;
-    // How long a peer sample keeps a hand "theirs" for the echo guard. Two net
-    // ticks (50 ms each) plus slack: long enough that a single dropped snapshot
-    // does not hand the body back and forth, short enough that a real handover
-    // - the peer walking out of the cell and falling silent - completes within
-    // a beat instead of leaving the body unwritten.
+    // How long a peer sample keeps a hand "theirs" for the echo guard.
+    // This grace period is independent of the snapshot send interval: packet
+    // loss must not hand the body back and forth, while a peer that falls
+    // silent must eventually release authorship.
     enum { PEER_STREAM_FRESH_MS = 1000 };
     // Phase 0.5 census diagnostics (2026-08-02 field report: "join sees local
     // NPCs the host does not, worsening over long travel"). Four mechanisms in
@@ -1164,10 +1255,9 @@ private:
     unsigned long             proxyDriftLogMs_;  // join: last [proxy] drift sample sweep
     // Phase 2 mid-band streaming tier (HOST): census-walk NPCs OUTSIDE the
     // ~200/260 u stream bubble, nearest-first, refreshed at the 1 Hz census
-    // cadence. publishOwned round-robins a small slice of them through the
-    // entity batch every frame (quota sized so each NPC hits the 20 Hz wire
-    // at ~MID_HZ aggregate) - between census beats a far NPC keeps receiving
-    // real positions instead of freezing under divergent local AI (the
+    // cadence. publishOwned round-robins a small slice every 50 ms, independently
+    // of the full-rate snapshot sender. Between census beats a far NPC keeps
+    // receiving real positions instead of freezing under divergent local AI (the
     // "zombie NPC" report). Keys only (no Character*): each publish resolves
     // the hand fresh, so a despawn between census walks degrades to a skip.
     struct MidBandEntry {
@@ -1175,10 +1265,11 @@ private:
         bool operator<(const MidBandEntry& o) const { return dist < o.dist; }
     };
     std::vector<MidBandEntry> midBand_;
+    // Current mid-band actors that have emitted a real pose. Keep native NONE
+    // on the same quota stream until band exit; bounded by MID_BAND_MAX.
+    std::set<Key>              midPoseActors_;
     unsigned int              midCursor_;  // start of the CURRENT slice
-    unsigned long             midSliceMs_; // last slice advance (50 ms cadence:
-                                           // the slice must persist across a
-                                           // whole net tick to be sampled)
+    unsigned long             midSliceMs_; // last slice advance; 50 ms selection budget
     unsigned int              midFastPromoted_; // mid bodies streamed at the full
                                            // near-band rate last tick because they
                                            // were RUNNING (see the promotion pass)
@@ -1188,20 +1279,18 @@ private:
     // far apart - the join saw a pack somewhere the host's copy wasn't.
     // enforceHostAuthority parks a local copy that diverged past
     // censusParkDist_ back onto the host's spot (0 disables).
-    struct CensusPos { float x, y, z; };
+    struct CensusPos { float x, y, z; SourceCapture source; };
     std::map<Key, CensusPos>  censusPos_;     // join: host pos per census row
     std::map<Key, CensusPos>  proxyDriftPrev_; // join: census pos at the last [proxy]
                                               //   drift sweep (owner-motion estimate)
     float                     censusParkDist_;
     unsigned long             censusParks_;   // join: divergence-park count
     std::map<Key, unsigned long> parkMs_;     // join: per-key park cooldown
-    // The census rows from the PREVIOUS packet, and when they arrived. Two
-    // consecutive rows are the only measure of the host copy's pace the join
-    // has for a body outside the stream bubble - the census carries position
-    // and nothing else - and the walk-converge band needs it to pick a speed
-    // that out-paces what it is chasing.
-    std::map<Key, CensusPos>  censusPrev_;
-    unsigned long             censusPrevMs_;
+    // Previous rows stay in their actual author's namespace. The merged
+    // position selects a source author; only that author's clock measures pace.
+    typedef std::pair<u32, Key> CensusSourceKey;
+    std::map<CensusSourceKey, CensusPos> censusPrev_;
+    std::map<Key, u32> censusSource_;
     // Per-key state for the two ways a census row can correct its local body:
     // the walk that converges it, and the teleport of last resort.
     //
@@ -1375,6 +1464,19 @@ private:
     // (5 s re-author window) PEER-ENTER must not re-jail a body its owner
     // just freed - the exit-vs-reauthor race guard.
     std::map<Key, unsigned long> ownFurnExit_;
+    struct CarryPlacement {
+        u32 owner;
+        bool local, released, pending;
+        unsigned int furn[5];
+        CarryPlacement() : owner(MAX_PLAYERS), local(false), released(false), pending(false) {
+            memset(furn, 0, sizeof(furn));
+        }
+    };
+    std::map<Key, CarryPlacement> carryPlacements_;
+    std::map<Key,EventPacket> pendingFurnitureEvents_;
+    std::map<Key,u32> furnitureEnterApplied_;
+    bool resolveFurnitureEventHand(const EventPacket&,unsigned int out[5]) const;
+    int applyFurnitureEvent(const EventPacket&);
     InterpConfig          cfg_;
     float                 catchupK_;  // walk-drive gap-proportional speed gain
     float                 snapDist_;  // moving-body hard-snap distance floor (u)
@@ -1431,13 +1533,22 @@ private:
     //   a removal and silently took the fast path - which is what let a bag snapshot beat
     //   the debounced W2 drop intent and lose the dropped item. Unit totals also catch a
     //   partial-stack removal (drop 5 of 10), which never changed the entry count at all.
-    struct InvPub { u32 hash; unsigned long lastSendMs; u32 pendingHash; unsigned long pendingSince; unsigned int lastSentN; unsigned int lastSentUnits; };
+    struct InvPub { u32 hash; unsigned long lastSendMs; u32 pendingHash; unsigned long pendingSince; unsigned int lastSentN; unsigned int lastSentUnits; u32 revision; };
     // truncated (protocol 46): the author's container did not fit in INV_ITEMS_MAX, so
     // `items` is an INCOMPLETE description - reconcile additive-only, never delete.
-    struct InvRecv { u32 ownerId; std::vector<InvItemEntry> items; bool dirty; bool truncated; };
+    struct InvRecv {
+        u32 ownerId, revision;
+        Key wireKey; // authenticated snapshot identity, independent of NPC movement ownership
+        std::vector<InvItemEntry> items;
+        bool dirty, truncated, transaction, checkpoint, environment, environmentReplay;
+        InvRecv() : ownerId(MAX_PLAYERS), revision(0), wireKey(), dirty(false),
+                    truncated(false), transaction(false), checkpoint(false), environment(false), environmentReplay(false) {}
+    };
     std::set<Key>          ownedContainers_;
     std::map<Key, InvPub>  invPub_;
     std::map<Key, InvRecv> invRecv_;
+    std::map<std::pair<u32,Key>,InboundInv> invPending_;
+    std::map<std::pair<u32,Key>,InventorySnapshotRevision> invRevision_;
     // Protocol 34: the host's ~1 Hz container census (STORAGE/machine buildings
     // plus down/dead world-NPC inventories). Folded into the authored set each
     // publishInventories pass while storeSync_ is on. Refreshed wholesale each
@@ -1445,21 +1556,6 @@ private:
     bool           storeSync_;
     unsigned long  contCensusMs_;
     std::set<Key>  censusContainers_;
-    // Census-adopted containers we have seen hold something at least once, and
-    // the one-line-per-container gate for the mute that depends on it. Kenshi
-    // builds a shop's stock and a machine's output LAZILY, so "empty" on a
-    // container this machine has never populated is a fact about US, not about
-    // the world - see publishInventories.
-    std::set<Key>  censusEverFilled_;
-    std::set<Key>  censusMuteSaid_;
-    // Join remaining-loot cap after SEND-LOOT: a host snapshot with MORE units
-    // is the open-GUI echo (host window still lists items the join already
-    // took). Ignore it so reopen does not restore the corpse. Host lootAdopt_
-    // is the same cap on the publisher: skip SEND while local capture (open
-    // loot GUI) still has more units than the join reported.
-    struct LootCap { unsigned int units; u32 hash; unsigned long ms; };
-    std::map<Key, LootCap> lootRemain_;
-    std::map<Key, LootCap> lootAdopt_;
     // Containers whose apply is parked because a local inventory PANEL is open on
     // them (destroying a stack under a live window is the loot use-after-free; see
     // engine::containerGuiOpen). Value = when the hold started, for the log only -
@@ -1495,15 +1591,17 @@ private:
     // unloads - which is what travelling far DOES - the item is destroyed and `obj`
     // becomes freed memory we still hold. Every use goes through liveWorldProxy(),
     // which re-resolves the hand and hands back only a pointer the engine still
-    // owns. An all-zero hand means the round-trip failed at mint; those fall back
-    // to the raw pointer, because dropping them instead would leak the proxy.
-    struct WorldProxy { RootObject* obj; unsigned int hand[5]; float x, y, z; u32 hash; };
+    // owns. A failed mint registration never licenses a raw-pointer fallback.
+    struct WorldProxy {
+        RootObject* obj; GameWorld* world; unsigned int generation,hand[5],sourceHand[5];
+        float x,y,z; u32 hash;
+    };
     // The one gate between a stored proxy pointer and the engine. Returns 0 once
     // the object is gone (hand no longer resolves, or its table slot was recycled
     // by a different object), in which case the caller must drop its mapping and
     // touch nothing: the engine already destroyed the item, and destroying,
     // moving or even READING it a second time is a use-after-free.
-    RootObject* liveWorldProxy(const WorldProxy& wp);
+    RootObject* liveWorldProxy(GameWorld* gw,const WorldProxy& wp) const;
     std::map<Key, WorldTrack> worldTrack_;
     // Spawned proxies for PEER-authored ground items, keyed by (ownerId, netId):
     // W1 is bidirectional (each client streams the free ground items it authors),
@@ -1516,6 +1614,8 @@ private:
     // world (which may now contain previously-dropped-then-baked items) re-baselines
     // rather than re-streaming - closing the per-reload duplicate layering.
     bool                       worldSeeded_;
+    bool publishPendingGearDrop(GameWorld*, NetLink&, const Key& item, WorldDropPacket& packet);
+    bool publishNativeGearPickup(GameWorld*, NetLink&, u32 localId, const engine::ItemDropEdge& edge);
 
     // Phase W2 conservation-drop state.
     // weaponCensus_: per OWNED character hand, the last-tick set of WEAPON copies it held,
@@ -1534,13 +1634,6 @@ private:
     struct WCensus {
         WCensus() : seeded(false), zeroReads(0) {}
         std::map<std::string, WCensusItem> items;
-        std::map<std::string, int>         retries; // per-sid ground-correlation retry budget
-        // Wall-clock ms at which each sid's retry budget was FIRST armed. The budget is
-        // frame-denominated and xferPendingLoss re-arms it, so it can cycle for as long as
-        // the transfer detector holds an unresolved loss (observed: 29->1->29 repeatedly).
-        // That is fine for the drop verdict itself, but wdPendingDrop gates the whole
-        // inventory snapshot on it, so the hold needs an absolute ceiling - see WD_HOLD_MAX_MS.
-        std::map<std::string, unsigned long> retryArmMs;
         std::map<std::string, std::deque<void*> > ptrs;        // current weapon Item* per sid
         bool seeded;
         // Consecutive ZERO-ROW reads of this container. A zero-row read carries no
@@ -1552,6 +1645,12 @@ private:
     std::map<Key, WCensus>            weaponCensus_;
     u32                               nextDropId_;
     std::set<std::pair<u32, u32> >    appliedDrops_;
+    // Failed physical relocations remain pending until the real owner/item loads.
+    std::map<std::pair<u32, u32>, WorldDropPacket> pendingDrops_;
+    std::pair<u32, u32> pendingDropCursor_;
+    // Query-free authoritative NPC drops must precede their bag snapshots.
+    std::map<Key, WorldDropPacket> pendingNpcDrops_;
+    Key pendingNpcDropCursor_;
 
     // Phase W3 conservation-pickup state.
     // groundedWeapons_: the REAL ground Item* handles THIS client is tracking per sid (from
@@ -1562,53 +1661,19 @@ private:
     //   re-home. This disambiguates two same-sid weapons on the ground (one dropped by each
     //   client): FIFO-by-sid would otherwise re-home the wrong copy on the peer.
     // nextPickupId_ hands out per-sender monotonic ids; appliedPickups_ dedupes received ones.
-    // A cached ground Item* goes STALE (the engine despawns/streams the object out) and
-    // nothing used to prune this list, so a later re-home handed addItemPtrToInventory a
-    // dead pointer. `hand` is the object's save-stable engine hand, so the re-home can
-    // RE-RESOLVE the object and test its liveness instead of trusting `item`.
-    //
-    // pending*: a re-home that FAILED (the object is alive but the bag refused it - an
-    // occupied equip slot, no room, a container still resolving). The entry is retried by
-    // reconcileGroundGear until pendingSinceMs + WD_REHOME_MAX_MS, and only then may the
-    // author destroy its ground copy - and ONLY after it has SEEN the item in the target
-    // container. Destroying on faith would lose the item outright wherever the reconcile
-    // cannot recreate it (a truncated read, KENSHICOOP_WEAPON_FAB=0, or a backpack, which
-    // must never be fabricated because the copy would be empty).
     struct GroundWeapon {
         u32           dropOwnerId;
         u32           dropId;
         void*         item;
         unsigned int  hand[5];
-        unsigned int  pendingHand[5];   // re-home target container (all-zero = none pending)
-        unsigned int  pendingType;      // itemType of the pending re-home
-        unsigned long pendingSinceMs;   // when the first re-home attempt failed
-        // Consecutive ticks this object failed to read as a live free ground item. A track is
-        // only dropped once that REPEATS: discarding it on a single bad read is how the author
-        // ended up with no answer for a real pickup, and the cost of being wrong is asymmetric
-        // (a forgotten track means a permanent duplicate, whereas keeping a dead one costs a
-        // pointer until the next read).
-        unsigned int  deadReads;
-        // ...and WHEN the current dead streak began, because the tick count alone is a ~25 ms
-        // tolerance at engine tick rate - far too short to distinguish "gone" from "streamed out
-        // for a moment". Zero while the last read was live. createdMs/everLive bound the case
-        // where the object never resolved even once, which has no ground copy to protect.
-        unsigned long firstDeadMs;
-        unsigned long createdMs;
-        bool          everLive;
+        unsigned int  sourceHand[5]; // actual DROP character wire owner
     };
     std::map<std::string, std::deque<GroundWeapon> > groundedWeapons_;
     u32                               nextPickupId_;
     std::set<std::pair<u32, u32> >    appliedPickups_;
 
-    // An IDENTIFIED pickup intent we could not satisfy the moment it arrived, because the named
-    // track had just been retired or we never held it. Concluding from that single attempt is
-    // not neutral: a real object left the ground over there, so our own copy is now a duplicate
-    // for the rest of the session. The only fallback is a site-anchored spatial scan, and that
-    // is the query that fails in towns - which is precisely where the player hit this. So park
-    // the intent instead and retry it from reconcileGroundGear: by the named track if it
-    // resolves again (a streamed-out object usually does), by the site scan otherwise, until
-    // WD_REHOME_MAX_MS. Only identified intents are ever parked; an identity-less one still
-    // gets nothing, because we cannot know which object it took.
+    // An identified pickup waits for its exact tracked item and destination.
+    // No same-template spatial substitute or expiry can authorize a mutation.
     struct PendingPickup {
         unsigned int  targetHand[5];
         std::string   sid;
@@ -1619,14 +1684,9 @@ private:
     };
     std::deque<PendingPickup> pendingPickups_;
 
-    // Start tracking a just-grounded conservation item: records the drop identity both
-    // clients share, the raw Item*, AND the object's engine hand (so a later re-home
-    // re-resolves rather than trusting the pointer), with the pending re-home state clear.
-    // `authored` distinguishes a drop WE detected locally from one we mirrored for a peer;
-    // only the test forget-lever reads it (it must blind the author without blinding the
-    // picker, or no identified pickup is ever sent at all).
-    void trackGroundGear(const std::string& sid, u32 dropOwnerId, u32 dropId, void* item,
-                         bool authored);
+    // Track the agreed drop identity and full physical hand. The pointer is
+    // checked against a fresh hand resolution before any native mutation.
+    void trackGroundGear(const std::string& sid, u32 dropOwnerId, u32 dropId, void* item);
 
     // Park an identified pickup we could not satisfy on arrival (see PendingPickup), and the
     // per-tick retry that drains it. Idempotent in (refOwnerId, refDropId) so a reliable resend
@@ -1634,39 +1694,99 @@ private:
     void parkPendingPickup(const unsigned int targetHand[5], const char* sid,
                            unsigned int itemType, u32 refOwnerId, u32 refDropId);
     void retryPendingPickups(GameWorld* gw);
+    bool tryApplyWeaponDrop(GameWorld* gw, const WorldDropPacket& packet);
+    void applyWeaponPickup(GameWorld* gw, const WorldPickupPacket& packet);
 
-    // Protocol 37 cross-owner transfer state.
-    // xferBase_: last-known per-item totals (sid,type)->qty per tracked container - the
-    //   reference the drag detector diffs against. Rebased after every mutation WE make
-    //   (reconcile, transfer apply, W2/W3 relocation) so only USER actions register.
-    // xferPend_: currently-observed unpaired diffs + when each first appeared (a pair of
-    //   matching loss/gain older than the settle window becomes an intent; a diff that
-    //   never pairs is folded back into the baseline after a timeout).
-    // xferLatch_: per PEER container, the pending local delta a sent/applied transfer
-    //   implies. While active, applyInventories ADJUSTS the received snapshot by it
-    //   (suppressing the reconcile-back that caused the dupe/wipe); cleared when the
-    //   owner's snapshot catches up to the local total, or on deadline.
+    // Exact native cross-owner moves. A peer snapshot is held as a whole until
+    // its owner has incorporated the move; nested bag entries stay intact.
     // wdSuppress_: (character key, sid) -> expiry; a gear transfer must not be read by
     //   the W2 weapon census as a ground drop / pickup of that sid on those characters.
     typedef std::pair<std::string, u32> XKey; // (stringID, itemType)
-    struct XferPend  { int delta; unsigned long sinceMs; };
-    struct XferLatch { int delta; unsigned long deadlineMs; };
-    std::map<Key, std::map<XKey, int> >       xferBase_;
-    std::map<Key, bool>                       xferSeeded_;
-    std::map<Key, std::map<XKey, XferPend> >  xferPend_;
+    struct XferLatch { int delta; };
     std::map<Key, std::map<XKey, XferLatch> > xferLatch_;
-    // Per peer container: when applyInventories first saw a LOCAL diff vs the
-    // detector baseline (an unadjudicated user mutation - possibly one end of a
-    // cross-owner drag). The reconcile DEFERS while it is younger than the defer
-    // window, giving the detector time to pair the drag and author the intent
-    // (otherwise the reconcile undoes the drag and the rebase erases the evidence).
-    std::map<Key, unsigned long>              xferDefer_;
     u32                                       nextXferId_;
-    std::set<std::pair<u32, u32> >            appliedXfers_;
-    // Protocol 50: intents we authored and are still waiting on a verdict for,
-    // keyed by our own xferId. Holds exactly what the verdict has to undo - the
-    // two peer ends and the item key - because by the time the answer arrives
-    // the detector has long since rebased and cannot reconstruct it.
+    typedef inventory_transaction::OperationId TransferId;
+    std::map<TransferId, InboundInvXferAck> appliedXfers_;
+    std::map<TransferId, InboundInvXfer> pendingXfers_;
+    std::map<TransferId,InvXferPacket> transactionIntents_;
+    struct WorldPickup {
+        InvXferPacket request;
+        engine::EnvironmentNativeRow source;
+        unsigned int actor[5],generation;
+        u32 checkpoint,sourceEpoch,sourceDigest,checkpointPeers;
+        u32 lastProbe;
+        bool sent,submitted,proven,verdict,rejected,retired,preimageReady,checkpointApplying;
+        bool preimageApplying,preimageInstalled,checkpointPublished;
+        std::vector<InvItemEntry> before;
+        environment::PickupObserverScopes observers;
+        WorldPickup():generation(0),checkpoint(0),sourceEpoch(0),sourceDigest(0),checkpointPeers(0),lastProbe(0),sent(false),submitted(false),
+            proven(false),verdict(false),rejected(false),retired(false),preimageReady(false),checkpointApplying(false),
+            preimageApplying(false),preimageInstalled(false),checkpointPublished(false) {
+            memset(&request,0,sizeof(request));memset(&source,0,sizeof(source));memset(actor,0,sizeof(actor));
+        }
+    };
+    EnvironmentItemsSync* environmentPickupAuthority_;
+    std::map<TransferId,WorldPickup> worldPickups_;
+    // Proven source authority outlives connected observers and actor freezes.
+    // Bounded admission retains live obligations rather than evicting them.
+    std::map<TransferId,WorldPickup> worldPickupHistory_;
+    // HOST commit identities are recipient-scoped actor checkpoints, not JOIN
+    // request IDs. Keep their replay journal separate from transactionIntents_.
+    struct WorldPickupReplica {
+        InvXferPacket command;
+        engine::EnvironmentNativeRow source;
+        unsigned int actor[5],generation;
+        bool admitted,beforeReady,sourceReady,ownsReservation,sharesRequestReservation,checkpointApplying,completed,retired;
+        environment::PickupNativeConservation native;
+        WorldPickupReplica():generation(0),admitted(false),beforeReady(false),sourceReady(false),ownsReservation(false),
+            sharesRequestReservation(false),checkpointApplying(false),completed(false),retired(false) {
+            memset(&command,0,sizeof(command));memset(&source,0,sizeof(source));memset(actor,0,sizeof(actor));
+        }
+    };
+    typedef std::pair<Key,std::pair<TransferId,u32> > WorldPickupReplicaId;
+    std::map<WorldPickupReplicaId,WorldPickupReplica> worldPickupReplicas_;
+    struct WorldPickupReplicaBefore {
+        u32 digest;bool valid;
+        WorldPickupReplicaBefore():digest(0),valid(false) {}
+    };
+    std::map<std::pair<Key,u32>,WorldPickupReplicaBefore> worldPickupReplicaBefores_;
+    void admitEnvironmentPickupReplica(const InvXferPacket&);
+    void updateEnvironmentPickupReplicas(GameWorld*);
+    void publishEnvironmentPickupReplicas(NetLink&,WorldPickup&);
+    static bool publishEnvironmentPickupRecovery(void*,NetLink&,i32,i32,u32,u32,u32);
+    bool resolveEnvironmentPickupActor(const Key&,u32 minimumCheckpoint,unsigned int local[5],u32* owner=0);
+    bool environmentCheckpointHeld(const Key&);
+    void finishEnvironmentCheckpoint(const Key&,u32 revision);
+    bool publishEnvironmentActorCheckpoint(NetLink&,const unsigned int actor[5],const u32 canonical[5],
+        u32 checkpoint,u32 recipient=0,const InvXferPacket* preferred=0,const std::vector<InvItemEntry>* image=0);
+    u32 currentEnvironmentActorCheckpoint(const unsigned int actor[5],const u32 canonical[5],const std::vector<InvItemEntry>& image);
+    bool publishEnvironmentPickupRecovery(NetLink&,i32,i32,u32,u32,u32);
+    void retainEnvironmentPickup(WorldPickup&);
+    // Only unresolved, positively established actor truth; never a starter proxy.
+    // Cleared after source/actor fencing or the reconnect checkpoint ACK.
+    std::set<Key> environmentCommittedActors_;
+    void publishInventoryResync(GameWorld*,NetLink&,bool environmentOnly);
+    static bool environmentPickupOrder(void*,Character*,Item*);
+    bool beginEnvironmentPickup(Character*,Item*);
+    bool admitEnvironmentPickup(const InvXferPacket&);
+    void retireEnvironmentPickups(u32 owner,bool worldReset);
+    bool captureWorldPickupActor(const unsigned int actor[5],std::vector<InvItemEntry>&) const;
+    std::deque<InboundInvXferAck> receivedXferAcks_;
+    // Canonical wire inventories awaiting a full snapshot after an additive verdict.
+    std::set<Key> deferredInvCommits_;
+    std::set<u32> inventoryResyncPeers_;
+    std::map<Key,u32> inventoryResyncActors_;
+    std::map<Key,std::pair<u32,u32> > inventoryAwaitingActorAck_;
+    struct InventoryCheckpointAck {
+        u32 revision;
+        bool environment;
+        InventoryCheckpointAck(u32 r=0,bool e=false):revision(r),environment(e) {}
+    };
+    std::map<Key,InventoryCheckpointAck> inventoryCheckpointAcks_;
+    void queueXferVerdict(GameWorld* gw, NetLink& net, const InvXferPacket& intent,
+                          const InboundInvXferAck& result);
+    // Locally completed moves awaiting the other endpoint's authority verdict.
+    // A refusal reverses the actual unaccepted units before publishing our pockets.
     struct XferOut {
         Key           src;
         Key           dst;
@@ -1675,16 +1795,21 @@ private:
         bool          srcPeer;   // we latched src (it is peer-authored)
         bool          dstPeer;
         unsigned long sentMs;
+        u32           peerId;
+        u8            operation;
+        bool          retired;
+        int           rollbackQty;
+        int           appliedQty;
+        bool          answered;
+        Item* bagItem;
+        unsigned __int64 verdictToken;
+        bool hasCanonicalBag;
+        std::vector<InvItemEntry> canonicalBag;
     };
     std::map<u32, XferOut>                    xferOut_;
-    // Undo one intent's contribution to a peer end's reconcile-suppression
-    // latch (protocol 50). See the definition for why every verdict does this.
+    // Release each intent's contribution after its canonical snapshot and verdict.
     void releaseXferLatch(const Key& k, const XKey& key, int delta);
     std::map<std::pair<Key, std::string>, unsigned long> wdSuppress_;
-    unsigned long                             xferScanMs_; // last detector scan
-    // Recapture `k`'s container and overwrite its baseline (clears its pends): call
-    // after ANY local mutation we make ourselves so the detector only sees the user.
-    void xferRebase(GameWorld* gw, const Key& k);
     // True while the transfer detector is watching an unresolved LOSS of `sid` from
     // container `k` - the W2 census fallback defers its drop verdict for it.
     bool xferPendingLoss(const Key& k, const char* sid);
@@ -2015,15 +2140,20 @@ private:
     u32           facSeqOut_;
     unsigned long facSampleMs_;
     bool          factionSync_;
-    // Protocol 26 door-state sync, per door hand (the faction shape: known =
-    // baseline, updated on every local change sent AND every received row
-    // applied - the echo guard; lastSendMs = change gate + safety resend;
-    // seqSeen = stale-row guard).
+    // Door/lock channel: shared applied baseline, per-sender sequence guards,
+    // and a pending desired state retained while the native object is unloaded.
     struct DoorRow {
         int knownOpen; int knownLocked; unsigned long lastSendMs;
-        u32 seqSeen; bool seeded;
+        u32 seqSeen[MAX_PLAYERS]; u32 pendingSeq;
+        bool seeded; bool pending;
+        unsigned int parentHand[5];
+        int doorIndex, observedOpen;
         DoorRow() : knownOpen(-1), knownLocked(-1), lastSendMs(0),
-                    seqSeen(0), seeded(false) {}
+                    pendingSeq(0), seeded(false), pending(false),
+                    doorIndex(-1), observedOpen(-1) {
+            memset(seqSeen, 0, sizeof(seqSeen));
+            memset(parentHand, 0, sizeof(parentHand));
+        }
     };
     std::map<Key, DoorRow> doorRows_;
     u32           doorSeqOut_;
@@ -2165,29 +2295,51 @@ private:
     //   fixtureOut_  - PUBLISH bookkeeping: which of OUR fixtures we have
     //     announced and when, so the channel is first-sight + safety resend
     //     rather than a per-sample broadcast.
-    //   fixtureMap_  - APPLY result: the PEER's key -> the hand that fixture has
-    //     HERE. Read through localHandForFixtureKey by the pose inject and by
-    //     the prod/container channels. Absent or unresolved means "no pairing
-    //     known", and every caller then falls back to the raw wire hand, which
-    //     is still correct for a save-baked machine.
+    //   fixtureMap_ - canonical inventory/container pairing.
+    //   poseFixtureMap_ - (author, full wire hand) pose pairing. A pending
+    //     descriptor blocks raw-hand fallback; hands from different processes
+    //     are not globally unique.
     struct FixOut {
-        unsigned long lastSendMs; bool sent;
-        FixOut() : lastSendMs(0), sent(false) {}
+        unsigned long lastSendMs, lastPoseSendMs;
+        u64 poseCandidateRound;
+        Key poseActor, poseCandidateActor;
+        bool sent, poseSent;
+        FixOut() : lastSendMs(0), lastPoseSendMs(0), poseCandidateRound(0), sent(false), poseSent(false) {
+            poseActor.t=poseActor.c=poseActor.cs=poseActor.i=poseActor.s=0;
+            poseCandidateActor=poseActor;
+        }
     };
     struct FixtureRow {
-        unsigned int hand[5]; bool resolved; u32 seqSeen; unsigned long lastMissMs;
-        FixtureRow() : resolved(false), seqSeen(0), lastMissMs(0) {
-            hand[0] = hand[1] = hand[2] = hand[3] = hand[4] = 0;
+        unsigned int hand[5]; bool resolved; u32 seqSeen[MAX_PLAYERS]; unsigned long lastMissMs;
+        u64 proceduralId;
+        FixtureRow() : resolved(false), lastMissMs(0), proceduralId(0) {
+            memset(seqSeen, 0, sizeof(seqSeen));
+            memset(hand, 0, sizeof(hand));
+        }
+    };
+    typedef std::pair<u32, Key> PoseFixtureKey;
+    struct PoseFixtureRow {
+        unsigned int hand[5]; u32 seqSeen;
+        bool resolved, posePendingQueued;
+        FixturePacket poseDescriptor;
+        PoseFixtureRow() : seqSeen(0), resolved(false), posePendingQueued(false) {
+            memset(hand, 0, sizeof(hand));
         }
     };
     std::map<Key, FixOut>     fixtureOut_;
     std::map<Key, FixtureRow> fixtureMap_;
+    std::map<PoseFixtureKey, PoseFixtureRow> poseFixtureMap_;
+    std::deque<PoseFixtureKey> pendingPoseFixtures_;
     u32           fixtureSeqOut_;
     unsigned long fixtureSampleMs_;
     bool          fixtureSync_;
+    ProceduralWorldSync* proceduralWorld_;
     // Translate a peer fixture key to the local hand for the same object.
     // False when we have no pairing (yet) - the caller keeps the raw hand.
     bool localHandForFixtureKey(const Key& wire, unsigned int out[5]) const;
+    // 1: translated, 0: no descriptor, -1: known descriptor not resolved yet.
+    int localHandForPoseFixtureKey(const Key& wire, u32 author, unsigned int out[5],
+                                  bool allowBuildFallback=true) const;
     // Release the taskBad park on driven bodies after a new pairing lands, so a
     // pose that failed while the fixture was unpaired gets one more chance.
     void unparkForNewFixture();
@@ -2203,9 +2355,14 @@ private:
             return;
         out[0] = k.t; out[1] = k.c; out[2] = k.cs; out[3] = k.i; out[4] = k.s;
     }
-    // Same as handForContainerKey, then the entity-proxy remap applyInventories
-    // already uses for runtime NPC corpses (host hand -> join-local mint).
-    bool resolveInvLocalHand(const Key& k, unsigned int cHand[5]) const;
+    // Internal inventory keys are ALWAYS actual local hands. Only decode/encode
+    // packet boundaries consult claim, proxy, build and runtime-fixture remaps.
+    bool resolveInvLocalHand(const Key& k,unsigned int out[5]) const;
+    bool resolveInvWireHand(const Key& k,unsigned int out[5]) const;
+    Key keyForInvLocalHand(const unsigned int hand[5]) const;
+    Key invWireKeyForLocal(const Key& local) const;
+    void inventorySnapshotIdentity(const Key& local, u32 wireKey[5], u8& keyKind) const;
+    bool inventoryCommitPending(const unsigned int hand[5]) const;
     // The same host-hand -> local-instance remap, for EVENTS.
     //
     // An event names a body by the AUTHOR's hand. For a save-native body that
@@ -2239,26 +2396,28 @@ private:
     // (mid-session) tab inherits its authoring side's ownership.
     std::set<Key> pinOwned_;
     std::set<Key> pinPeer_;
+    std::map<Key,u32> playerActorOwners_; // admitted squad claim / local partition, not actor streams
+    std::set<Key> announcedPlayerActors_;
+    u32 playerClaimPeers_;
+    u32 playerActorOwner(const Key& actor) const;
+    bool validInitialPlayerClaim(GameWorld*, const Key& actor, u32 ownerId, unsigned playerCount) const;
     char          peerNick_[MAX_PLAYERS][64];
     Key           nickHand_[MAX_PLAYERS];
     unsigned char nickHandSet_[MAX_PLAYERS];
     // Local captured hand -> save-stable wire hand (join claim rewrite).
     std::map<Key, Key> publishAsWire_;
+    const Key& ownedWireKey(const Key& native) const {
+        std::map<Key, Key>::const_iterator wire = publishAsWire_.find(native);
+        return wire == publishAsWire_.end() ? native : wire->second;
+    }
     // Wire container (the author's platoon) -> THIS client's local container.
     // A join-minted tab has a host-unknown serial, so joinPlayerSquadAt used to
     // dump the body into Безымянные_0 (the leader tab). First member mints a
     // local tab; later members of the same wire tab follow via this alias.
     std::map<std::pair<u32, u32>, std::pair<u32, u32> > peerTabAlias_;
-    // Roster edges WE caused. insertPeerMember re-containers a peer's body into
-    // our squad so we can drive it, and the engine cannot tell that apart from
-    // the user dragging a member between tabs - so publishSquadMoves echoed the
-    // insertion back as OUR move and pinned the peer's character owned.
-    // Measured 2026-08-03: the host inserted the join's character, published the
-    // insertion, and the join then pinned its own character peer-owned, drove it
-    // from our stream, vetoed its death mid-tick and faulted the engine twenty
-    // times in 230 ms. Keyed on the character SERIAL - the one hand field a
-    // re-container preserves - and consumed on the first matching edge.
-    std::map<u32, unsigned long> moveEcho_;
+    // Exact native before -> after edges caused by replication, not user moves.
+    // Re-platooning can change every hand field, including the serial.
+    std::map<Key, std::pair<Key, unsigned long> > moveEcho_;
     // Hands we published as having LEFT our squad. The exit clears the pins and
     // captureSquad stops returning the body, so both drive guards (ownHands_,
     // pinOwned_) go quiet at once and the peer's in-flight tail for that hand
@@ -2350,7 +2509,7 @@ private:
     // After a local drop (reliable EVT_DROP_BODY, heal, or peer-leave sweep):
     // clear the passenger's interp ring, park/applyRaw at the packet (or
     // local) pose, restoreMovement so Havok matches the nametag.
-    void settleDroppedBody(const Key& k, Character* who,
+    void settleDroppedBody(GameWorld* gw, const Key& k, Character* who,
                            bool havePose, float x, float y, float z, float heading,
                            const char* why);
     // Thrown/flight (NPC or player ragdoll DROP): host-authoritative pose
@@ -2470,13 +2629,13 @@ private:
     // live enumeration pointer. Returns the measured drift (u) from the host's
     // census position, or -1 if unknown (no census row / parking disabled) -
     // the census-band AI-freeze uses it to decide when a body is diverging.
-    float parkDivergedCopy(Character* c, const EntityState& st, const Key& k);
+    float parkDivergedCopy(GameWorld* gw, Character* c, const EntityState& st, const Key& k);
     // The same reconciliation for a MINTED PROXY, whose census row is keyed by
     // the stream key that minted it rather than by its local hand. Both
     // authority passes exempt proxies from existence judgment; without this
     // they were exempt from position correction as well, and a proxy the host
     // has stopped streaming answers to nothing at all.
-    void reconcileProxy(Character* c, const EntityState& st,
+    void reconcileProxy(GameWorld* gw, Character* c, const EntityState& st,
                         const std::map<Character*, Key>& keyOf);
     // Phase C capability veto: filter an interest-anchor set down to the
     // anchors this client can actually speak for. An anchor whose zone the
@@ -2649,7 +2808,7 @@ private:
     bool          speedEffPaused_;     // last LWW pause
     u32           speedLastReqOwner_;  // ownerId of last accepted LWW command
     u32           speedSeqOut_;        // per-sender monotonic seq for REQ/SET we send
-    u32           speedSeqSeen_;       // newest seq accepted from the peer (stale guard)
+    sync::SpeedAdmission speedAdmission_; // independent join REQ + host SET sequence scopes
     unsigned long speedLastSendMs_;    // last REQ (join) / SET (host) send, safety resend
     unsigned long speedCombatSampleMs_;// last own-combat sample time
     unsigned long speedCombatHoldMs_;  // last TRUE own-squad combat (hint hysteresis)
@@ -2673,6 +2832,9 @@ private:
     // The engine speed the slewed value was derived from; lets the enforcement
     // distinguish "our slewed write" from a real user click.
     float         timeSlewApplied_;   // join: last effective*slew written (-1 = none)
+    bool bootstrapHold_;
+    u32 readyLoadIdOut_;
+    u32 peerReadyLoadIds_[MAX_PLAYERS];
     // The consensus effective with the clock slew folded in (what the quiet
     // writes actually drive; clamped to the engine's sane speed range).
     float slewedEffective(float eff) const {
@@ -2743,8 +2905,9 @@ private:
         // hands). Without this the runtime recruit defers forever behind a
         // same-template twin (recruit_sync run 094401).
         bool forceReq;
+        u32 targetOwner;
         SpawnReqState() : lastSendMs(0), sends(0), deniedMs(0), farMs(0),
-                          fromCensus(false), firstMissMs(0), forceReq(false) {}
+                          fromCensus(false), firstMissMs(0), forceReq(false), targetOwner(OWNER_ID_ALL) {}
     };
     std::map<Key, SpawnReqState> spawnReq_;
     // Spawn INFO replies waiting on the per-tick mint budget. Drain keeps
@@ -2765,14 +2928,19 @@ private:
         UnresolvedHand() : x(0), y(0), z(0), fromCensus(false), forceReq(false) {}
     };
     std::map<Key, UnresolvedHand> unresolvedHands_;
-    // JOIN: recruited/re-keyed hands whose rekeyPeerBody landed ok=0 (no local
-    // body to bind - the recruit fired while this hand was outside our interest,
-    // the interest-split "join never saw Ruka" report). A reliable EVT_RECRUIT
-    // PROVES the hand is a legit host body that must appear, so these force a
-    // spawn REQ regardless of the send-side proximity gate (a far recruit is
-    // still streamed as a host-owned member, so it must resolve). Entries clear
-    // once the hand binds a proxy or resolves to a real local body.
-    std::set<Key> forceReqHands_;
+    // Recruited/re-keyed hands awaiting a native body after a reliable edge.
+    // Force the spawn request regardless of the ordinary proximity gate.
+    // Entries retain the destination ownership verdict until a real body binds.
+    // Never pin an unresolved owned hand: that would veto its own spawn request.
+    std::map<Key, bool> forceReqHands_;
+    struct ActorHandoff {
+        u32 source, destination;
+        unsigned int localHand[5]; // giver's exact native hand, never a cached pointer
+        ActorHandoff() : source(OWNER_ID_ALL), destination(OWNER_ID_ALL) {
+            memset(localHand,0,sizeof(localHand));
+        }
+    };
+    std::map<Key,ActorHandoff> actorHandoffs_;
     // JOIN: census-mint reach (see setSpawnMintRadius) + the census-missing
     // scan throttle (the resolve sweep over censusHands_ runs at ~0.5 Hz, not
     // per tick).
@@ -2787,7 +2955,7 @@ private:
     std::set<Key> spawnLogged_;
     // HOST: per-hand reply throttle (a re-request within the window is a
     // duplicate in flight, not a new question).
-    std::map<Key, unsigned long> spawnReplyMs_;
+    std::map<std::pair<u32,Key>, unsigned long> spawnReplyMs_;
     // JOIN: last "SCENARIO PROXY ..." telemetry emit (~2 Hz while proxies live).
     unsigned long spawnPosLogMs_;
 

@@ -74,24 +74,54 @@ void Replicator::debugMark(Character* c, int colorId, const char* tag) {
 void Replicator::applyNpcCensus(GameWorld* gw, Inbound& in) {
     std::deque<InboundNpcCensus> got;
     in.drainNpcCensus(got);
+    refreshActorSources(in);
     if (got.empty()) return;
-    // Latest wins (reliable-ordered channel, 1 Hz - normally one pending).
-    const InboundNpcCensus& nc = got.back();
-    // Whose existence claim this is. At two players there is exactly one peer,
-    // so a single set IS "the peer's census" - what was missing is the label,
-    // which is what lets enforcement ask whether the sender actually owns the
-    // cell a body stands in.
-    censusOwner_ = nc.ownerId;
+    const unsigned long received = nowMs();
+    for (std::deque<InboundNpcCensus>::const_iterator it = got.begin();
+         it != got.end(); ++it) {
+        if (!currentActorSource(it->source)) continue;
+        const NpcCensusLedger<InboundNpcCensus>::Entries& existing=npcCensusLedger_.entries();
+        NpcCensusLedger<InboundNpcCensus>::Entries::const_iterator old=existing.find(it->ownerId);
+        if (old!=existing.end() && old->second.snapshot.source.sameSource(it->source) &&
+            old->second.snapshot.source.sequence>=it->source.sequence) continue;
+        npcCensusLedger_.put(*it,received);
+    }
+    // Retain the legacy label for diagnostics only. Ownership decisions below
+    // use the sender's own fresh snapshot, not whichever peer arrived last.
+    censusOwner_ = got.back().ownerId;
     censusHands_.clear();
-    // Keep the outgoing rows as the previous sample before they are overwritten:
-    // two consecutive census positions are the only evidence the join has of how
-    // fast the host's copy of an unstreamed body is travelling, and the walk-
-    // converge band has to out-pace exactly that.
-    censusPrev_.swap(censusPos_);
-    censusPrevMs_ = censusRecvMs_;
+    // Rebuild merged views without rotating another author's unchanged sample.
+    censusPrev_.clear();
+    censusSource_.clear();
     censusPos_.clear();
-    unsigned int n = (unsigned int)(nc.hands.size() / 5);
-    bool havePos = nc.pos.size() >= (size_t)n * 3;
+    unsigned int n = 0;
+    unsigned int nOff = 0;
+    typedef NpcCensusLedger<InboundNpcCensus> Ledger;
+    const Ledger::Entries& entries = npcCensusLedger_.entries();
+    for (Ledger::Entries::const_iterator owner = entries.begin();
+         owner != entries.end(); ++owner) {
+        if (!npcCensusLedger_.fresh(owner->first, received)) continue;
+        const InboundNpcCensus& nc = owner->second.snapshot;
+        if (!currentActorSource(nc.source)) continue;
+        const Ledger::Entry& sample = owner->second;
+        const InboundNpcCensus& previous = sample.previous;
+        const size_t previousRows = previous.hands.size() / 5;
+        if (sample.havePrevious && previous.pos.size() >= previousRows * 3) {
+            for (size_t p = 0; p < previousRows; ++p) {
+                Key pk;
+                pk.t=previous.hands[p*5]; pk.c=previous.hands[p*5+1];
+                pk.cs=previous.hands[p*5+2]; pk.i=previous.hands[p*5+3];
+                pk.s=previous.hands[p*5+4];
+                CensusPos pp;
+                pp.x=previous.pos[p*3]; pp.y=previous.pos[p*3+1];
+                pp.z=previous.pos[p*3+2];
+                pp.source=previous.source;
+                censusPrev_[CensusSourceKey(owner->first, pk)] = pp;
+            }
+        }
+        const unsigned int rows = (unsigned int)(nc.hands.size() / 5);
+        n += rows;
+        bool havePos = nc.pos.size() >= (size_t)rows * 3;
     // PER-ROW ownership check (2026-08-08). censusOwner_ is one label for the
     // whole message, so before this the sender's rows spoke for every cell we
     // happened to resolve to that sender - including cells the sender does not
@@ -111,8 +141,7 @@ void Replicator::applyNpcCensus(GameWorld* gw, Inbound& in) {
     // or hidden - a rejection means we think the cell is ours, and
     // authorHoldsBody already declines to judge anything in a cell we own, so
     // the body stays ours to author and nobody else's to enforce against.
-    unsigned int nOff = 0;
-    for (unsigned int i = 0; i < n; ++i) {
+    for (unsigned int i = 0; i < rows; ++i) {
         Key k;
         k.t  = nc.hands[i * 5 + 0];
         k.c  = nc.hands[i * 5 + 1];
@@ -120,6 +149,7 @@ void Replicator::applyNpcCensus(GameWorld* gw, Inbound& in) {
         k.i  = nc.hands[i * 5 + 3];
         k.s  = nc.hands[i * 5 + 4];
         CensusPos cp;
+        cp.source=nc.source;
         if (havePos) {
             cp.x = nc.pos[i * 3 + 0];
             cp.y = nc.pos[i * 3 + 1];
@@ -133,7 +163,13 @@ void Replicator::applyNpcCensus(GameWorld* gw, Inbound& in) {
             continue;
         }
         censusHands_.insert(k);
-        if (havePos) censusPos_[k] = cp;
+        censusSource_[k] = owner->first;
+        if (havePos) {
+            censusPos_[k] = cp;
+        } else {
+            censusPos_.erase(k);
+        }
+    }
     }
     censusOffCell_ += nOff;
     censusRecvMs_ = nowMs();
@@ -147,6 +183,17 @@ void Replicator::applyNpcCensus(GameWorld* gw, Inbound& in) {
                   n, n - nOff, nOff, censusCulls_, censusOffCell_, cellYields_,
                   hostDriveRefusals_);
         b[sizeof(b) - 1] = '\0'; coop::logLine(b);
+        for (Ledger::Entries::const_iterator it = entries.begin();
+             it != entries.end(); ++it) {
+            char row[192];
+            _snprintf(row,sizeof(row)-1,
+                "[npc-census-owner] owner=%u rows=%u age=%lu fresh=%d merged=%u",
+                it->first,(unsigned)(it->second.snapshot.hands.size()/5),
+                received-it->second.received,
+                npcCensusLedger_.fresh(it->first,received)?1:0,
+                (unsigned)censusHands_.size());
+            row[sizeof(row)-1]=0; coop::logLine(row);
+        }
     }
 }
 
@@ -162,6 +209,35 @@ void Replicator::enforceHostAuthority(GameWorld* gw, u32 localId) {
     std::set<Key> keep;
     for (std::map<Key, Driven>::iterator it = targets_.begin(); it != targets_.end(); ++it) {
         if (it->second.fresh) keep.insert(it->first);
+    }
+    // Opt-in paired native-vs-authoritative samples. Full stream/local hands are
+    // distinct: a proxy's engine handle is never a network identity.
+    static unsigned long pairMs = 0;
+    const char* pairEnv = getenv("KENSHICOOP_NPC_PAIR_TRACE");
+    const unsigned long pairNow = nowMs();
+    if (pairEnv && pairEnv[0]=='1' && pairNow-pairMs>=1000) {
+        pairMs=pairNow;
+        for (std::map<Key,Driven>::iterator it=targets_.begin();it!=targets_.end();++it) {
+            EntityState remote, actual;
+            if (!it->second.interp.latest(cfg_, &remote, 0, 0, 0)) continue;
+            Character* c=resolveEventChar(it->first);
+            unsigned int h[5]={0};
+            if (!c || !engine::readHand(c,h) ||
+                !engine::captureNpcByHand(gw,h[0],h[1],h[2],h[3],h[4],&actual)) continue;
+            char b[1024];
+            _snprintf(b,sizeof(b)-1,
+                "[npc-pair] role=%u owner=%u key=%u,%u,%u,%u,%u local=%u,%u,%u,%u,%u age=%lu fresh=%d proxy=%d cells=%u,%u pos=%.2f,%.2f,%.2f/%.2f,%.2f,%.2f task=%u,%u/%u,%u body=%u/%u target=%u,%u,%u,%u,%u/%u,%u,%u,%u,%u",
+                localId,it->second.streamOwner,it->first.t,it->first.c,it->first.cs,it->first.i,it->first.s,
+                h[0],h[1],h[2],h[3],h[4],pairNow-it->second.lastSeenMs,
+                it->second.fresh?1:0,proxyByKey_.count(it->first)?1:0,
+                authorityFor(gw,remote.x,remote.z),authorityFor(gw,actual.x,actual.z),
+                remote.x,remote.y,remote.z,actual.x,actual.y,actual.z,
+                (unsigned)remote.task,(unsigned)remote.rawTask,(unsigned)actual.task,(unsigned)actual.rawTask,
+                (unsigned)remote.bodyState,(unsigned)actual.bodyState,
+                remote.sType,remote.sContainer,remote.sContainerSerial,remote.sIndex,remote.sSerial,
+                actual.sType,actual.sContainer,actual.sContainerSerial,actual.sIndex,actual.sSerial);
+            b[sizeof(b)-1]=0; coop::logLine(b);
+        }
     }
 
     // Proxy bodies are EXEMPT from authority judgment (2026-07-11 census-mint
@@ -352,7 +428,7 @@ void Replicator::enforceHostAuthority(GameWorld* gw, u32 localId) {
         // local hand (which exists on no other client) - never judge them.
         // Reconcile their POSITION against that same census row, though.
         if (proxyChars.find(chars[i]) != proxyChars.end()) {
-            reconcileProxy(chars[i], states[i], proxyKeyOf);
+            reconcileProxy(gw, chars[i], states[i], proxyKeyOf);
             continue;
         }
         // Never hide a player-squad body. A join claim re-containers it into a
@@ -442,7 +518,7 @@ void Replicator::enforceHostAuthority(GameWorld* gw, u32 localId) {
                 // divergence freeze quiets the AI that used to fight the
                 // teleport - so the park now runs here with the exact same
                 // gates as the wide pass.
-                float drift = parkDivergedCopy(chars[i], states[i], k);
+                float drift = parkDivergedCopy(gw, chars[i], states[i], k);
                 if (censusFreezeAi_ && drift >= 0.0f)
                     censusFreezeDivergedAi(chars[i], k, drift);
             }
@@ -497,7 +573,7 @@ void Replicator::enforceHostAuthority(GameWorld* gw, u32 localId) {
         for (unsigned int i = 0; i < wn; ++i) {
             if (nearSet.find(wChars[i]) != nearSet.end()) continue;
             if (proxyChars.find(wChars[i]) != proxyChars.end()) {
-                reconcileProxy(wChars[i], wStates[i], proxyKeyOf);
+                reconcileProxy(gw, wChars[i], wStates[i], proxyKeyOf);
                 continue;
             }
             if (engine::isLocalPlayerChar(gw, wChars[i])) {
@@ -573,7 +649,7 @@ void Replicator::enforceHostAuthority(GameWorld* gw, u32 localId) {
                 // Driven bodies excluded: the mid/near stream owns them.
                 if (s == suppressed_.end() && !driven) {
                     lifeSet(k, LIFE_PARKED, "census-wide");
-                    float drift = parkDivergedCopy(wChars[i], wStates[i], k);
+                    float drift = parkDivergedCopy(gw, wChars[i], wStates[i], k);
                     // Census-band AI freeze: quiesce a diverging body's local AI
                     // so it can't flee/aggro the join's guards (the mining-slave
                     // cascade). drift < 0 = no census row / parking off -> skip.
@@ -1210,7 +1286,7 @@ bool Replicator::authorHoldsBody(GameWorld* gw, u32 localId, const Key& k,
     // not ours to judge. The second case matters as much as the first - a cell
     // whose owner has sent no census is unspoken-for, not empty, and treating
     // silence as absence is the whole ghost mechanism.
-    if (owner != localId && owner == censusOwner_) return false;
+    if (owner != localId && npcCensusLedger_.fresh(owner, nowMs())) return false;
     // INCUMBENT HOLDS. A body the peer's stream is already writing is the peer's,
     // whatever this cell verdict says, because the verdict is not a shared fact:
     // each side evaluates it against ITS OWN copy's position, and the two copies
@@ -1511,18 +1587,18 @@ void Replicator::pruneAttention(const std::set<Key>& seen) {
     }
 }
 
-void Replicator::reconcileProxy(Character* c, const EntityState& st,
+void Replicator::reconcileProxy(GameWorld* gw, Character* c, const EntityState& st,
                                 const std::map<Character*, Key>& keyOf) {
     std::map<Character*, Key>::const_iterator pk = keyOf.find(c);
     if (pk == keyOf.end()) return;
     // st carries the LOCAL enumeration's hand; the census row answers to the
     // stream key, so the drift is measured and the park keyed by that.
-    float drift = parkDivergedCopy(c, st, pk->second);
+    float drift = parkDivergedCopy(gw, c, st, pk->second);
     if (censusFreezeAi_ && drift >= 0.0f)
         censusFreezeDivergedAi(c, pk->second, drift);
 }
 
-float Replicator::parkDivergedCopy(Character* c, const EntityState& st, const Key& k) {
+float Replicator::parkDivergedCopy(GameWorld* gw, Character* c, const EntityState& st, const Key& k) {
     // v38 pack-hidden fix: existence culling exempts census-present NPCs, but
     // both clients then run INDEPENDENT sims of the same body - the join's
     // copy can stand somewhere the host's copy isn't (the "pack hidden" save:
@@ -1532,9 +1608,17 @@ float Replicator::parkDivergedCopy(Character* c, const EntityState& st, const Ke
     // host's spot. 120 u default: ABOVE town-schedule divergence (two sims
     // seating the same bar NPC ~50 u apart - run 185524), so only genuinely
     // divergent wanderers (measured 500-900 u) trip it.
+    // Source order is checked before walk, anchor-break, park or freeze.
     if (censusParkDist_ <= 0.0f) return -1.0f;
     std::map<Key, CensusPos>::iterator it = censusPos_.find(k);
     if (it == censusPos_.end()) return -1.0f;
+    const SourceCapture& correction=it->second.source;
+    if (!currentActorSource(correction) ||
+        !npcCensusLedger_.fresh(correction.ownerId,nowMs()) ||
+        (cellAuth_ && (!gw ||
+            authorityFor(gw,it->second.x,it->second.z)!=correction.ownerId)) ||
+        !actorPositionSource(gw,k,correction,it->second.x,it->second.z))
+        return -1.0f;
     // HORIZONTAL divergence only (2026-08-06). This was dist3, and height is the
     // one axis a park cannot correct: park writes the transform, then the engine
     // settles the body onto whatever is underfoot LOCALLY, so a copy the two
@@ -1549,6 +1633,65 @@ float Replicator::parkDivergedCopy(Character* c, const EntityState& st, const Ke
     float d  = std::sqrt(ddx * ddx + ddz * ddz);
     float dv = std::fabs(st.y - it->second.y);
     unsigned long nowP = nowMs();
+#ifdef KENSHICOOP_NET_DIAG
+    // Read-only census-park evidence: 32 episodes/process, 4/binding, fixed 16
+    // slots. Reserve the immediate post and next native read even at the cap.
+    // The next read precedes this call's correction; it is not settled success.
+    struct ParkRead { Character* actor; Key key; unsigned long postMs;
+        unsigned int episodes, episode; bool pending; };
+    static ParkRead parkReads[16] = {};
+    static unsigned int parkEpisodes = 0;
+    ParkRead* parkRead = 0;
+    for (unsigned int pi=0; pi<16; ++pi)
+        if (parkReads[pi].actor==c && parkReads[pi].key==k) parkRead=&parkReads[pi];
+    const auto tracePark = [&](const char* phase, unsigned int episode, int result) {
+        EntityState remote = {};
+        remote.hType=k.t; remote.hContainer=k.c; remote.hContainerSerial=k.cs;
+        remote.hIndex=k.i; remote.hSerial=k.s; remote.task=TASK_NONE;
+        std::map<Key,Driven>::const_iterator drive=targets_.find(k);
+        const bool latest=drive!=targets_.end() && drive->second.interp.latest(cfg_, &remote, 0, 0, 0);
+        std::map<Key,u32>::const_iterator source=censusSource_.find(k);
+        const u32 author=source!=censusSource_.end()?source->second:OWNER_ID_ALL;
+        typedef NpcCensusLedger<InboundNpcCensus> Ledger;
+        const Ledger::Entries& authors=npcCensusLedger_.entries();
+        Ledger::Entries::const_iterator receipt=authors.find(author);
+        std::map<Key,CensusFix>::const_iterator fix=censusFix_.find(k);
+        std::map<Key,unsigned long>::const_iterator frozen=censusFrozen_.find(k);
+        float nx=0,ny=0,nz=0;
+        const bool native=engine::readPos(c,&nx,&ny,&nz);
+        char line[1600];
+        _snprintf(line,sizeof(line)-1,
+            "[census-park-read] phase=%s episode=%u now=%lu key=%u,%u,%u,%u,%u world=%p load=%u localId=%u cellAuth=%d author=%u authorFresh=%d authorAge=%lu row=%.2f,%.2f,%.2f rowAuthority=%u nativeAuthority=%u native=%d:%.2f,%.2f,%.2f stream=%d fresh=%d streamOwner=%u ingestAge=%lu driveDest=%d:%.2f,%.2f,%.2f halted=%d detached=%d issued=%u applied=%d bad=%d censusDest=%d:%.2f,%.2f walkAge=%lu frozen=%d freezeAge=%lu freezeEnabled=%d result=%d",
+            phase,episode,nowP,k.t,k.c,k.cs,k.i,k.s,(void*)gw,readyLoadIdOut_,localId_,
+            cellAuth_?1:0,author,npcCensusLedger_.fresh(author,nowP)?1:0,
+            receipt!=authors.end()?nowP-receipt->second.received:0,
+            it->second.x,it->second.y,it->second.z,
+            authorityFor(gw,it->second.x,it->second.z),
+            native?authorityFor(gw,nx,nz):OWNER_ID_ALL,native?1:0,nx,ny,nz,
+            latest?1:0,drive!=targets_.end()&&drive->second.fresh?1:0,
+            drive!=targets_.end()?drive->second.streamOwner:OWNER_ID_ALL,
+            drive!=targets_.end()?nowP-drive->second.lastSeenMs:0,
+            drive!=targets_.end()&&drive->second.haveDest?1:0,
+            drive!=targets_.end()?drive->second.dx:0,drive!=targets_.end()?drive->second.dy:0,
+            drive!=targets_.end()?drive->second.dz:0,
+            drive!=targets_.end()&&drive->second.walkHalted?1:0,
+            drive!=targets_.end()&&drive->second.detached?1:0,
+            drive!=targets_.end()?(unsigned int)drive->second.issuedTask:(unsigned int)TASK_NONE,
+            drive!=targets_.end()&&drive->second.taskApplied?1:0,
+            drive!=targets_.end()&&drive->second.taskBad?1:0,
+            fix!=censusFix_.end()&&fix->second.haveDest?1:0,
+            fix!=censusFix_.end()?fix->second.dx:0,fix!=censusFix_.end()?fix->second.dz:0,
+            fix!=censusFix_.end()&&fix->second.walkMs?nowP-fix->second.walkMs:0,
+            frozen!=censusFrozen_.end()?1:0,
+            frozen!=censusFrozen_.end()?nowP-frozen->second:0,censusFreezeAi_?1:0,result);
+        line[sizeof(line)-1]=0; coop::logLine(line);
+        engine::logPoseObservation(phase,remote,c);
+    };
+    if (parkRead && parkRead->pending && nowP!=parkRead->postMs) {
+        tracePark("census-park-next",parkRead->episode,-1);
+        parkRead->pending=false;
+    }
+#endif
     // One threshold to start correcting, a closer one to stop. A single line
     // would make the walk band below stutter for exactly the reason it exists:
     // the body walks until it is a hair inside the line, we stop ordering, the
@@ -1596,12 +1739,22 @@ float Replicator::parkDivergedCopy(Character* c, const EntityState& st, const Ke
         // census rows - the only thing the join can know about an unstreamed
         // body's motion, since the census carries position and nothing else.
         float stepX = 0.0f, stepZ = 0.0f, hostSpd = 0.0f;
-        std::map<Key, CensusPos>::iterator pv = censusPrev_.find(k);
-        if (pv != censusPrev_.end() && censusPrevMs_ &&
-            censusRecvMs_ > censusPrevMs_) {
+        std::map<Key, u32>::const_iterator source = censusSource_.find(k);
+        typedef NpcCensusLedger<InboundNpcCensus> Ledger;
+        const Ledger::Entries& authors = npcCensusLedger_.entries();
+        Ledger::Entries::const_iterator author = source != censusSource_.end()
+            ? authors.find(source->second) : authors.end();
+        std::map<CensusSourceKey, CensusPos>::const_iterator pv =
+            source != censusSource_.end()
+                ? censusPrev_.find(CensusSourceKey(source->second, k)) : censusPrev_.end();
+        if (author != authors.end() && pv != censusPrev_.end() &&
+            author->second.havePrevious &&
+            npcCensusLedger_.fresh(author->first, nowP) &&
+            (unsigned long)(author->second.received - author->second.previousReceived) != 0) {
             stepX = it->second.x - pv->second.x;
             stepZ = it->second.z - pv->second.z;
-            float dt = (float)(censusRecvMs_ - censusPrevMs_) / 1000.0f;
+            float dt = (float)(unsigned long)(author->second.received -
+                author->second.previousReceived) / 1000.0f;
             // Converted OUT of world units per second and INTO the engine's
             // speed scale: the step is real displacement and so already carries
             // the game-speed multiplier, while walkTo commands a speed the
@@ -1634,7 +1787,8 @@ float Replicator::parkDivergedCopy(Character* c, const EntityState& st, const Ke
             float spd  = base + d;          // wider gap, harder catch-up
             float cap  = base * 2.5f;       // ...but never a teleport on legs
             if (spd > cap) spd = cap;
-            engine::walkTo(c, tx, it->second.y, tz, spd);
+            if (!engine::walkTo(c,tx,it->second.y,tz,spd)) return -1.0f;
+            commitActorPosition(k,correction);
             f.haveDest = true; f.dx = tx; f.dz = tz;
             ++censusWalks_;
             static unsigned long walkLogTick = 0; // main-thread only, ~1 line/s
@@ -1713,6 +1867,7 @@ float Replicator::parkDivergedCopy(Character* c, const EntityState& st, const Ke
         }
         f.px = st.x; f.pz = st.z;
         f.haveDest = false; // a teleport invalidates any walk destination
+        f.walkMs = 0; // the invalidated walk must not exempt this park from freeze's halt
     }
     // Anchor break (world_parity 2026-07-17): a census copy chained/caged at
     // the WRONG fixture (cross-client furniture identity is unreliable) is
@@ -1724,6 +1879,22 @@ float Replicator::parkDivergedCopy(Character* c, const EntityState& st, const Ke
     // Lungrot re-anchored kind=3 at d~450-520 on EVERY 5 s park, forever).
     // The divergence freeze below keeps the parked body inert instead; the
     // lock-state stream still owns the shackle item itself.
+#ifdef KENSHICOOP_NET_DIAG
+    if (!parkRead && parkEpisodes<32) {
+        for (unsigned int pi=0; pi<16; ++pi) {
+            if (!parkReads[pi].actor) {
+                parkRead=&parkReads[pi]; parkRead->actor=c; parkRead->key=k;
+                break;
+            }
+        }
+    }
+    const bool traceEpisode=parkRead && !parkRead->pending &&
+        parkRead->episodes<4 && parkEpisodes<32;
+    if (traceEpisode) {
+        ++parkRead->episodes; parkRead->episode=++parkEpisodes;
+        tracePark("census-park-pre",parkRead->episode,-1);
+    }
+#endif
     engine::FurnitureRead lfr;
     bool anchored = engine::readFurniture(c, &lfr) && lfr.valid && lfr.kind != 0;
     if (anchored) {
@@ -1735,7 +1906,15 @@ float Replicator::parkDivergedCopy(Character* c, const EntityState& st, const Ke
             k.i, k.s, nm, lfr.kind, d);
         b[sizeof(b) - 1] = '\0'; coop::logLine(b);
     }
-    if (engine::park(c, it->second.x, it->second.y, it->second.z, st.heading)) {
+    const bool parked=engine::park(c,it->second.x,it->second.y,it->second.z,st.heading);
+#ifdef KENSHICOOP_NET_DIAG
+    if (traceEpisode) {
+        tracePark("census-park-post",parkRead->episode,parked?1:0);
+        parkRead->postMs=nowP; parkRead->pending=true;
+    }
+#endif
+    if (parked) {
+        commitActorPosition(k,correction);
         ++censusParks_;
         static unsigned long logTick = 0; // main-thread only, ~4 lines/s
         unsigned long now = nowMs();
@@ -1778,15 +1957,69 @@ void Replicator::censusFreezeDivergedAi(Character* c, const Key& k, float drift)
     bool over = (drift > censusParkDist_); // censusParkDist_ > 0 implied (drift >= 0)
     std::map<Key, unsigned long>::iterator it = censusFrozen_.find(k);
     bool wasFrozen = (it != censusFrozen_.end());
+#ifdef KENSHICOOP_NET_DIAG
+    // Observe the actual freeze branch once per recorded park attempt, not
+    // merely its configuration. Fixed storage; 32 groups/process, 4/binding.
+    struct FreezeRead { Character* actor; Key key; unsigned long parkMs;
+        unsigned int lines; };
+    static FreezeRead freezeReads[16]={};
+    static unsigned int freezeLines=0;
+    std::map<Key,unsigned long>::const_iterator parked=parkMs_.find(k);
+    FreezeRead* freezeRead=0;
+    if (parked!=parkMs_.end() && freezeLines<32) {
+        for (unsigned int fi=0; fi<16; ++fi)
+            if (freezeReads[fi].actor==c && freezeReads[fi].key==k)
+                freezeRead=&freezeReads[fi];
+        if (!freezeRead) for (unsigned int fi=0; fi<16; ++fi) {
+            if (!freezeReads[fi].actor) {
+                freezeRead=&freezeReads[fi]; freezeRead->actor=c; freezeRead->key=k;
+                break;
+            }
+        }
+    }
+    const bool traceFreeze=freezeRead && freezeRead->lines<4 &&
+        (freezeRead->parkMs!=parked->second ||
+         (wasFrozen && !over && now-it->second>=HOLD_MS));
+    const auto readFreeze=[&](const char* branch, bool suspendCalled, bool haltCalled) {
+        if (!traceFreeze) return;
+        ++freezeLines; ++freezeRead->lines; freezeRead->parkMs=parked->second;
+        std::map<Key,CensusFix>::const_iterator fix=censusFix_.find(k);
+        EntityState remote={};
+        remote.hType=k.t; remote.hContainer=k.c; remote.hContainerSerial=k.cs;
+        remote.hIndex=k.i; remote.hSerial=k.s; remote.task=TASK_NONE;
+        std::map<Key,Driven>::const_iterator drive=targets_.find(k);
+        if (drive!=targets_.end()) drive->second.interp.latest(cfg_, &remote, 0, 0, 0);
+        char line[720];
+        _snprintf(line,sizeof(line)-1,
+            "[census-freeze-read] branch=%s now=%lu key=%u,%u,%u,%u,%u parkStamp=%lu parkAge=%lu load=%u over=%d wasFrozen=%d frozen=%d suspendCalled=%d haltCalled=%d walkStamp=%lu walkAge=%lu censusDest=%d:%.2f,%.2f fresh=%d streamOwner=%u",
+            branch,now,k.t,k.c,k.cs,k.i,k.s,parked->second,now-parked->second,
+            readyLoadIdOut_,over?1:0,wasFrozen?1:0,censusFrozen_.count(k)?1:0,
+            suspendCalled?1:0,haltCalled?1:0,
+            fix!=censusFix_.end()?fix->second.walkMs:0,
+            fix!=censusFix_.end()&&fix->second.walkMs?now-fix->second.walkMs:0,
+            fix!=censusFix_.end()&&fix->second.haveDest?1:0,
+            fix!=censusFix_.end()?fix->second.dx:0,fix!=censusFix_.end()?fix->second.dz:0,
+            drive!=targets_.end()&&drive->second.fresh?1:0,
+            drive!=targets_.end()?drive->second.streamOwner:OWNER_ID_ALL);
+        line[sizeof(line)-1]=0; coop::logLine(line);
+        engine::logPoseObservation(branch,remote,c);
+    };
+#endif
     if (over) {
         censusFrozen_[k] = now;                 // (re)arm / refresh the hold
         if (!wasFrozen) engine::endAction(c);   // drop the in-progress flee/attack once
     } else if (wasFrozen) {
         if ((now - it->second) >= HOLD_MS) {    // settled: release, resume local AI
             censusFrozen_.erase(it);
+#ifdef KENSHICOOP_NET_DIAG
+            readFreeze("census-freeze-release",false,false);
+#endif
             return;
         }
     } else {
+#ifdef KENSHICOOP_NET_DIAG
+        readFreeze("census-freeze-idle",false,false);
+#endif
         return;                                 // never diverged: leave local AI alone
     }
     engine::addAiSuspend(c);                     // quiesce AI decisions this tick
@@ -1803,6 +2036,9 @@ void Replicator::censusFreezeDivergedAi(Character* c, const Key& k, float drift)
     bool walking = wf != censusFix_.end() && wf->second.walkMs != 0 &&
                    (now - wf->second.walkMs) < 1500;
     if (!walking) engine::haltMovement(c);
+#ifdef KENSHICOOP_NET_DIAG
+    readFreeze(walking?"census-freeze-walk-exempt":"census-freeze-halt-called",true,!walking);
+#endif
     static unsigned long logTick = 0;           // main-thread only, ~4 lines/s
     if ((now - logTick) >= 250) {
         logTick = now;

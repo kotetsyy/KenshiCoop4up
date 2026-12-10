@@ -23,6 +23,9 @@ Scenario* makeScenario(const std::string& name) {
     if ((s = makeCharStateScenario(name))) return s;
     if ((s = makeBuildingScenario(name)))  return s;
     if ((s = makeSessionScenario(name)))   return s;
+    if ((s = makeProceduralScenario(name))) return s;
+    if ((s = makeEnvironmentItemsScenario(name))) return s;
+    if ((s = makeEnvironmentVisitScenario(name))) return s;
     return 0;
 }
 

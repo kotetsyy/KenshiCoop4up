@@ -28,10 +28,10 @@
 #define BOOST_SYSTEM_NO_DEPRECATED 1
 
 #include "Engine.h"
+#include "EngineProcedural.h"
 // Phase 5a domain split: the adapter re-includes the narrow public headers carved
 // out of Engine.h so the domain TUs (which define these entry points) still see
 // their declarations.
-#include "EngineUi.h"
 #include "EngineScenario.h"
 #include "EngineProbe.h"
 #include "EngineFaults.h" // Phase 5c: typed, throttled SEH-fault accounting
@@ -43,7 +43,7 @@
 #include <kenshi/GameWorld.h>       // GameWorld::player
 #include <kenshi/PlayerInterface.h> // PlayerInterface::playerCharacters
 #include <kenshi/CameraClass.h>     // CameraClass (camera-anchored interest, spike 35)
-#include <kenshi/SaveManager.h>     // SaveManager::getSingleton/load/savesExist
+#include <kenshi/SaveManager.h>     // SaveManager::getSingleton/load
 #include <kenshi/SaveInfo.h>        // SaveInfo (the in-game load menu's load(SaveInfo&) overload)
 #include <kenshi/Character.h>       // Character (handle/getPosition/getOrientation/movement)
 #include <kenshi/CharMovement.h>    // CharMovement::_setPositionDirectionAndTeleport/setDestination
@@ -57,7 +57,7 @@
 #include <kenshi/Inventory.h>       // Inventory (Phase 4a container contents)
 #include <kenshi/Item.h>            // Item / InventoryItemBase (quantity/quality/equipped)
 #include <kenshi/CharBody.h>        // CharBody::currentAction / _NV_setCurrentAction
-#include <kenshi/CombatClass.h>     // CombatClass::combatState (active-vs-waiting stance)
+#include <kenshi/combat/CombatClass.h> // CombatClass::combatState (active-vs-waiting stance)
 #include <kenshi/Damages.h>         // Damages (melee hit floats; protocol 45 join-dealt report)
 #include <kenshi/CharStats.h>       // CharStats (protocol 17 stats sync)
 #include <kenshi/Tasker.h>          // Tasker::key() -> TaskType, Tasker::subject (hand)
@@ -91,16 +91,18 @@
 #include <map>     // squad roster pointer->hand baseline (protocol 35)
 #include <set>
 #include <utility>
+#include <deque>
 #include <vector>
-
-// Forward declarations at GLOBAL scope: this header is included before the
-// panel-row headers and only the POINTER types are needed. Declaring them
-// inside coop::engine would create coop::engine::MyGUI and shadow the real one.
-class DataPanelLine_TextEditable;
-namespace MyGUI { class EditBox; }
 
 namespace coop {
 namespace engine {
+
+#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
+typedef RootObjectBase* (__fastcall* NativeNestFactoryProcessFn)(RootObjectFactory*,RootObjectFactory::CreatelistItem*);
+// Observation inside the existing saved-factory seam, not a second native hook.
+RootObjectBase* observeNativeNestFactoryProcess(RootObjectFactory*,
+    RootObjectFactory::CreatelistItem*,NativeNestFactoryProcessFn);
+#endif
 
 // ---- Resolved-function-pointer typedefs (documentation lives at the
 // ---- definitions in EngineInternal.cpp; these are identical re-typedefs) -----------
@@ -108,7 +110,6 @@ namespace engine {
 // SaveManager (save/load, protocols 31-32)
 typedef SaveManager* (__fastcall* SaveMgrGetFn)();
 typedef void         (__fastcall* SaveMgrLoadNameFn)(SaveManager* self, const std::string* name);
-typedef bool         (__fastcall* SaveMgrSavesExistFn)(SaveManager* self);
 typedef void         (__fastcall* SaveMgrSaveNameFn)(SaveManager* self, const std::string* name,
                                                      bool autosave);
 typedef const std::string* (__fastcall* SaveMgrStrFn)(SaveManager* self);
@@ -180,8 +181,8 @@ typedef LockedArmour* (__fastcall* GetShacklesFn)(Character* self);
 // Read-only, and the point of reading it is to make a non-escape diagnosable:
 // a scenario that raises lockpicking and then waits can fail either because the
 // engine rates the attempt at zero or because the AI never tried, and those
-// need opposite fixes. DoorLock is forward-declared only - the pointer comes
-// straight from LockedArmour::lock and is never dereferenced by us.
+// need opposite fixes. This lever passes the forward-declared DoorLock pointer
+// straight from LockedArmour::lock to the engine without inspecting its layout.
 typedef float     (__fastcall* GetLockpickChanceFn)(Character* self,
                                                     DoorLock* victim);
 // Jail-probe read lever: Character::isSlave() -> SlaveStateEnum (0 NOT_SLAVE /
@@ -333,15 +334,6 @@ typedef InventoryGUI* (__fastcall* GetInvGuiFn)(Inventory* self);
 // the whole defer-while-open compromise was built to avoid. Refreshing in the
 // same call, before returning to the engine, closes the window entirely.
 typedef void (__fastcall* InvGuiRefreshFn)(InventoryGUI* self);
-// DataPanelLine_TextEditable::textChanged: the engine's OWN handler that copies
-// its EditBox's live text into the line's s2 string. We call it before reading
-// s2 because s2 otherwise still holds the value the row was SEEDED with, so a
-// typed nick was never seen (session 15:33: the field showed 'moogg' while the
-// harvest kept reading 'nickedit'). Going through the engine also avoids
-// touching MyGUI from this DLL at all - reading the EditBox caption with our
-// own MyGUI copy is what AV'd in v0.57.
-typedef void (__fastcall* LineTextChangedFn)(DataPanelLine_TextEditable* self,
-                                             MyGUI::EditBox* box);
 typedef Faction*  (__fastcall* FacBySidFn)(FactionManager* self, const std::string* sid);
 typedef GameData* (__fastcall* FacGetDataFn)(const Faction* self);
 typedef float (__fastcall* RelGetFn)(FactionRelations* self, Faction* p);
@@ -393,7 +385,6 @@ struct FacLogGate {
 // SaveManager
 extern SaveMgrGetFn        g_getFn;
 extern SaveMgrLoadNameFn   g_loadFn;
-extern SaveMgrSavesExistFn g_savesExistFn;
 extern SaveMgrSaveNameFn   g_saveFn;
 extern SaveMgrStrFn        g_saveMgrCurGameFn;
 extern SaveMgrStrFn        g_saveMgrPathFn;
@@ -533,14 +524,20 @@ extern BldGetRealTownFn     g_bldGetRealTownFn;
 extern TownSetPlayerBldgsFn g_townSetPlayerBldgsFn;
 extern TownRecalcLevelFn    g_townRecalcLevelFn;
 extern TownIsPlayerBldgsFn  g_townIsPlayerBldgsFn;
-extern BuyItemFn g_buyItemOrig;
 
-// Cross-owner trade veto (see Engine.h installXferBlockHook). g_invVetoSuspend
-// is the reentrancy guard: the Replicator's OWN item relocations that re-home a
-// REAL tracked item across the ownership boundary (W3 pickup addItemPtrToInventory,
-// the retired Protocol 37 moveItemBetweenContainers) set it around their tryAddItem
-// call so the veto never refuses a sanctioned sync move (only genuine UI drags).
+// Set by configureInventoryTransactions on the plugin/game thread, never by a
+// native inventory detour. Other threads must not touch player transfer state.
+extern __declspec(thread) bool g_inventoryBookkeepingThread;
+
+// Cross-owner trade veto (see Engine.h installXferBlockHook). Sanctioned sync
+// relocations set g_invVetoSuspend around native calls to suspend veto/capture.
+// This is independent of moveItemBetweenContainers' default reservation guard.
 extern bool g_invVetoSuspend;
+// Whole-bag verdicts reserve the exact bag and its inventory. Loose verdicts reserve
+// the destination's SID/type, including any bag holding matching live contents,
+// because native stack merging may destroy the transferred item's pointer.
+// Native read faults fail closed while a verdict is pending.
+bool transferVerdictPending(Inventory* inventory, Item* item);
 
 // recruitment + squad moves
 extern RecruitFn g_recruitFn;
@@ -583,7 +580,6 @@ extern EquipItemFn      g_equipItemFn;
 extern GetAllSectionsFn g_getSectionsFn;
 extern GetInvGuiFn      g_getInvGuiFn;
 extern InvGuiRefreshFn  g_invGuiRefreshFn;
-extern LineTextChangedFn g_lineTextChangedFn;
 extern GetWeaponFn      g_getPrimaryWeaponFn;
 extern GetWeaponFn      g_getSecondaryWeaponFn;
 extern FacBySidFn       g_facBySidFn;
@@ -688,6 +684,7 @@ Character* findWorkerNear(GameWorld* gw, RootObject* fixture);
 unsigned int readInvItems(Inventory* inv, InvItemEntry* out, Item** outItems,
                           unsigned int maxOut, bool* outTruncated = 0,
                           bool includeNested = false);
+void fillItemProvenance(Item* item, InvItemEntry& entry);
 
 // Item::quality - CONDITION, a 0..100 float, NOT the craft grade (see gradeLevelOf and
 // InvItemEntry::level) - as the wire's integer hundredths, so a pristine item is 10000.

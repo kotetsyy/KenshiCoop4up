@@ -2,7 +2,6 @@
 
 #include "Config.h"
 #include "OwnRanks.h"
-#include "SteamId.h"
 #include "PlayerNick.h"
 #include <cstdlib>
 #include <cstdio>
@@ -10,6 +9,7 @@
 #include <fstream>
 #include <iterator>
 #include <windows.h>
+#include <cstring>
 
 namespace coop {
 namespace {
@@ -177,6 +177,27 @@ bool writeConfigText(const std::string& text) {
 
 } // namespace
 
+bool validSteamPeerId(unsigned long long id) {
+    return (id >> 56) == 1 && ((id >> 52) & 15) == 1 &&
+           ((id >> 32) & 0xfffff) == 1 && (unsigned int)id != 0;
+}
+
+
+namespace {
+void readSteamSettings(Config& c, const std::string& peer) {
+    c.steamPeer = 0;
+    const size_t first = peer.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) return;
+    const size_t last = peer.find_last_not_of(" \t\r\n");
+    const std::string token = peer.substr(first, last - first + 1);
+    if (token.size() != 17 || token.find_first_not_of("0123456789") != std::string::npos) return;
+    const unsigned long long id = _strtoui64(token.c_str(), 0, 10);
+    if (!validSteamPeerId(id)) return;
+    c.steamPeer = id;
+}
+}
+
+
 void loadConfig(Config& c) {
     // coop_config.json (next to the DLL) supplies the interactive-install
     // defaults; env vars still override every one of them (test harness).
@@ -263,6 +284,18 @@ void loadConfig(Config& c) {
         c.worldSync = (env == "1") || (env != "0" && auto_);
     }
 
+    // Shelf/table world items use the Harness reconciliation channel in normal
+    // free play without a special launcher. Scenarios must still opt in.
+#ifdef KENSHICOOP_HARNESS
+    {
+        std::string env = envOr("KENSHICOOP_ENVIRONMENT_ITEMS", "");
+        bool auto_ = (c.scenario == "");
+        c.environmentItems = (env == "1") || (env != "0" && auto_);
+    }
+#else
+    c.environmentItems = false;
+#endif
+
     // Medical sync (phase 2 of the player-combat/medical plan): DEFAULT ON -
     // owner-authoritative vitals for player-squad members + treatment forwarding.
     // Without it, spikes 21-23's truth holds: driven copies' vitals diverge
@@ -327,26 +360,8 @@ void loadConfig(Config& c) {
     // shipped plugin - the manifest (scripts/scenarios.psd1) is the single source
     // of truth for per-scenario channel A/B; see Contract.Tests's DiagEnv guard.
 
-    // Transport: "udp" (default) keeps the stock ENet/UDP path (the whole local
-    // harness runs on it); "steam" tunnels ENet over Steam P2P by SteamID (no
-    // port forwarding / CGNAT-immune). steamPeer is the OTHER player's steamid64
-    // (two-code exchange); steamPing arms the channel-1 reachability spike.
     c.transport = envOr("KENSHICOOP_TRANSPORT", fileOr(f, "transport", "udp").c_str());
-    {
-        std::string raw = envOr("KENSHICOOP_STEAM_PEER", fileOr(f, "steamPeer", "0").c_str());
-        c.steamPeer = 0;
-        c.steamPeers.clear();
-        unsigned long long ids[4];
-        int n = parseSteamId64List(raw, ids, 4);
-        if (n == 0) {
-            // Numeric-only config (test harness / non-community ids).
-            c.steamPeer = (unsigned long long)_strtoui64(raw.c_str(), 0, 10);
-        } else {
-            c.steamPeer = ids[0];
-            for (int i = 1; i < n; ++i) c.steamPeers.push_back(ids[i]);
-        }
-    }
-    c.steamPing = (unsigned long long)_strtoui64(envOr("KENSHICOOP_STEAM_PING", "0").c_str(), 0, 10);
+    readSteamSettings(c, envOr("KENSHICOOP_STEAM_PEER", fileOr(f, "steamPeer", "0").c_str()));
     {
         std::string raw = envOr("KENSHICOOP_PLAYER_NAME", fileOr(f, "playerName", "").c_str());
         std::string nick;
@@ -543,6 +558,7 @@ std::string describeConfig(const Config& c) {
     const Flag flags[] = {
         { "inv",     c.invSync },      { "xfer",    c.xferSync },
         { "blockXfer", c.blockXfer },  { "world",   c.worldSync },
+        { "environmentItems", c.environmentItems },
         { "med",     c.medSync },      { "speed",   c.speedSync },
         { "speedCombatCap", c.speedCombatCap },
         { "stats",   c.statsSync },    { "carry",   c.carrySync },
@@ -599,18 +615,7 @@ void reloadPeerFromFile(Config& c) {
     // toggles at Connect time and are left untouched here.
     std::map<std::string, std::string> f = readConfigFile();
     std::map<std::string, std::string>::const_iterator it;
-    it = f.find("steamPeer");
-    if (it != f.end() && !it->second.empty()) {
-        unsigned long long ids[4];
-        int n = parseSteamId64List(it->second, ids, 4);
-        c.steamPeers.clear();
-        if (n == 0) {
-            c.steamPeer = (unsigned long long)_strtoui64(it->second.c_str(), 0, 10);
-        } else {
-            c.steamPeer = ids[0];
-            for (int i = 1; i < n; ++i) c.steamPeers.push_back(ids[i]);
-        }
-    }
+    readSteamSettings(c, envOr("KENSHICOOP_STEAM_PEER", fileOr(f, "steamPeer", "0").c_str()));
     it = f.find("ip");
     if (it != f.end() && !it->second.empty()) {
         c.ip = it->second;
@@ -634,21 +639,10 @@ void saveConnectMemory(const Config& c) {
     upsertJsonValue(text, "role", jsonQuote(c.isHost ? "host" : "join"));
     std::string trans = c.transport.empty() ? std::string("udp") : c.transport;
     upsertJsonValue(text, "transport", jsonQuote(trans));
-    if (c.steamPeer != 0) {
-        char idbuf[32];
-        _snprintf(idbuf, sizeof(idbuf) - 1, "%llu", (unsigned long long)c.steamPeer);
-        idbuf[sizeof(idbuf) - 1] = '\0';
-        std::string ids = idbuf;
-        for (size_t i = 0; i < c.steamPeers.size(); ++i) {
-            if (c.steamPeers[i] == 0) continue;
-            _snprintf(idbuf, sizeof(idbuf) - 1, "%llu",
-                      (unsigned long long)c.steamPeers[i]);
-            idbuf[sizeof(idbuf) - 1] = '\0';
-            ids += ",";
-            ids += idbuf;
-        }
-        upsertJsonValue(text, "steamPeer", jsonQuote(ids));
-    }
+    char idbuf[32];
+    _snprintf(idbuf, sizeof(idbuf) - 1, "%llu", c.steamPeer);
+    idbuf[sizeof(idbuf) - 1] = '\0';
+    upsertJsonValue(text, "steamPeer", jsonQuote(idbuf));
     if (!c.ip.empty()) upsertJsonValue(text, "ip", jsonQuote(c.ip));
     if (c.port > 0 && c.port <= 65535) {
         char pbuf[16];

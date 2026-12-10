@@ -19,6 +19,24 @@
 # on the join), did the join-side buy against a driven vendor copy work at all
 # - is MEASURED and reported as FINDINGs; those findings gate the 1b/1c design,
 # not this oracle.
+function Test-PoseFixtureOutdoorOwner {
+    param([string]$HostFile, [string]$JoinFile)
+    $why = @()
+    foreach ($side in @(@{ role = 'HOST'; file = $HostFile }, @{ role = 'JOIN'; file = $JoinFile })) {
+        if (-not $side.file -or -not (Test-Path -LiteralPath $side.file)) {
+            $why += "$($side.role): native result missing"; continue
+        }
+        $rows = @(Select-String -LiteralPath $side.file -Pattern 'SCENARIO POSE_OUTDOOR result ' -Encoding UTF8)
+        if ($rows.Count -ne 1) { $why += "$($side.role): expected one native result"; continue }
+        $pattern = "SCENARIO POSE_OUTDOOR result role=$($side.role) pass=1 create=1 reuse=1 local=(\d+\.\d+\.\d+\.\d+\.\d+) nativeRead=1 owner='200-gamedata[.]base' sid='16851-gamedata[.]base' outside=0 floor=0 protected=[1-9]\d* reason=\S+$"
+        if ($rows[0].Line -notmatch $pattern -or $Matches[1] -eq '0.0.0.0.0') {
+            $why += "$($side.role): native ownership, descriptor, reuse or preservation failed"
+        }
+    }
+    return (Add-GateResult -Name 'pose_fixture_outdoor_owner' `
+        -Status $(if ($why.Count) { 'FAIL' } else { 'PASS' }) -Detail ($why -join '; '))
+}
+
 function Get-WalletSeries {
     param([string]$File)
     # rank -> ordered list of @{ t; money }
@@ -500,23 +518,17 @@ function Test-RecruitCtl {
         $s = @($a | Sort-Object)
         return [double]$s[[int]([math]::Floor($s.Count / 2))]
     }
-    # Phase A (owner=host, driver=join) is the DRIVEN-gait regression the user
-    # reported (Adi walked on the join) - a HARD gate. Phase B (owner=join,
-    # driver=host, after a HOST-authored cross-tab transfer) exercises the
-    # author-side control-RELEASE path, which is a separate capability (the
-    # author currently pins the moved body owned unconditionally); it is recorded
-    # ADVISORY here until that release + owner-side run of a just-claimed body
-    # land (a synthetic non-inhabit run has no rank latch, so it is not a
-    # reliable gate).
+    # Both handoff directions must reproduce actual native run motion.
+    # Phase B is no longer advisory: the author releases control to the join.
     foreach ($ph in @(
-        @{ p = 'A'; ownerFile = $HostFile; drvFile = $JoinFile; hard = $true },
-        @{ p = 'B'; ownerFile = $JoinFile; drvFile = $HostFile; hard = $false })) {
+        @{ p = 'A'; ownerFile = $HostFile; drvFile = $JoinFile },
+        @{ p = 'B'; ownerFile = $JoinFile; drvFile = $HostFile })) {
         $own = _ctlSpeeds $ph.ownerFile $ph.p 'own'   $gRegex
         $drv = _ctlSpeeds $ph.drvFile   $ph.p 'drive' $gRegex
         $ownMed = _ctlMedian $own
         $drvMed = _ctlMedian $drv
-        Write-Host ("    FINDING: gait phase={0} owner n={1} med={2} driver n={3} med={4} hard={5}" -f `
-            $ph.p, $own.Count, [math]::Round($ownMed, 2), $drv.Count, [math]::Round($drvMed, 2), $ph.hard)
+        Write-Host ("    FINDING: gait phase={0} owner n={1} med={2} driver n={3} med={4}" -f `
+            $ph.p, $own.Count, [math]::Round($ownMed, 2), $drv.Count, [math]::Round($drvMed, 2))
         $fail = $null
         if ($own.Count -lt 5 -or $ownMed -lt $RUN_MIN) {
             $fail = "phase $($ph.p): owner never ran (n=$($own.Count) med=$([math]::Round($ownMed,2)))"
@@ -525,10 +537,7 @@ function Test-RecruitCtl {
         } elseif ($drvMed -lt ($GAIT_RATIO * $ownMed)) {
             $fail = "phase $($ph.p): driver gait too slow (med=$([math]::Round($drvMed,2)) < $GAIT_RATIO x owner $([math]::Round($ownMed,2))) - walking not running"
         }
-        if ($null -ne $fail) {
-            if ($ph.hard) { $why += $fail }
-            else { Write-Host "    ADVISORY: $fail (author-side control-release follow-up)" }
-        }
+        if ($null -ne $fail) { $why += $fail }
     }
 
     # --- Anti-phantom: a claimed hand must never be proxy-minted ---------------
@@ -550,6 +559,98 @@ function Test-RecruitCtl {
     Write-Host "  RECRUIT-CTL $v - $detail"
     return (Add-GateResult -Name "recruit_ctl" -Status $v `
                 -Metrics @{ phantom = $phantom; flips = $flip } -Detail $detail)
+}
+
+function Test-RecruitAuthority {
+    param([string]$HostFile, [string]$JoinFile)
+    $why = @(); $series = @()
+    $rx = 'SCENARIO RECRUIT COMBAT host=(?<host>[01]) t=(?<t>\d+) .*?samples=(?<samples>\d+) blood=(?<blood>-?[\d.]+) .*?damaged=(?<damaged>[01]) owner=(?<owner>\d+) authority=(?<authority>[01]) victim=(?<hand>\d+(?:,\d+){4})'
+    foreach ($side in @(@{ file=$HostFile; owner=2; host=1 }, @{ file=$JoinFile; owner=1; host=0 })) {
+        $rows = @(
+            foreach ($m in @(Select-String -Path $side.file -Pattern $rx)) {
+                $g=$m.Matches[0].Groups
+                if ([int]$g['t'].Value -lt 30000) { continue }
+                [pscustomobject]@{
+                    t=[int]$g['t'].Value; blood=[double]$g['blood'].Value
+                    wall=(Get-LogTimeMs -Match $m); victim=$g['hand'].Value; host=[int]$g['host'].Value
+                    owner=[int]$g['owner'].Value; authority=[int]$g['authority'].Value
+                    samples=[int]$g['samples'].Value; damaged=[int]$g['damaged'].Value
+                }
+            }
+        )
+        $series += ,$rows
+        if ($rows.Count -lt 20) { $why += "insufficient native ownership samples: $($side.file)" }
+        if (@($rows | Select-Object -ExpandProperty victim -Unique).Count -ne 1 -or
+            @($rows | Where-Object { $_.host -ne $side.host }).Count) {
+            $why += "inconsistent full victim identity or role: $($side.file)"
+        }
+        if (@($rows | Where-Object { $_.owner -ne $side.owner -or $_.authority -ne 1 }).Count) {
+            $why += "handoff did not retain one Client author: $($side.file)"
+        }
+        if ((Test-ScenarioResultPass -File $side.file -Label $(if ($side.host) { 'host' } else { 'join' }) -Required $true) -ne 'PASS') {
+            $why += "native scenario failed: $($side.file)"
+        }
+    }
+    $h=$series[0]; $j=$series[1]; $deltas=@(); $finalDelta=-1.0
+    if ($h.Count -and $j.Count) {
+        $last=$j[-1]
+        if ($last.samples -lt 2 -or $last.damaged -ne 1) {
+            $why += 'real NPC targeting and Client-owned injury were not observed'
+        }
+        foreach ($jr in @($j | Where-Object { $_.t -ge 45000 -and $_.blood -ge 0 })) {
+            $nearest=$null; $dt=751
+            foreach ($hr in $h) {
+                $distance=if ($null -ne $hr.wall -and $null -ne $jr.wall) { [math]::Abs($hr.wall-$jr.wall) } else { 751 }
+                if ($hr.victim -eq $jr.victim -and $hr.blood -ge 0 -and $distance -lt $dt) { $nearest=$hr; $dt=$distance }
+            }
+            if ($null -ne $nearest) { $deltas += [math]::Abs($nearest.blood-$jr.blood) }
+        }
+        if ($h[-1].victim -eq $last.victim -and $null -ne $h[-1].wall -and $null -ne $last.wall -and
+            [Math]::Abs($h[-1].wall - $last.wall) -le 750) {
+            $finalDelta=[math]::Abs($h[-1].blood-$last.blood)
+        } else { $why += 'final native blood rows have no aligned full victim identity' }
+    }
+    $median=-1.0
+    if ($deltas.Count -lt 20) { $why += 'insufficient paired native blood observations' }
+    else {
+        $sorted=@($deltas | Sort-Object)
+        $median=$sorted[[int][math]::Floor($sorted.Count/2)]
+        if ($median -gt 1.5 -or $finalDelta -gt 1.5) {
+            $why += "native blood diverged: median=$median final=$finalDelta"
+        }
+    }
+    $status=if ($why.Count) { 'FAIL' } else { 'PASS' }
+    return (Add-GateResult -Name 'recruit_authority' -Status $status `
+        -Metrics @{ bloodPairs=$deltas.Count; bloodMedian=$median; bloodFinal=$finalDelta } `
+        -Detail ($why -join '; '))
+}
+
+function Test-OwnTabReturn {
+    param([string]$HostFile, [string]$JoinFile)
+    $why=@()
+    $rx='SCENARIO OWN RETURN host=(?<host>[01]) t=(?<t>\d+) fixture=(?<fixture>[01]) sep=(?<sep>-?\d+) back=(?<back>-?\d+) owner=(?<owner>\d+) authority=(?<authority>[01]) moving=(?<moving>\d+)'
+    foreach ($side in @(@{ file=$HostFile; owner=1; host=$true }, @{ file=$JoinFile; owner=2; host=$false })) {
+        $rows=@(Select-String -Path $side.file -Pattern $rx)
+        if ($rows.Count -lt 20) { $why += "insufficient native return samples: $($side.file)" }
+        foreach ($row in $rows) {
+            $g=$row.Matches[0].Groups
+            if ([int]$g['owner'].Value -ne $side.owner -or $g['authority'].Value -ne '1') {
+                $why += "owned-tab return lost its Host author: $($side.file)"; break
+            }
+        }
+        if ($rows.Count) {
+            $g=$rows[-1].Matches[0].Groups
+            if ([int]$g['moving'].Value -lt 3) { $why += "actual native movement missing: $($side.file)" }
+            if ($side.host -and ($g['fixture'].Value -ne '1' -or $g['sep'].Value -ne '1' -or $g['back'].Value -ne '1')) {
+                $why += 'shared-tab peer fixture or native round-trip did not occur'
+            }
+        }
+        if ((Test-ScenarioResultPass -File $side.file -Label $(if ($side.host) { 'host' } else { 'join' }) -Required $true) -ne 'PASS') {
+            $why += "native return scenario failed: $($side.file)"
+        }
+    }
+    $status=if ($why.Count) { 'FAIL' } else { 'PASS' }
+    return (Add-GateResult -Name 'own_tab_return' -Status $status -Detail ($why -join '; '))
 }
 
 # Test-CampApproach (Phase 2 crash-hardening SOAK): validate the fix MECHANISMS
@@ -971,6 +1072,7 @@ function Get-GTimeSeries {
             paused  = [int]$m.Matches[0].Groups[4].Value
             ok      = [int]$m.Matches[0].Groups[5].Value
             t       = [long]$m.Matches[0].Groups[6].Value
+            wall    = Get-LogTimeMs -Match $m
         })
     }
     return ,$out
@@ -1043,7 +1145,7 @@ function Get-SlewSummary {
     $samples = @()
     foreach ($m in @(Select-String -Path $File -Pattern $rx -ErrorAction SilentlyContinue)) {
         $g = $m.Matches[0].Groups
-        $samples += @{ t    = [TimeSpan]::Parse($g[1].Value)
+        $samples += @{ t    = Get-LogTimeMs -Match $m
                        off  = [math]::Abs([double]$g[2].Value)
                        slew = [double]$g[3].Value }
     }
@@ -1056,7 +1158,7 @@ function Get-SlewSummary {
     }
     $slewSecs = 0
     if ($engaged.Count -gt 0) {
-        $slewSecs = [math]::Round(($engaged[-1].t - $engaged[0].t).TotalSeconds)
+        $slewSecs = [math]::Round(($engaged[-1].t - $engaged[0].t) / 1000.0)
     }
     $last = $samples[-1]
     return @{ peakOffGh = [math]::Round($peakOff, 4); peakSlew = $peakSlew
@@ -1081,21 +1183,22 @@ function Test-TimeSync {
             }
         }
     }
-    $finalOff = $null
-    if ($h.Count -gt 0 -and $j.Count -gt 0) {
-        # Same-scenario elapsed timers start within the run_test launch skew;
-        # pair samples by nearest t (the series are both 1 Hz).
-        $tail = @($j | Where-Object { $_.t -ge ($j[-1].t - 5000) })
+    $finalOff = $null; $alignedPairs = 0
+    if ($h.Count -gt 0 -and $j.Count -gt 0 -and $null -ne $j[-1].wall) {
+        $tail = @($j | Where-Object { $null -ne $_.wall -and $_.wall -ge ($j[-1].wall - 5000) })
         $worst = 0.0
         foreach ($js in $tail) {
-            $near = $h | Sort-Object { [math]::Abs($_.t - $js.t) } | Select-Object -First 1
-            if ($null -eq $near -or [math]::Abs($near.t - $js.t) -gt 1500) { continue }
+            $near = $h | Where-Object { $null -ne $_.wall } |
+                Sort-Object { [math]::Abs($_.wall - $js.wall) } | Select-Object -First 1
+            if ($null -eq $near -or [math]::Abs($near.wall - $js.wall) -gt 1500) { continue }
+            $alignedPairs++
             $d = [math]::Abs($near.hours - $js.hours)
             if ($d -gt $worst) { $worst = $d }
         }
-        $finalOff = [math]::Round($worst, 5)
+        if ($alignedPairs -gt 0) { $finalOff = [math]::Round($worst, 5) }
+        if ($alignedPairs -ne $tail.Count -or $alignedPairs -lt 5) { $why += 'insufficient aligned clock tail pairs (need every tail row and at least five)' }
         if ($worst -gt $TOL) { $why += "final clock offset $finalOff game-hours exceeds tolerance $TOL" }
-    }
+    } else { $why += 'no timestamped clock tail to compare' }
     # Return-to-normal-speed gate (2026-07-10): catching up is only half the
     # contract - the slew must DISENGAGE once converged, leaving BOTH clients
     # at 1x. Join side: the last [time] OFFSET line must read slew~1.0.
@@ -1122,7 +1225,7 @@ function Test-TimeSync {
     Write-Host "  TIME-SYNC $v - finalOffset=$finalOff (tol=$TOL) $detail"
     Write-Host "    FINDING: catch-up $slewNote"
     return (Add-GateResult -Name "time_sync" -Status $v `
-                -Metrics @{ finalOffset = $finalOff } -Detail $detail)
+                -Metrics @{ finalOffset = $finalOff; alignedPairs = $alignedPairs } -Detail $detail)
 }
 
 # Parse the 1 Hz SCENARIO DOOR census into hand -> ordered samples

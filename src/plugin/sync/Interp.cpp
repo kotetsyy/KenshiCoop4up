@@ -25,14 +25,32 @@ InterpConfig::InterpConfig()
       cadenceDelayK(2.0f), maxCadenceDelayMs(1200) {}
 
 EntityInterp::EntityInterp()
-    : count_(0), head_(0), lastArrival_(0),
+    : count_(0), head_(0), lastArrival_(0), maxIntervalMs_(0),
       avgIntervalMs_(50.0f), jitterMs_(0.0f), lagMs_(0.0f), haveLast_(false),
       lastMode_(SM_NONE), lastDelay_(0) {}
 
 void EntityInterp::clear() {
     count_ = 0; head_ = 0; lastArrival_ = 0;
     avgIntervalMs_ = 50.0f; jitterMs_ = 0.0f; lagMs_ = 0.0f;
+    maxIntervalMs_ = 0;
     haveLast_ = false; lastMode_ = SM_NONE; lastDelay_ = 0;
+}
+
+void EntityInterp::retireSource() {
+    clear();
+    source_ = SourceCapture();
+}
+
+bool EntityInterp::commitPosition(const SourceCapture& source) {
+    if (!source.valid()) return false;
+    if (source_.valid()) {
+        if (!source_.sameSource(source) || source.sequence < source_.sequence)
+            return false;
+        if (source.sequence == source_.sequence && empty()) return false;
+    }
+    clear();
+    source_ = source;
+    return true;
 }
 
 const EntityInterp::Snap& EntityInterp::at(int i) const {
@@ -43,7 +61,14 @@ const EntityInterp::Snap& EntityInterp::at(int i) const {
     return ring_[idx];
 }
 
-void EntityInterp::push(const EntityState& e, unsigned long nowMs, unsigned long arrivalMs) {
+bool EntityInterp::push(const EntityState& e, const SourceCapture& source,
+                        unsigned long nowMs, unsigned long arrivalMs) {
+    // A mapped-clock rebase is not a new source capture. Reject stale/full
+    // captures before they can restart history invalidated by a native placement.
+    if (!source.valid() || (source_.valid() &&
+        (!source_.sameSource(source) || source.sequence <= source_.sequence)))
+        return false;
+
     // Wire v35 (send-stamped snapshots): a re-sent capture carries the SAME
     // stamp and a reordered datagram an OLDER one - recording either would
     // insert a zero/negative-duration segment that flattens the velocity
@@ -56,8 +81,9 @@ void EntityInterp::push(const EntityState& e, unsigned long nowMs, unsigned long
     if (count_ > 0) {
         long d = (long)(nowMs - at(count_ - 1).t);
         if (d <= 0) {
-            if (d > -250) return; // duplicate / small reorder: drop
+            if (d > -250) return false; // duplicate / small reorder: drop
             count_ = 0; head_ = 0; lastArrival_ = 0; // mapping rebased: restart
+            maxIntervalMs_ = 0;
         }
     }
 
@@ -87,6 +113,9 @@ void EntityInterp::push(const EntityState& e, unsigned long nowMs, unsigned long
     } else if (arrivalMs != 0) {
         lagMs_ *= 0.99f;
     }
+    const unsigned long gap = count_ > 0 ? nowMs - at(count_ - 1).t : 0;
+    const bool evictsMaximum = count_ == CAP &&
+        at(1).t - at(0).t == maxIntervalMs_;
 
     Snap s;
     s.t = nowMs;
@@ -94,19 +123,32 @@ void EntityInterp::push(const EntityState& e, unsigned long nowMs, unsigned long
     ring_[head_] = s;
     head_ = (head_ + 1) % CAP;
     if (count_ < CAP) ++count_;
+    if (gap >= maxIntervalMs_) {
+        maxIntervalMs_ = gap;
+    } else if (evictsMaximum) {
+        maxIntervalMs_ = 0;
+        for (int i = 1; i < count_; ++i) {
+            const unsigned long retainedGap = at(i).t - at(i - 1).t;
+            if (retainedGap > maxIntervalMs_) maxIntervalMs_ = retainedGap;
+        }
+    }
 
     last_ = e;
     haveLast_ = true;
+    source_ = source;
+    return true;
 }
 
 unsigned long EntityInterp::renderDelay(const InterpConfig& cfg) const {
     // One packet interval of cushion plus a couple jitter deviations, plus the
     // path's queueing lag (v35: ring times are send-stamped, so late arrivals
     // no longer show up in the interval stats - lagMs_ carries them), clamped.
-    float d = avgIntervalMs_ + 2.0f * jitterMs_ + lagMs_;
+    float interval = avgIntervalMs_;
+    if ((float)maxIntervalMs_ > interval) interval = (float)maxIntervalMs_;
+    float d = interval + 2.0f * jitterMs_ + lagMs_;
 
     // The ceiling has to scale with the cadence THIS entity is sent at. A flat
-    // 200 ms is sized for the 20 Hz near band; the round-robin mid band sends
+    // 200 ms covers the dense near band; the round-robin mid band sends
     // every ~500 ms, and once the ceiling is below the send interval, renderTime
     // (now - 200 ms) sits past the newest snapshot for 300 ms of every 500 ms
     // segment, so sample() takes the dead-reckoning branch 60% of the time by
@@ -119,7 +161,7 @@ unsigned long EntityInterp::renderDelay(const InterpConfig& cfg) const {
     // costs it visible lateness, which is the cheaper of the two errors: nobody
     // reads a wandering Paladin as late, everybody reads it as teleporting.
     float cap = (float)cfg.maxDelayMs;
-    float cadence = avgIntervalMs_ * cfg.cadenceDelayK;
+    float cadence = interval * cfg.cadenceDelayK;
     if (cadence > cap) cap = cadence;
     if (cap > (float)cfg.maxCadenceDelayMs) cap = (float)cfg.maxCadenceDelayMs;
 
@@ -146,7 +188,7 @@ bool EntityInterp::sourceMoving() const {
     return (dx * dx + dy * dy + dz * dz) > 0.0004f; // ~2 cm
 }
 
-bool EntityInterp::latest(EntityState* out, float* vx, float* vy, float* vz) const {
+bool EntityInterp::latest(const InterpConfig& cfg, EntityState* out, float* vx, float* vy, float* vz) const {
     if (!haveLast_ || count_ == 0 || out == 0) return false;
     const Snap& newest = at(count_ - 1);
     *out = last_;
@@ -157,10 +199,12 @@ bool EntityInterp::latest(EntityState* out, float* vx, float* vy, float* vz) con
         if (count_ >= 2) {
             const Snap& prev = at(count_ - 2);
             float dt = (float)(newest.t - prev.t);
-            if (dt > 0.0f) {
-                ex = (newest.x - prev.x) * 1000.0f / dt; // units per second
-                ey = (newest.y - prev.y) * 1000.0f / dt;
-                ez = (newest.z - prev.z) * 1000.0f / dt;
+            const float dx = newest.x - prev.x, dy = newest.y - prev.y, dz = newest.z - prev.z;
+            // A source teleport must not turn into a distant native walk lead.
+            if (dt > 0.0f && dx * dx + dy * dy + dz * dz <= cfg.snapDistSq) {
+                ex = dx * 1000.0f / dt; // units per second
+                ey = dy * 1000.0f / dt;
+                ez = dz * 1000.0f / dt;
             }
         }
         if (vx) *vx = ex;

@@ -6,6 +6,7 @@
 
 #include "ScenarioSupport.h"
 #include <cstdlib>  // getenv/atoi - combat_battle size (KENSHICOOP_BATTLE_N)
+#include <cwchar> // bounded Win32 receipt paths for the opt-in scope-loss case
 
 namespace coop {
 namespace {
@@ -1689,22 +1690,124 @@ private:
 // the reason its two copies of the bandit ended up 213 u apart.
 class AssaultTravelScenario : public TimedScenario {
 public:
-    AssaultTravelScenario(const char* name, bool mintVictim, bool aggro = false)
-        : TimedScenario(name, 0), mint_(mintVictim), aggro_(aggro),
+    AssaultTravelScenario(const char* name, bool mintVictim, bool aggro = false,
+                          bool scopeLoss = false)
+        : TimedScenario(name, 0), mint_(mintVictim), aggro_(aggro), scopeLoss_(scopeLoss),
           lastLogMs_(0), lastOrderMs_(0),
           lastWalkMs_(0), lastNearMs_(0), haveOwn_(false), havePeer_(false),
           haveVic_(false), issued_(false), pickFailLogged_(false), outbound_(true),
           spawned_(false), closed_(false), spedUp_(false), hold_(false), lastPickMs_(0),
           lastApproachMs_(0), nFar_(0),
           haveAnchor_(false), ax_(0), ay_(0), az_(0),
-          havePrev_(false), px_(0), py_(0), pz_(0), moved_(0.0f) {}
+          havePrev_(false), px_(0), py_(0), pz_(0), moved_(0.0f),
+          started_(false), failed_(false), world_(0), load_(0),
+          ownOwner_(MAX_PLAYERS), peerOwner_(MAX_PLAYERS),
+          scopeBornMs_(scopeLoss ? GetTickCount64() : 0), scopeAdmittedMs_(0),
+          scopeHostProbeMs_(0), scopeJoinProbeMs_(0), scopeTriggerAt_(0),
+          scopeAttemptMs_(0), scopeResultMs_(0), scopeLossMs_(0), scopeNextLogMs_(0),
+          scopeSequence_(0), scopeNativeCalls_(0), scopeRejections_(0),
+          scopeProbed_(false), scopePeerProbed_(false), scopeArmed_(false),
+          scopeAttempted_(false), scopeAccepted_(false), scopeLost_(false) {
+        memset(ownHand_, 0, sizeof(ownHand_));
+        memset(peerHand_, 0, sizeof(peerHand_));
+        memset(ownCanonical_, 0, sizeof(ownCanonical_));
+        memset(peerCanonical_, 0, sizeof(peerCanonical_));
+        scopeBarrier_[0] = 0;
+        memset(&scopeOwnReceipt_, 0, sizeof(scopeOwnReceipt_));
+        memset(&scopePeerReceipt_, 0, sizeof(scopePeerReceipt_));
+        memset(scopeNpc_, 0, sizeof(scopeNpc_));
+        memset(scopeNpcCanonical_, 0, sizeof(scopeNpcCanonical_));
+    }
 
-    virtual void onGameplay(const ScenarioContext& ctx) { latchLeaders(ctx); }
+    virtual bool requiresPairedWorld() const { return aggro_; }
+    virtual unsigned long completionHoldMs() const {
+        // JOIN observes 76s; HOST needs 85s. Keep a successful peer alive after
+        // RESULT so its intentional exit cannot invalidate HOST's observation.
+        return aggro_ && !failed_ && passed_ ? 30000 : Scenario::completionHoldMs();
+    }
+    virtual bool readyToStart(const ScenarioContext& ctx) {
+        if (!aggro_) return true;
+        if (failed_ || started_ || !aggroScopeLive(ctx)) return false;
+
+        // Never carry pre-transfer candidates across admission attempts. The
+        // tab leaders must belong to this completed paired native world.
+        haveOwn_ = havePeer_ = false;
+        ownOwner_ = peerOwner_ = MAX_PLAYERS;
+        memset(ownHand_, 0, sizeof(ownHand_));
+        memset(peerHand_, 0, sizeof(peerHand_));
+        memset(ownCanonical_, 0, sizeof(ownCanonical_));
+        memset(peerCanonical_, 0, sizeof(peerCanonical_));
+        scopeNative(ctx, "admission_squad_capture", true);
+        EntityState sq[MAX_LOG];
+        unsigned int n = engine::captureSquad(ctx.gw, false, sq, MAX_LOG);
+        scopeNative(ctx, "admission_squad_capture", false, n > 0);
+        const unsigned int ownRank = ctx.isHost ? 0u : 1u;
+        int own = tabLeaderIdx(sq, n, ownRank);
+        int peer = tabLeaderIdx(sq, n, ownRank == 0u ? 1u : 0u);
+        if (own >= 0) handFromEntity(sq[own], ownHand_);
+        if (peer >= 0) handFromEntity(sq[peer], peerHand_);
+        if (own < 0 || peer < 0 || !ctx.queryClaimedActor) return false;
+        // The authoritative adapter resolves the full local native hand and
+        // reads it back before returning its authenticated owner/canonical key.
+        scopeNative(ctx, "admission_claimed_actors", true);
+        haveOwn_ = ctx.queryClaimedActor(ownHand_, &ownOwner_, ownCanonical_) &&
+            ownOwner_ == ctx.localId;
+        havePeer_ = ctx.queryClaimedActor(peerHand_, &peerOwner_, peerCanonical_) &&
+            peerOwner_ < MAX_PLAYERS && peerOwner_ != ctx.localId &&
+            (ctx.isHost || peerOwner_ == 0);
+        scopeNative(ctx, "admission_claimed_actors", false, haveOwn_ && havePeer_);
+        return haveOwn_ && havePeer_ &&
+            memcmp(ownHand_, peerHand_, sizeof(ownHand_)) != 0 &&
+            memcmp(ownCanonical_, peerCanonical_, sizeof(ownCanonical_)) != 0;
+    }
+    virtual void onAdmissionFailed(const ScenarioContext& ctx) {
+        if (aggro_) failAggro(ctx, "paired_world_or_native_participants_not_ready");
+    }
+
+    virtual void onGameplay(const ScenarioContext& ctx) {
+        // mint_aggro has no pre-admission native preparation or retained pins.
+        if (!aggro_) latchLeaders(ctx);
+    }
 
     virtual void onStart(const ScenarioContext& ctx) {
-        latchLeaders(ctx);
-        Character* ld = engine::leader(ctx.gw);
+        if (aggro_) {
+            scopeNative(ctx, "start_claimed_actors", true);
+            if (failed_ || started_ || !aggroScopeLive(ctx) || !haveOwn_ || !havePeer_ ||
+                ctx.localId != ownOwner_ ||
+                !aggroActorCurrent(ctx, ownHand_, ownCanonical_, ownOwner_) ||
+                !aggroActorCurrent(ctx, peerHand_, peerCanonical_, peerOwner_)) {
+                failAggro(ctx, "paired_world_or_native_participants_not_ready");
+                return;
+            }
+            scopeNative(ctx, "start_claimed_actors", false);
+            world_ = ctx.worldToken; load_ = ctx.loadId; started_ = true;
+        } else {
+            latchLeaders(ctx);
+        }
+        scopeNative(ctx, "anchor_read", true);
+        Character* ld = aggro_ ? ownLeader(ctx) : engine::leader(ctx.gw);
         if (ld && engine::readPos(ld, &ax_, &ay_, &az_)) haveAnchor_ = true;
+        scopeNative(ctx, "anchor_read", false, haveAnchor_);
+        if (aggro_) {
+            if (!haveAnchor_) {
+                failAggro(ctx, "pinned_native_anchor_unreadable");
+                return;
+            }
+            logAggroScope(ctx, "admitted", "current_native_participants");
+            if (scopeLoss_) {
+                scopeAdmittedMs_ = GetTickCount64();
+                const wchar_t* barrier = _wgetenv(L"KENSHICOOP_NATIVE_AGGRO_SCOPE_BARRIER");
+                if (!barrier || wcslen(barrier) >= _countof(scopeBarrier_) ||
+                    !((wcslen(barrier) > 3 && barrier[1] == L':' &&
+                       (barrier[2] == L'\\' || barrier[2] == L'/')) ||
+                      (barrier[0] == L'\\' && barrier[1] == L'\\'))) {
+                    failAggro(ctx, "missing_absolute_scope_barrier");
+                    return;
+                }
+                wcscpy(scopeBarrier_, barrier);
+                logScopeLoss(ctx, "admitted", "none", true, "current_native_participants");
+            }
+        }
         char b[176]; _snprintf(b, sizeof(b) - 1,
             "SCENARIO TRAVELFIGHT anchor=%.1f,%.1f,%.1f have=%d mint=%d",
             ax_, ay_, az_, haveAnchor_ ? 1 : 0, mint_ ? 1 : 0);
@@ -1712,7 +1815,30 @@ public:
     }
 
     virtual bool onTick(const ScenarioContext& ctx) {
-        if (!haveOwn_ || !havePeer_) latchLeaders(ctx);
+        if (aggro_) {
+            if (failed_) return true;
+            // Check scope before any native resolver/read/action, including the
+            // evidence path. Failure deliberately performs no native cleanup.
+            if (!started_ || !aggroScopeLive(ctx) || ctx.worldToken != world_ ||
+                ctx.loadId != load_ || ctx.localId != ownOwner_)
+                return scopeLoss_ ? rejectScopeLoss(ctx)
+                                  : failAggro(ctx, "paired_world_or_load_changed");
+            // Once loss is latched, even a fast successful reconnect must not
+            // reopen native access to the old fixture. Waiting after the
+            // controlled trigger likewise needs only fresh scalar scope data.
+            if (scopeLoss_ && (scopeLost_ || scopeAttempted_ ||
+                (scopeArmed_ && GetTickCount64() >= scopeTriggerAt_ && ctx.isHost)))
+                return waitScopeLoss(ctx);
+            scopeNative(ctx, "tick_claimed_actors", true);
+            if (!aggroActorCurrent(ctx, ownHand_, ownCanonical_, ownOwner_))
+                return failAggro(ctx, "pinned_own_native_actor_lost");
+            if (!aggroActorCurrent(ctx, peerHand_, peerCanonical_, peerOwner_))
+                return failAggro(ctx, "pinned_peer_native_actor_lost");
+            scopeNative(ctx, "tick_claimed_actors", false);
+        } else if (!haveOwn_ || !havePeer_) {
+            latchLeaders(ctx);
+        }
+        if (scopeLoss_) return tickScopeLoss(ctx);
         accumulateTravel(ctx);
 
         // HOST, mint variant only: spawn the enemy squad at census range and
@@ -1917,10 +2043,394 @@ private:
     static const float         HOSTILE_REL; // relation written both ways for the aggro squad
     static const float         TRAVEL_SPEED_MULT; // game-speed vote while travelling
 
+    // Opt-in native negative only. Runner supplies a fresh, absolute, local
+    // KENSHICOOP_NATIVE_AGGRO_SCOPE_BARRIER base shared by this one HOST/JOIN.
+    // Files coordinate probes/trigger, NEVER stand in for current scope loss.
+    // v1 receipts are complete same-build POD snapshots, published temp->final
+    // with CREATE_NEW/no replacement; only the runner removes them after logs.
+    // Timeline from admission: HOST spawn >=8s, both genuine NPC probes + arm
+    // <45s, JOIN reconnect at arm.bootMs+3s (at most 2s late), actual loss <=10s
+    // after triggerAt, then >=3s native-free rejection. Hard deadline 60s.
+    // Consumer must pair canonical participant/fixture full5 and bootMs across
+    // both logs, require actual accepted JOIN trigger and BOTH fresh losses,
+    // and reject any native_begin after observed_loss (including reconnect).
+    struct ScopeLossReceipt {
+        u32 version, kind, role, accepted, load, owner, peerOwner, fixtureCount;
+        u64 bornMs, admittedMs, bootMs, world, hostProbeMs, joinProbeMs, triggerAt, attemptMs;
+        unsigned int own[5], peer[5], ownCanonical[5], peerCanonical[5];
+        unsigned int npc[5], npcCanonical[5], fixtures[FAR_N][5];
+    };
+
+    void logScopeLoss(const ScenarioContext& ctx, const char* event, const char* op,
+                      bool ok, const char* reason, const char* snapshot = "current_tick",
+                      const char* detail = "") {
+        if (!scopeLoss_) return;
+        char b[2048]; _snprintf(b, sizeof(b) - 1,
+            "SCENARIO AGGRO_SCOPE_LOSS schema=1 case=mint_aggro_scope_loss seq=%u role=%s event=%s op=%s ok=%d reason=%s snapshot=%s t=%lu bootMs=%I64u bornMs=%I64u admittedMs=%I64u pinnedWorld=%I64u pinnedLoad=%u currentWorld=%I64u currentLoad=%u currentLocal=%u nativeLive=%d paired=%d peerWitness=%d ownOwner=%u own5=%u,%u,%u,%u,%u ownCanon5=%u,%u,%u,%u,%u peerOwner=%u peer5=%u,%u,%u,%u,%u peerCanon5=%u,%u,%u,%u,%u npc5=%u,%u,%u,%u,%u npcCanon5=%u,%u,%u,%u,%u hostProbeMs=%I64u joinProbeMs=%I64u triggerAt=%I64u attemptMs=%I64u triggerResultMs=%I64u triggerAccepted=%d lossMs=%I64u nativeCalls=%u rejections=%u lost=%d%s",
+            ++scopeSequence_, ctx.isHost ? "HOST" : "JOIN", event, op, ok ? 1 : 0, reason,
+            snapshot, ctx.elapsedMs, GetTickCount64(), scopeBornMs_, scopeAdmittedMs_,
+            world_, load_, ctx.worldToken, ctx.loadId, ctx.localId,
+            ctx.gameplayLive ? 1 : 0, ctx.pairedWorldReady ? 1 : 0, ctx.peerReady ? 1 : 0,
+            ownOwner_, ownHand_[0], ownHand_[1], ownHand_[2], ownHand_[3], ownHand_[4],
+            ownCanonical_[0], ownCanonical_[1], ownCanonical_[2], ownCanonical_[3], ownCanonical_[4],
+            peerOwner_, peerHand_[0], peerHand_[1], peerHand_[2], peerHand_[3], peerHand_[4],
+            peerCanonical_[0], peerCanonical_[1], peerCanonical_[2], peerCanonical_[3], peerCanonical_[4],
+            scopeNpc_[0], scopeNpc_[1], scopeNpc_[2], scopeNpc_[3], scopeNpc_[4],
+            scopeNpcCanonical_[0], scopeNpcCanonical_[1], scopeNpcCanonical_[2], scopeNpcCanonical_[3], scopeNpcCanonical_[4],
+            scopeHostProbeMs_, scopeJoinProbeMs_, scopeTriggerAt_, scopeAttemptMs_, scopeResultMs_,
+            scopeAccepted_ ? 1 : 0, scopeLossMs_, scopeNativeCalls_, scopeRejections_, scopeLost_ ? 1 : 0, detail);
+        b[sizeof(b) - 1] = 0; coop::logLine(b);
+    }
+
+    void scopeNative(const ScenarioContext& ctx, const char* op, bool begin, bool ok = true) {
+        if (!scopeLoss_) return;
+        if (begin) ++scopeNativeCalls_;
+        logScopeLoss(ctx, begin ? "native_begin" : "native_end", op, ok, "guarded_native");
+    }
+
+    // -1 is invalid/incomplete/I/O failure; 0 is not published yet; 1 is complete.
+    int readScopeReceipt(const wchar_t* suffix, ScopeLossReceipt& receipt) {
+        wchar_t path[1024]; _snwprintf(path, _countof(path) - 1, L"%s.%s", scopeBarrier_, suffix);
+        path[_countof(path) - 1] = 0;
+        HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
+        if (file == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_NOT_FOUND ? 0 : -1;
+        DWORD bytes = 0;
+        LARGE_INTEGER size;
+        const bool sizeOk = GetFileSizeEx(file, &size) != 0 && size.QuadPart == sizeof(receipt);
+        const bool readOk = sizeOk && ReadFile(file, &receipt, sizeof(receipt), &bytes, 0) != 0;
+        const bool closed = CloseHandle(file) != 0;
+        return readOk && closed && bytes == sizeof(receipt) ? 1 : -1;
+    }
+
+    bool writeScopeReceipt(const wchar_t* suffix, const ScopeLossReceipt& receipt) {
+        wchar_t path[1024], temp[1024];
+        _snwprintf(path, _countof(path) - 1, L"%s.%s", scopeBarrier_, suffix);
+        _snwprintf(temp, _countof(temp) - 1, L"%s.%s.tmp", scopeBarrier_, suffix);
+        path[_countof(path) - 1] = temp[_countof(temp) - 1] = 0;
+        HANDLE file = CreateFileW(temp, GENERIC_WRITE, 0, 0, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, 0);
+        if (file == INVALID_HANDLE_VALUE) return false;
+        DWORD bytes = 0;
+        const bool written = WriteFile(file, &receipt, sizeof(receipt), &bytes, 0) != 0 &&
+            bytes == sizeof(receipt) && FlushFileBuffers(file) != 0;
+        const bool closed = CloseHandle(file) != 0;
+        return written && closed && MoveFileExW(temp, path, MOVEFILE_WRITE_THROUGH) != 0;
+    }
+
+    bool scopeFixtureContains(const ScopeLossReceipt& r, const unsigned int hand[5]) const {
+        if (!r.fixtureCount || r.fixtureCount > FAR_N) return false;
+        for (unsigned int i = 0; i < r.fixtureCount; ++i)
+            if (!memcmp(r.fixtures[i], hand, sizeof(r.fixtures[i]))) return true;
+        return false;
+    }
+
+    bool peerScopeReceiptCurrent(const ScenarioContext& ctx, const ScopeLossReceipt& r) const {
+        const u64 now = GetTickCount64();
+        return r.version == 1 && r.kind == 1 && r.role == (ctx.isHost ? 1u : 0u) &&
+            !r.accepted && !r.triggerAt && !r.attemptMs &&
+            r.world == world_ && r.load == load_ && r.owner == peerOwner_ && r.peerOwner == ownOwner_ &&
+            r.bornMs && r.admittedMs >= r.bornMs && r.admittedMs >= scopeBornMs_ &&
+            r.bootMs >= r.admittedMs && r.bootMs <= now && now - r.admittedMs < 45000 &&
+            ObjectHand::fromObjOrder(r.own).resolvable() && ObjectHand::fromObjOrder(r.peer).resolvable() &&
+            !memcmp(r.ownCanonical, peerCanonical_, sizeof(peerCanonical_)) &&
+            !memcmp(r.peerCanonical, ownCanonical_, sizeof(ownCanonical_)) &&
+            scopeFixtureContains(r, r.npcCanonical) && ObjectHand::fromObjOrder(r.npc).resolvable() &&
+            (ctx.isHost ? (r.joinProbeMs == r.bootMs && r.hostProbeMs == scopeHostProbeMs_)
+                        : (r.hostProbeMs == r.bootMs && !r.joinProbeMs &&
+                           !memcmp(r.npc, r.npcCanonical, sizeof(r.npc))));
+    }
+
+    bool sameScopeReceiptIdentity(const ScopeLossReceipt& a, const ScopeLossReceipt& b) const {
+        return a.version == b.version && a.role == b.role && a.world == b.world &&
+            a.load == b.load && a.owner == b.owner && a.peerOwner == b.peerOwner &&
+            a.bornMs == b.bornMs && a.admittedMs == b.admittedMs &&
+            a.fixtureCount == b.fixtureCount &&
+            !memcmp(a.own, b.own, sizeof(a.own)) && !memcmp(a.peer, b.peer, sizeof(a.peer)) &&
+            !memcmp(a.ownCanonical, b.ownCanonical, sizeof(a.ownCanonical)) &&
+            !memcmp(a.peerCanonical, b.peerCanonical, sizeof(a.peerCanonical)) &&
+            !memcmp(a.npc, b.npc, sizeof(a.npc)) &&
+            !memcmp(a.npcCanonical, b.npcCanonical, sizeof(a.npcCanonical)) &&
+            !memcmp(a.fixtures, b.fixtures, sizeof(a.fixtures));
+    }
+
+    bool probeScopeNpc(const ScenarioContext& ctx) {
+        scopeNative(ctx, "npc_full5_combat_probe", true);
+        Character* npc = engine::resolveCharByHand(scopeNpc_[3], scopeNpc_[4],
+            scopeNpc_[0], scopeNpc_[1], scopeNpc_[2]);
+        unsigned int actual[5] = { 0, 0, 0, 0, 0 };
+        engine::CombatRead combat; memset(&combat, 0, sizeof(combat));
+        const bool ok = npc && engine::readObjectHand(npc, actual) &&
+            !memcmp(actual, scopeNpc_, sizeof(actual)) && engine::readCombat(npc, &combat) && combat.valid;
+        scopeNative(ctx, "npc_full5_combat_probe", false, ok);
+        char detail[192]; _snprintf(detail, sizeof(detail) - 1,
+            " actual5=%u,%u,%u,%u,%u combatRead=%d combatValid=%d inCombat=%d modeActive=%d",
+            actual[0], actual[1], actual[2], actual[3], actual[4], ok ? 1 : 0,
+            combat.valid ? 1 : 0, combat.inCombat ? 1 : 0, combat.modeActive ? 1 : 0);
+        detail[sizeof(detail) - 1] = 0;
+        logScopeLoss(ctx, "native_probe", "npc_full5_combat_probe", ok,
+            "actual_native_npc_readback", "current_tick", detail);
+        return ok;
+    }
+
+    bool pickScopeMintedFixture(const ScenarioContext& ctx) {
+        // The player-nearest mint may be an unrelated natural spawn. Enumerate
+        // actual native census-radius bodies, then ask the existing proxy table
+        // about each real local full5 reference. A returned SELF plus exact
+        // HOST fixture canonical key proves this actual body is the mint; never
+        // resolve a HOST canonical key here or manufacture its local container.
+        static Character* bodies[512];
+        static EntityState states[512];
+        bool truncated = false, picked = false;
+        unsigned int callbacks = 0, unrelated = 0;
+        scopeNative(ctx, "pick_minted_fixture", true);
+        const unsigned int count = engine::listNpcsWide(ctx.gw, 2000.0f, bodies, states, 512, &truncated);
+        for (unsigned int i = 0; ctx.pickMintedProxy && i < count; ++i) {
+            unsigned int reference[5], local[5] = { 0, 0, 0, 0, 0 }, canonical[5] = { 0, 0, 0, 0, 0 };
+            handFromEntity(states[i], reference);
+            float distance = 0;
+            ++callbacks;
+            if (!ctx.pickMintedProxy(reference, local, canonical, &distance)) continue;
+            if (memcmp(reference, local, sizeof(local)) ||
+                !scopeFixtureContains(scopePeerReceipt_, canonical)) {
+                ++unrelated;
+                continue;
+            }
+            memcpy(scopeNpc_, local, sizeof(scopeNpc_));
+            memcpy(scopeNpcCanonical_, canonical, sizeof(scopeNpcCanonical_));
+            picked = true;
+            break;
+        }
+        scopeNative(ctx, "pick_minted_fixture", false, picked);
+        char detail[192]; _snprintf(detail, sizeof(detail) - 1,
+            " searchRefs=%u searchCallbacks=%u searchUnrelated=%u searchTruncated=%d reference5=%u,%u,%u,%u,%u",
+            count, callbacks, unrelated, truncated ? 1 : 0,
+            scopeNpc_[0], scopeNpc_[1], scopeNpc_[2], scopeNpc_[3], scopeNpc_[4]);
+        detail[sizeof(detail) - 1] = 0;
+        logScopeLoss(ctx, "fixture_search", "pick_minted_fixture", picked,
+            picked ? "exact_native_self_and_fixture_canonical" : "exact_fixture_not_yet_discovered",
+            "current_tick", detail);
+        // A partial census can prove an exact body's presence, never its
+        // absence. No match (including truncation) waits only to the same
+        // finite probe deadline; it cannot arm or become expected rejection.
+        return picked;
+    }
+
+    void fillScopeReceipt(const ScenarioContext& ctx) {
+        ScopeLossReceipt& r = scopeOwnReceipt_;
+        r.version = 1; r.kind = 1; r.role = ctx.isHost ? 0u : 1u;
+        r.load = load_; r.owner = ownOwner_; r.peerOwner = peerOwner_;
+        r.bornMs = scopeBornMs_; r.admittedMs = scopeAdmittedMs_;
+        r.world = world_; r.bootMs = GetTickCount64();
+        if (ctx.isHost) scopeHostProbeMs_ = r.bootMs;
+        else scopeJoinProbeMs_ = r.bootMs;
+        r.hostProbeMs = scopeHostProbeMs_; r.joinProbeMs = scopeJoinProbeMs_;
+        memcpy(r.own, ownHand_, sizeof(r.own)); memcpy(r.peer, peerHand_, sizeof(r.peer));
+        memcpy(r.ownCanonical, ownCanonical_, sizeof(r.ownCanonical));
+        memcpy(r.peerCanonical, peerCanonical_, sizeof(r.peerCanonical));
+        memcpy(r.npc, scopeNpc_, sizeof(r.npc));
+        memcpy(r.npcCanonical, scopeNpcCanonical_, sizeof(r.npcCanonical));
+    }
+
+    bool tickScopeLoss(const ScenarioContext& ctx) {
+        if (scopeArmed_) return waitScopeLoss(ctx);
+        if (ctx.elapsedMs >= 45000) return failAggro(ctx, "scope_probe_or_arm_deadline");
+        if (!scopeProbed_) {
+            if (lastLogMs_ && ctx.elapsedMs - lastLogMs_ < 1000) return false;
+            lastLogMs_ = ctx.elapsedMs;
+            if (ctx.isHost) {
+                if (ctx.elapsedMs < SPAWN_AT_MS) return false;
+                if (!spawned_) {
+                    scopeNative(ctx, "spawn_hostile_fixture", true);
+                    spawnFarSquad(ctx);
+                    scopeNative(ctx, "spawn_hostile_fixture", false, nFar_ > 0 && nFar_ <= FAR_N);
+                    if (!nFar_ || nFar_ > FAR_N) return failAggro(ctx, "native_host_fixture_missing");
+                    scopeOwnReceipt_.fixtureCount = nFar_;
+                    memcpy(scopeOwnReceipt_.fixtures, farHands_, nFar_ * sizeof(farHands_[0]));
+                    for (unsigned int i = 0; i < nFar_; ++i) {
+                        memcpy(scopeNpc_, farHands_[i], sizeof(scopeNpc_));
+                        memcpy(scopeNpcCanonical_, farHands_[i], sizeof(scopeNpcCanonical_));
+                        logScopeLoss(ctx, "fixture", "spawn_hostile_fixture", true, "actual_spawn_full5");
+                    }
+                }
+                memcpy(scopeNpc_, farHands_[0], sizeof(scopeNpc_));
+                memcpy(scopeNpcCanonical_, farHands_[0], sizeof(scopeNpcCanonical_));
+            } else {
+                const int read = readScopeReceipt(L"host.probe", scopePeerReceipt_);
+                if (!read) return false;
+                if (read < 0 || !peerScopeReceiptCurrent(ctx, scopePeerReceipt_))
+                    return failAggro(ctx, "invalid_host_probe_receipt");
+                scopeHostProbeMs_ = scopePeerReceipt_.bootMs;
+                if (!pickScopeMintedFixture(ctx)) return false;
+                scopeOwnReceipt_.fixtureCount = scopePeerReceipt_.fixtureCount;
+                memcpy(scopeOwnReceipt_.fixtures, scopePeerReceipt_.fixtures, sizeof(scopeOwnReceipt_.fixtures));
+            }
+            if (!probeScopeNpc(ctx)) return failAggro(ctx, "native_fixture_full5_probe_failed");
+            fillScopeReceipt(ctx);
+            if (!writeScopeReceipt(ctx.isHost ? L"host.probe" : L"join.probe", scopeOwnReceipt_))
+                return failAggro(ctx, "probe_receipt_publication_failed");
+            scopeProbed_ = true;
+            logScopeLoss(ctx, "probe_published", "none", true, "native_probe_complete");
+        }
+        if (!scopePeerProbed_) {
+            const int read = readScopeReceipt(ctx.isHost ? L"join.probe" : L"host.probe", scopePeerReceipt_);
+            if (!read) return false;
+            if (read < 0 || !peerScopeReceiptCurrent(ctx, scopePeerReceipt_) ||
+                scopePeerReceipt_.fixtureCount != scopeOwnReceipt_.fixtureCount ||
+                memcmp(scopePeerReceipt_.fixtures, scopeOwnReceipt_.fixtures, sizeof(scopeOwnReceipt_.fixtures)))
+                return failAggro(ctx, "invalid_paired_probe_receipt");
+            if (ctx.isHost) scopeJoinProbeMs_ = scopePeerReceipt_.bootMs;
+            else scopeHostProbeMs_ = scopePeerReceipt_.bootMs;
+            scopePeerProbed_ = true;
+            logScopeLoss(ctx, "peer_probe", "none", true, "reciprocal_current_native_receipt");
+        }
+        ScopeLossReceipt arm;
+        if (ctx.isHost) {
+            arm = scopeOwnReceipt_; arm.kind = 2; arm.bootMs = GetTickCount64();
+            arm.joinProbeMs = scopeJoinProbeMs_; arm.triggerAt = arm.bootMs + 3000;
+            if (!writeScopeReceipt(L"armed", arm)) return failAggro(ctx, "arm_receipt_publication_failed");
+        } else {
+            const int read = readScopeReceipt(L"armed", arm);
+            if (!read) return false;
+            if (read < 0 || !sameScopeReceiptIdentity(arm, scopePeerReceipt_) || arm.kind != 2 ||
+                arm.accepted || arm.attemptMs || arm.hostProbeMs != scopeHostProbeMs_ ||
+                arm.joinProbeMs != scopeJoinProbeMs_ || arm.bootMs < scopeHostProbeMs_ ||
+                arm.bootMs < scopeJoinProbeMs_ || arm.bootMs > GetTickCount64() ||
+                arm.triggerAt != arm.bootMs + 3000)
+                return failAggro(ctx, "invalid_arm_receipt");
+        }
+        scopeTriggerAt_ = arm.triggerAt; scopeArmed_ = true;
+        logScopeLoss(ctx, "armed", "none", true, "both_native_probes_before_real_reconnect");
+        return false;
+    }
+
+    bool rejectScopeLoss(const ScenarioContext& ctx) {
+        const u64 now = GetTickCount64();
+        if (!scopeLost_) {
+            if (!started_ || !scopeProbed_ || !scopePeerProbed_ || !scopeArmed_ ||
+                now < scopeTriggerAt_ || now > scopeTriggerAt_ + 10000)
+                return failAggro(ctx, "uncontrolled_or_early_scope_loss");
+            scopeLost_ = true; scopeLossMs_ = now;
+            logScopeLoss(ctx, "observed_loss", "scenario_native_dispatch", true, "paired_world_or_load_changed");
+        }
+        return waitScopeLoss(ctx);
+    }
+
+    bool waitScopeLoss(const ScenarioContext& ctx) {
+        const u64 now = GetTickCount64();
+        if (ctx.elapsedMs >= 60000) return failAggro(ctx, "scope_loss_hard_deadline");
+        if (!ctx.isHost && !scopeAttempted_ && !scopeLost_ && now >= scopeTriggerAt_) {
+            if (now > scopeTriggerAt_ + 2000) return failAggro(ctx, "missed_real_reconnect_deadline");
+            // This JOIN-only branch is reached from onTick's SAME current
+            // scope/participant guard, never from the latched-loss branch.
+            if (!probeScopeNpc(ctx)) return failAggro(ctx, "pre_trigger_native_fixture_lost");
+            if (GetTickCount64() > scopeTriggerAt_ + 2000)
+                return failAggro(ctx, "pre_trigger_probe_missed_deadline");
+            scopeAttempted_ = true; scopeAttemptMs_ = GetTickCount64();
+            logScopeLoss(ctx, "trigger_attempt", "reconnectSession", true, "real_join_callback_once");
+            scopeAccepted_ = ctx.reconnectSession && ctx.reconnectSession();
+            scopeResultMs_ = GetTickCount64();
+            ScopeLossReceipt trigger = scopeOwnReceipt_;
+            trigger.kind = 3; trigger.accepted = scopeAccepted_ ? 1u : 0u;
+            trigger.bootMs = scopeResultMs_; trigger.triggerAt = scopeTriggerAt_;
+            trigger.attemptMs = scopeAttemptMs_;
+            // ctx predates the synchronous disconnect/connect. Do NOT resolve,
+            // query actors, clean up NPCs, or infer loss from this stale copy.
+            logScopeLoss(ctx, "trigger_result", "reconnectSession", scopeAccepted_,
+                "callback_return_not_loss_proof", "pre_callback");
+            if (!writeScopeReceipt(L"trigger", trigger)) return failAggro(ctx, "trigger_receipt_publication_failed");
+            if (!scopeAccepted_) return failAggro(ctx, "real_reconnect_callback_rejected");
+            return false;
+        }
+        if (ctx.isHost && !scopeAccepted_) {
+            ScopeLossReceipt trigger;
+            const int read = readScopeReceipt(L"trigger", trigger);
+            if (read < 0) return failAggro(ctx, "incomplete_trigger_receipt");
+            if (read) {
+                if (!sameScopeReceiptIdentity(trigger, scopePeerReceipt_) || trigger.kind != 3 ||
+                    trigger.accepted != 1 || trigger.hostProbeMs != scopeHostProbeMs_ ||
+                    trigger.joinProbeMs != scopeJoinProbeMs_ || trigger.triggerAt != scopeTriggerAt_ ||
+                    trigger.attemptMs < scopeTriggerAt_ || trigger.attemptMs > scopeTriggerAt_ + 2000 ||
+                    trigger.bootMs < trigger.attemptMs || trigger.bootMs > now ||
+                    trigger.bootMs > scopeTriggerAt_ + 10000)
+                    return failAggro(ctx, "invalid_actual_trigger_receipt");
+                scopeAccepted_ = true; scopeAttemptMs_ = trigger.attemptMs; scopeResultMs_ = trigger.bootMs;
+                logScopeLoss(ctx, "trigger_receipt", "reconnectSession", true, "actual_join_acceptance_receipt");
+            }
+        }
+        if (scopeLost_ && scopeAccepted_ && scopeLossMs_ < scopeAttemptMs_)
+            return failAggro(ctx, "scope_loss_preceded_actual_trigger");
+        if (now > scopeTriggerAt_ + 10000 && (!scopeAccepted_ || !scopeLost_))
+            return failAggro(ctx, scopeAccepted_ ? "no_actual_scope_loss" : "missing_actual_trigger");
+        if (scopeLost_ && now >= scopeNextLogMs_) {
+            scopeNextLogMs_ = now + 500; ++scopeRejections_;
+            logScopeLoss(ctx, "rejected", "scenario_native_dispatch", true, "latched_scope_loss_no_native_cleanup");
+        }
+        if (!scopeLost_ && now >= scopeNextLogMs_) {
+            scopeNextLogMs_ = now + 500;
+            logScopeLoss(ctx, "await_loss", "none", true, "current_scope_not_loss_proof");
+        }
+        if (scopeLost_ && scopeAccepted_ && now >= scopeLossMs_ + 3000 && scopeRejections_ >= 2) {
+            passed_ = true;
+            logScopeLoss(ctx, "expected_rejection", "scenario_native_dispatch", true, "real_post_admission_scope_loss");
+            return true;
+        }
+        return false;
+    }
+
     unsigned long assaultAtMs() const { return mint_ ? MINT_ASSAULT_AT_MS : ASSAULT_AT_MS; }
     // At mult=5 a 2.5 s gap between victim polls is 12.5 s of game time - long
     // enough for the enemy to walk in, reach us and wander back out unseen.
     unsigned long pickEveryMs() const { return mint_ ? MINT_PICK_EVERY_MS : ORDER_EVERY_MS; }
+
+    bool aggroScopeLive(const ScenarioContext& ctx) const {
+        return ctx.gw && ctx.gameplayLive && ctx.pairedWorldReady &&
+            ctx.worldToken && ctx.loadId && ctx.localId < MAX_PLAYERS;
+    }
+
+    bool aggroActorCurrent(const ScenarioContext& ctx, const unsigned int local[5],
+                           const unsigned int canonical[5], u32 owner) {
+        u32 actualOwner = MAX_PLAYERS;
+        unsigned int actualCanonical[5] = { 0, 0, 0, 0, 0 };
+        const bool ok = ctx.queryClaimedActor &&
+            ctx.queryClaimedActor(local, &actualOwner, actualCanonical) &&
+            actualOwner == owner &&
+            memcmp(actualCanonical, canonical, sizeof(actualCanonical)) == 0;
+        if (scopeLoss_) {
+            char detail[320]; _snprintf(detail, sizeof(detail) - 1,
+                " requestedOwner=%u requested5=%u,%u,%u,%u,%u requestedCanon5=%u,%u,%u,%u,%u actualOwner=%u actualCanon5=%u,%u,%u,%u,%u",
+                owner, local[0], local[1], local[2], local[3], local[4],
+                canonical[0], canonical[1], canonical[2], canonical[3], canonical[4],
+                actualOwner, actualCanonical[0], actualCanonical[1], actualCanonical[2],
+                actualCanonical[3], actualCanonical[4]);
+            detail[sizeof(detail) - 1] = 0;
+            logScopeLoss(ctx, "actor_check", "queryClaimedActor", ok,
+                "authenticated_full5_readback", "current_tick", detail);
+        }
+        return ok;
+    }
+
+    void logAggroScope(const ScenarioContext& ctx, const char* event, const char* reason) const {
+        char b[768]; _snprintf(b, sizeof(b) - 1,
+            "SCENARIO TRAVELFIGHT admission=%s reason=%s role=%s local=%u pinned=%d world=%I64u load=%u currentWorld=%I64u currentLoad=%u nativeLive=%d paired=%d ownOwner=%u own5=%u,%u,%u,%u,%u ownCanon5=%u,%u,%u,%u,%u peerOwner=%u peer5=%u,%u,%u,%u,%u peerCanon5=%u,%u,%u,%u,%u t=%lu",
+            event, reason, ctx.isHost ? "HOST" : "JOIN", ctx.localId, started_ ? 1 : 0,
+            world_, load_, ctx.worldToken, ctx.loadId,
+            ctx.gameplayLive ? 1 : 0, ctx.pairedWorldReady ? 1 : 0,
+            ownOwner_, ownHand_[0], ownHand_[1], ownHand_[2], ownHand_[3], ownHand_[4],
+            ownCanonical_[0], ownCanonical_[1], ownCanonical_[2], ownCanonical_[3], ownCanonical_[4],
+            peerOwner_, peerHand_[0], peerHand_[1], peerHand_[2], peerHand_[3], peerHand_[4],
+            peerCanonical_[0], peerCanonical_[1], peerCanonical_[2], peerCanonical_[3], peerCanonical_[4],
+            ctx.elapsedMs);
+        b[sizeof(b) - 1] = '\0'; coop::logLine(b);
+    }
+
+    bool failAggro(const ScenarioContext& ctx, const char* reason) {
+        passed_ = false;
+        if (!failed_) {
+            failed_ = true;
+            logAggroScope(ctx, "FAIL", reason);
+            logScopeLoss(ctx, "FAIL", "none", false, reason);
+        }
+        return true;
+    }
 
     // JOIN: the nearest body the replicator MINTED for us. The first cut of this
     // asked "which NPC was absent from the arm-time census", which picked a bar
@@ -2054,9 +2564,15 @@ private:
         engine::CombatRead cr;
         bool ok = engine::readCombatByHand(localHand, &cr);
         bool fight = ok && (cr.inCombat || cr.modeActive);
-        char b[176]; _snprintf(b, sizeof(b) - 1,
-            "SCENARIO TRAVELFIGHT enemystate canon=%u,%u fight=%d read=%d tgt=%u,%u",
+        char b[320]; _snprintf(b, sizeof(b) - 1,
+            "SCENARIO TRAVELFIGHT enemystate canon=%u,%u fight=%d read=%d tgt=%u,%u canon5=%u,%u,%u,%u,%u target5=%u,%u,%u,%u,%u",
             canonHand[3], canonHand[4], fight ? 1 : 0, ok ? 1 : 0,
+            (ok && cr.hasTarget) ? cr.target[3] : 0,
+            (ok && cr.hasTarget) ? cr.target[4] : 0,
+            canonHand[0], canonHand[1], canonHand[2], canonHand[3], canonHand[4],
+            (ok && cr.hasTarget) ? cr.target[0] : 0,
+            (ok && cr.hasTarget) ? cr.target[1] : 0,
+            (ok && cr.hasTarget) ? cr.target[2] : 0,
             (ok && cr.hasTarget) ? cr.target[3] : 0,
             (ok && cr.hasTarget) ? cr.target[4] : 0);
         b[sizeof(b) - 1] = '\0'; coop::logLine(b);
@@ -2143,6 +2659,7 @@ private:
 
     const bool    mint_;
     const bool    aggro_;
+    const bool    scopeLoss_;
     unsigned long lastLogMs_;
     unsigned long lastOrderMs_;
     unsigned long lastWalkMs_;
@@ -2170,6 +2687,21 @@ private:
     unsigned int  peerHand_[5];
     unsigned int  vic_[5];      // the victim's hand HERE (what we order onto)
     unsigned int  vicCanon_[5]; // the hand the peer streams that body by
+    bool          started_;
+    bool          failed_;
+    u64           world_;
+    u32           load_;
+    u32           ownOwner_;
+    u32           peerOwner_;
+    unsigned int  ownCanonical_[5];
+    unsigned int  peerCanonical_[5];
+    u64 scopeBornMs_, scopeAdmittedMs_, scopeHostProbeMs_, scopeJoinProbeMs_;
+    u64 scopeTriggerAt_, scopeAttemptMs_, scopeResultMs_, scopeLossMs_, scopeNextLogMs_;
+    unsigned int scopeSequence_, scopeNativeCalls_, scopeRejections_;
+    bool scopeProbed_, scopePeerProbed_, scopeArmed_, scopeAttempted_, scopeAccepted_, scopeLost_;
+    wchar_t scopeBarrier_[960];
+    unsigned int scopeNpc_[5], scopeNpcCanonical_[5];
+    ScopeLossReceipt scopeOwnReceipt_, scopePeerReceipt_;
 };
 
 const float AssaultTravelScenario::LEG_DIST    = 900.0f;
@@ -2199,6 +2731,8 @@ Scenario* makeCombatScenario(const std::string& name) {
     if (name == "assault_travel") return new AssaultTravelScenario("assault_travel", false);
     if (name == "assault_mint")   return new AssaultTravelScenario("assault_mint", true);
     if (name == "mint_aggro")     return new AssaultTravelScenario("mint_aggro", true, true);
+    if (name == "mint_aggro_scope_loss")
+        return new AssaultTravelScenario("mint_aggro_scope_loss", true, true, true);
     if (name == "player_ko")    return new PlayerKoScenario();
     if (name == "combat_crowd") return new CombatCrowdScenario();
     if (name == "combat_battle") return new CombatBattleScenario();

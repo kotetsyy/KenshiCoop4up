@@ -55,23 +55,30 @@ bool folderInventory(const std::string& folder, unsigned int* outFiles,
 u32 folderFingerprint(const std::string& name);
 
 // ---- Save-completion detection (folder quiescence) ---------------------------
-// SaveManager::save is DEFERRED (it sets a signal; execute() writes the files
-// over the following seconds), so the only robust completion edge is the save
-// folder going quiet: a CHANGE vs the arm-time inventory must be seen first
-// (an overwritten save starts from a fully-populated stable folder), then the
-// inventory must hold still for the settle window with quick.save present.
+// SaveManager::save is deferred and the native writer can pause between files.
+// A changed inventory normally establishes the save edge. A verified completion
+// of this exact native save also permits a byte-identical copy. Both paths
+// require a settled inventory and quick.save; quiet alone is never authority.
 
 // Begin watching save 'name' (one watch at a time; re-arming resets).
 void armWatch(const std::string& name);
 bool watching();
 
+enum SaveWatchProof {
+    WATCH_WAIT_NATIVE,
+    WATCH_FILES_CHANGED,
+    WATCH_NATIVE_COMPLETE
+};
+
 // Poll the watch (throttled internally; call every main-loop tick). Returns:
-//   0 = pending; 1 = COMPLETE (change seen, then stable + quick.save);
-//   2 = TIMEOUT (no change within the change window - treat the folder's
-//       existing content as the save); -1 = not armed.
+//   0 = pending; 1 = COMPLETE (authorized, then stable + quick.save);
+//   2 = TIMEOUT (no authorized save edge within the change window);
+//       -1 = not armed. Never transfer old content merely because it is quiet.
 // outFiles/outBytes report the latest inventory; outWaitedMs the time since arm.
+// WATCH_NATIVE_COMPLETE requires observed completion of the exact armed native
+// request; callers without that proof must use WATCH_FILES_CHANGED.
 int tickWatch(unsigned int* outFiles, unsigned __int64* outBytes,
-              unsigned long* outWaitedMs);
+              unsigned long* outWaitedMs,SaveWatchProof proof);
 
 // ---- Sender (host): paced chunked send of a whole save folder ---------------
 // After the quiescence edge, beginSend snapshots the folder's file list (paths

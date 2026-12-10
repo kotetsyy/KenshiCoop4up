@@ -16,18 +16,36 @@
 class GameWorld;
 
 namespace coop {
+namespace engine { struct ScenarioItemWitness; }
+struct ProceduralBedBinding;
+struct EnvironmentGroupDescriptor;
+struct EnvironmentItemPacket;
+struct EnvironmentItemObject;
+
 
 struct ScenarioContext {
     GameWorld*    gw;
     bool          isHost;
     u32           localId;
+    u64           worldToken;
+    u32           loadId;
     unsigned long elapsedMs; // since onStart
+    unsigned long scenarioStartTick; // authoritative GetTickCount origin; not recomputed after tick work
     unsigned int  tick;      // scenario tick counter
-    // True once this client has received an owned-entity batch from a peer. On the
-    // HOST this means the JOIN is loaded + streaming, so it is the correct gate for
-    // any time-sensitive host action (e.g. a live spawn) that the join must witness.
-    // Always false in HostOnly runs (no peer) - gate with a timeout fallback there.
+    // Generation-scoped witness that a peer owned-entity batch was received.
+    // This latch alone does not prove current connection or completed loading.
     bool          peerReady;
+    bool          gameplayLive; // current safe native world, not an ever-live latch
+    // Current host-issued load has reached safe native gameplay, even while
+    // procedural reconciliation is pending. Never a READY/admission witness.
+    bool          hostLoadNativeLive;
+    // Current admitted transport membership and completed host-issued load,
+    // independent of native gameplay and transient regional reconciliation.
+    // This permits scalar-only streaming waits, NEVER native access.
+    bool          pairedSessionReady;
+    // Current accepted membership, completed host-issued load and full native
+    // procedural reconciliation (plus environment readiness when enabled).
+    bool          pairedWorldReady;
     // assault_mint: describes the MINTED proxy nearest the body at refHand -
     // outLocal[5] is the hand that resolves on THIS client (what an order needs),
     // outCanon[5] the peer's key it is streamed by, outDist the planar distance.
@@ -37,13 +55,42 @@ struct ScenarioContext {
     bool        (*pickMintedProxy)(const unsigned int refHand[5],
                                    unsigned int outLocal[5],
                                    unsigned int outCanon[5], float* outDist);
+    bool        (*queryItemWitness)(GameWorld*, unsigned int channel,
+                                    const char* sid, unsigned int type,
+                                    const unsigned int sourceHand[5],
+                                    engine::ScenarioItemWitness* out);
+    bool        (*queryProceduralBed)(const unsigned int localHand[5], ProceduralBedBinding*);
+    bool        (*queryProceduralRegion)(i32 x, i32 z, ProceduralBedBinding*);
+    bool        (*queryEnvironmentRegion)(i32,i32,u32*,u32*,unsigned*);
+    bool        (*queryEnvironmentItem)(const unsigned int[5],u64*,u32*,u32*);
+    bool        (*queryEnvironmentGroup)(const EnvironmentGroupDescriptor&,u64*,u32*,u32*);
+    bool        (*queryEnvironmentScope)(i32,i32,u64*,u32*,u32*);
+    // Read-only HOST-catalogue transition evidence, never actor/READY authority.
+    // Separate selected HOST object and exact old-hand pending/completed native
+    // witnesses; the ENV_END control object's zero bytes keep their normal meaning.
+    bool        (*queryEnvironmentPickupHandoff)(const InvXferPacket&,const unsigned int[5],
+                                                EnvironmentItemPacket&,EnvironmentItemObject&,bool&,bool&);
+    // Read-only HOST native consumption before publication. Positive evidence
+    // returns the exact retained request; no target catalogue or READY is made.
+    bool        (*queryEnvironmentHostNativePickup)(const InvXferPacket&,const unsigned int[5],InvXferPacket&);
+    bool        (*queryClaimedActor)(const unsigned int[5],u32*,unsigned int[5]);
+    bool        (*queryInventoryRoot)(const unsigned int local[5],unsigned int canonical[5]);
+    // Physical body identity remains valid while merchant stock is settling.
+    // Adapter verifies this exact current native world/load on every query.
+    bool        (*queryBodyBinding)(GameWorld*,u64 world,u32 load,
+                                    const unsigned int local[5],unsigned int canonical[5]);
+    // Nominal LWW speed and the effective rate last applied to this native world.
+    bool        (*querySpeedConsensus)(GameWorld*,u64 world,u32 load,
+                                       float* consensus,float* lastApplied,bool* consensusPaused);
+    // Harness-only adapter to the real UI disconnect/connect lifecycle.
+    bool        (*reconnectSession)();
 };
 
 class Scenario {
 public:
     virtual ~Scenario() {}
     virtual const char* name() const = 0;
-    // Called EVERY tick between local gameplay start and peer-ready arming.
+    // Called EVERY safe native tick between local gameplay start and arming.
     // Scenarios that must capture a subject while the freshly-loaded world is
     // still in its baked pose (the craft worker at the prop, the duelists at
     // their spawn) PIN it on the first call and HOLD it on subsequent calls -
@@ -51,14 +98,21 @@ public:
     // walk an unpinned subject away from where the save baked it. ctx.elapsedMs
     // here is time since gameplay start (NOT the armed scenario clock).
     virtual void onGameplay(const ScenarioContext&) {}
-    // Called ONCE when the scenario ARMS: at peer-ready (the first owned-entity
-    // batch from the peer - on the host, "the join is loaded + streaming"), or
-    // at the arm-timeout fallback. ctx.elapsedMs is measured from THIS moment,
-    // so every scripted action happens with the peer watching.
+    // Default preserves peer-witness OR timeout admission for solo diagnostics.
+    // Opted-in cases require pairedWorldReady AND their current fixture check;
+    // the arm timeout (including zero) is a failure deadline, never permission.
+    virtual bool requiresPairedWorld() const { return false; }
+    virtual bool readyToStart(const ScenarioContext&) { return true; }
+    // Terminal admission rejection; must not dereference native world pointers.
+    virtual void onAdmissionFailed(const ScenarioContext&) {}
+    // Called ONCE after admission, before the engine tick. ctx.elapsedMs starts
+    // here. onGameplay remains separate pre-transfer fixture preparation.
     virtual void onStart(const ScenarioContext& ctx) = 0;
     // Returns true when the scenario is complete (caller logs RESULT then holds).
     virtual bool onTick(const ScenarioContext& ctx) = 0;
     virtual bool passed() const = 0;
+    // Post-verdict capture/peer-observation lifetime, not an admission allowance.
+    virtual unsigned long completionHoldMs() const { return 4000; }
 };
 
 // Build the scenario named 'name', or 0 if unknown.
