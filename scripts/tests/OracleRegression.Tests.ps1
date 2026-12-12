@@ -298,6 +298,21 @@ try {
     $hostLog = Log 'repickup-unrelated-host.log' @("WGRP verdict role=host pass=1 sid='itemA' dropped=1 grndPeak=1 grndFinal=0 bagR1=1 bagBase=0")
     $join = Log 'repickup-unrelated-join.log' @("WGRP verdict role=join pass=1 sid='itemB' pickedUp=1 tries=1 bagR1=1 bagBase=0")
     Check 'different repickup templates cannot prove physical transfer' ((Test-GearRepickup -HostFile $hostLog -JoinFile $join) -eq 'FAIL')
+    $start = "have=1 sid='gear' type=2 invBase=1 hand=1,2,3,4,5"
+    $state = "pass=1 sid='gear' invBase=1 type=2 bagBase=1 bagFinal=0 groundBase=0 groundFinal=1 stable=1 complete=1 stableMs=14000 sampleCount=29 sourceHand=1,2,3,4,5 dropOwner=0 dropId=1"
+    $hostLog = Log 'drop-host.log' @(
+        "[10:00:00.000] SCENARIO INVDF start role=host $start"
+        "[10:00:11.000] [wd] DROP id=1 sid='gear' owner=1,2,3,4,5 tracked=1 dropOwner=0 type=2 itemhand=2,0,0,10,20"
+        "[10:00:26.000] SCENARIO INVDF verdict role=host $state churns=16 itemHand=2,0,0,10,20"
+    )
+    $dropJoin = @(
+        "[10:00:00.000] SCENARIO INVDF start role=join $start"
+        "[10:00:11.004] [wd] APPLY id=1 sid='gear' owner=1,2,3,4,5 moved=1 tracked=1 dropOwner=0 type=2 itemhand=2,0,0,30,40"
+        "[10:00:26.000] SCENARIO INVDF verdict role=join $state churns=0 itemHand=2,0,0,30,40"
+    )
+    Check 'drop without pickup proves conservation' ((Test-InventoryDropFull $hostLog (Log 'drop-join.log' $dropJoin)) -eq 'PASS')
+    $dropJoin[1] = $dropJoin[1].Replace('30,40','30,41')
+    Check 'wrong applied item rejects drop' ((Test-InventoryDropFull $hostLog (Log 'wrong-join.log' $dropJoin)) -eq 'FAIL')
     $hostLog = Log 'drop-transient-host.log' @("SCENARIO INVDF verdict role=host pass=1 sid='itemA' invBase=1 invAfter=0 grndAfter=1 churns=5","[wd] DROP id=42")
     $join = Log 'drop-transient-join.log' @("SCENARIO INVDF verdict role=join pass=1 sid='itemA' invBase=1 invMin=0 grndMax=1 conserved=1","[wd] APPLY id=42 moved=1")
     Check 'non-simultaneous inventory extrema are not conservation proof' ((Test-InventoryDropFull -HostFile $hostLog -JoinFile $join) -eq 'FAIL')

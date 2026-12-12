@@ -933,9 +933,12 @@ function Get-PhysicalItemVerdict {
     if (-not $sid.Success -or $sid.Groups[1].Value -eq '(none)' -or
         -not $hand.Success -or $hand.Groups[1].Value -eq '0,0,0,0,0' -or
         -not $owner.Success -or -not $id.Success -or
-        $id.Groups[1].Value -eq '0' -or -not $after.Success -or
-        $after.Groups[1].Value -eq '0,0,0,0,0' -or -not $recipient.Success -or
+        $id.Groups[1].Value -eq '0' -or -not $recipient.Success -or
         $recipient.Groups[1].Value -eq '0,0,0,0,0') { return }
+    if ($Prefix -eq 'INVDF') {
+        # Drop only: the starting character is the source, not a pickup recipient.
+        if (-not $source.Success -or $source.Groups[1].Value -ne $recipient.Groups[1].Value) { return }
+    } elseif (-not $after.Success -or $after.Groups[1].Value -eq '0,0,0,0,0') { return }
     $record = @{ File=$File; StartLine=$start.LineNumber; Line=$line.LineNumber
         StartTime=(Get-LogTimeMs -Match $start); Time=(Get-LogTimeMs -Match $line)
         Sid=$sid.Groups[1].Value; ItemHand=$hand.Groups[1].Value

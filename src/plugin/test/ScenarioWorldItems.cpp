@@ -1215,14 +1215,9 @@ public:
             step_ = 1;
             // One Item of quantity N, then N single drops in this SAME tick: the point is for
             // every one of them to become a distinct ground object within one publish pass.
-            seeded_ = engine::addTestItemsToContainer(ctx.gw, hand_, BURST_N, sid_, sizeof(sid_));
-            InvItemEntry items[INV_ITEMS_MAX];
-            unsigned int n = engine::captureContainerContents(ctx.gw, hand_, items, INV_ITEMS_MAX, 0);
-            for (unsigned int i = 0; i < n; ++i)
-                if (!items[i].equipped && strcmp(items[i].stringID, sid_) == 0) {
-                    type_ = items[i].itemType; break;
-                }
-            for (int k = 0; k < BURST_N; ++k)
+            // Seed exactly the template resolved on both peers, not a local fallback.
+            seeded_ = engine::addItemsToContainerBySid(ctx.gw, hand_, sid_, type_, BURST_N, 0, 0, 0);
+            for (int k = 0; k < seeded_; ++k)
                 dropped_ += engine::dropItemFromInventory(ctx.gw, hand_, sid_, type_, 1);
             char b[200];
             _snprintf(b, sizeof(b) - 1, "SCENARIO WIB DROP seeded=%d dropped=%d sid='%s' type=%u",
@@ -1340,14 +1335,9 @@ public:
 
         if (ctx.isHost && have_ && step_ == 0 && ctx.elapsedMs >= DROP_MS) {
             step_ = 1;
-            seeded_ = engine::addTestItemsToContainer(ctx.gw, hand_, 1, sid_, sizeof(sid_));
-            InvItemEntry items[INV_ITEMS_MAX];
-            unsigned int n = engine::captureContainerContents(ctx.gw, hand_, items, INV_ITEMS_MAX, 0);
-            for (unsigned int i = 0; i < n; ++i)
-                if (!items[i].equipped && strcmp(items[i].stringID, sid_) == 0) {
-                    type_ = items[i].itemType; break;
-                }
-            dropped_ = engine::dropItemFromInventory(ctx.gw, hand_, sid_, type_, 1);
+            seeded_ = engine::addItemsToContainerBySid(ctx.gw, hand_, sid_, type_, 1, 0, 0, 0);
+            if (seeded_ == 1)
+                dropped_ = engine::dropItemFromInventory(ctx.gw, hand_, sid_, type_, 1);
             char b[200];
             _snprintf(b, sizeof(b) - 1, "SCENARIO WIS DROP seeded=%d dropped=%d sid='%s' type=%u",
                       seeded_, dropped_, sid_[0] ? sid_ : "(none)", type_);
