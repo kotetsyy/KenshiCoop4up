@@ -32,7 +32,7 @@ enum Op { START = 1, STATUS, PUBLISH, EVENTS, SAVE, SAMPLE,
           STOP, RESET_WORLD, READY_WORLD, SIM, EXIT_ACTOR, LOAD_WORLD, BUILD_REPLAY, INVALID_EVENT, CENSUS, SPAWN_LOOKUP, SPAWN_REPLY,
           SPEED_CLICK, SPEED_EFFECTIVE, SPEED_HEARTBEAT, INVENTORY_CONTROLS, DEBUG_STATS,
           SAMPLE_NO_TIME, CLOCK_BURST, CLOCK_MARKER, CLOCK_DRAIN, TRACE_LOG, ENTITY_LIMIT,
-          ENV_INVENTORY_CONTROL };
+          ENV_INVENTORY_CONTROL, SAVE_REQUEST };
 void require(bool value, const char* error) {
     if (!value) throw std::runtime_error(error);
 }
@@ -475,6 +475,10 @@ int actor() {
                 break;
             }
             case STATUS: { r.done(); NetStatus s; net.copyStatus(&s); put(result, s); break; }
+            case SAVE_REQUEST: {
+                r.done(); SaveReqPacket p = { PKT_SAVE_REQ, net.localId(), 42, "admission" };
+                net.queueSaveReq(p); break;
+            }
             case DEBUG_STATS: { r.done(); put(result, net.localId()); NetDebugStats s; net.copyDebugStats(&s); put(result, s); break; }
             case TRACE_LOG: {
                 r.done(); HANDLE file = CreateFileA(logName, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, 0, OPEN_EXISTING, 0, 0);
@@ -874,15 +878,109 @@ void environmentInventoryReadinessRegression(const std::wstring& exe,const std::
     join.finish();host.finish();
     std::printf("PASS actual NetLink scoped source controls before READY, load/recipient fences and ordinary traffic retention\n");
 }
-int controller(const std::wstring& udp, const std::wstring& steam) {
+// Withhold the host's ACK receipt (roster) across a full TIME_PING interval.
+// The real provider transports each lane independently; ACK submission alone
+// cannot be used to order a JOIN's other lanes at the receiver.
+void admissionRegression(const std::wstring& exe, const std::wstring& cwd, HANDLE job, const std::wstring& udp) {
+    HMODULE dll = LoadLibraryExW(udp.c_str(), 0, 0x00000100 | 0x00000800);
+    require(dll != 0, "load admission host provider failed");
+    CoopNetGetApiFn get = (CoopNetGetApiFn)GetProcAddress(dll, "KenshiCoopNet_GetApi");
+    CoopNetApi api = {};
+    require(get && get(COOP_NET_ABI_VERSION, sizeof(api), &api) == COOP_NET_OK, "host ABI failed");
+    char error[COOP_NET_ERROR_CAPACITY] = {};
+    void* ctx = api.create(error, sizeof(error)); require(ctx != 0, error);
+    struct Lease {
+        CoopNetApi& api; void* ctx; HMODULE dll;
+        ~Lease() { api.stop(ctx); api.destroy(ctx); FreeLibrary(dll); }
+    } lease = { api, ctx, dll };
+    CoopNetConfig cfg = {}; cfg.size = sizeof(cfg); cfg.mode = COOP_NET_UDP;
+    cfg.host = 1; cfg.generation = 1; cfg.port = reservePort(); cfg.address = "127.0.0.1";
+    require(api.start(ctx, &cfg, error, sizeof(error)) == COOP_NET_OK, error);
+    Child join(exe, cwd, job); join.start(false, false, cfg.port);
+    NativeFrame host = {}; host.magic = NATIVE_FRAME_MAGIC; host.version = PROTOCOL_VERSION;
+    host.incarnation = host.originIncarnation = 111; host.session = 222; host.lane = GAME_RELIABLE;
+    u32 conn = 0; u64 incarnation = 0; bool ack = false, ping = false, save = false;
+    bool refreshRoster = false;
+#ifdef KENSHICOOP_NET_DIAG
+    std::string mirrored;
+#endif
+    const DWORD begin = GetTickCount(); DWORD ackAt = 0;
+    while (GetTickCount() - begin < 12000) {
+        CoopNetEvent event = {}; event.size = sizeof(event);
+        const int result = api.poll(ctx, &event); require(result >= 0, "admission host poll failed");
+        Bytes body;
+        if (result) {
+            if (event.type == COOP_NET_EVENT_MESSAGE) {
+                const u8* data = (const u8*)event.data;
+                body.assign(data, data + event.dataSize); conn = event.connection;
+            }
+            api.releaseEvent(ctx, &event);
+        }
+        if (!body.empty()) {
+            Reader r(body); NativeFrame frame = r.get<NativeFrame>(); u8 type = r.get<u8>();
+            if (type == PKT_HELLO) {
+                require(!incarnation, "unexpected reconnect"); incarnation = frame.incarnation;
+                WelcomePacket w = { PKT_WELCOME, PROTOCOL_VERSION, 1 };
+                host.sequence = host.originSequence = 1; host.payloadBytes = sizeof(w);
+                Bytes packet; put(packet, host); put(packet, w);
+                require(api.send(ctx, conn, GAME_RELIABLE, &packet[0], u32(packet.size())) == COOP_NET_OK, "WELCOME failed");
+            } else if (type == PKT_SESSION_ACK) {
+                require(!ack && frame.lane == GAME_RELIABLE && frame.origin == 1, "invalid SESSION_ACK");
+                ack = true; ackAt = GetTickCount(); join.rpc(SAVE_REQUEST);
+            } else {
+                if (host.sequence < 4) std::fprintf(stderr, "Early type=%u lane=%u\n", unsigned(type), unsigned(frame.lane));
+                require(host.sequence >= 4, "JOIN application frame preceded matching host admission roster");
+                if (type == PKT_TIME_PING) ping = true;
+                if (type == PKT_SAVE_REQ) {
+                    require(!save && r.get<u32>() == 1 && r.get<u32>() == 42, "lost or duplicate save request");
+                    save = true;
+                }
+#ifdef KENSHICOOP_NET_DIAG
+                if (type == PKT_DEBUG_LOG_FILE) {
+                    require(r.get<u64>() == mirrored.size(), "log mirror did not start at zero or restarted");
+                    const u16 bytes = r.get<u16>();
+                    require(bytes && bytes == body.size() - r.at, "bad log mirror chunk");
+                    mirrored.append((const char*)&body[r.at], bytes);
+                    refreshRoster = host.sequence == 4;
+                }
+                if (ping && save && mirrored.find("UpdatedHost") != std::string::npos) break;
+#else
+                if (ping && save) break;
+#endif
+            }
+        }
+        if (refreshRoster || (ack && host.sequence < 4 && GetTickCount() - ackAt >= (host.sequence - 1) * 1150)) {
+            // First omit our member bit, then reuse our slot with a stale incarnation.
+            ++host.sequence; host.originSequence = host.sequence;
+            RosterPacket roster = {}; roster.type = PKT_PLAYER_ROSTER;
+            // A second valid roster should append new log bytes, not rewind the mirror.
+            if (refreshRoster) { std::strcpy(roster.name[0], "UpdatedHost"); refreshRoster = false; }
+            host.payloadBytes = sizeof(roster) + 1 + MAX_PLAYERS * sizeof(u64);
+            Bytes packet; put(packet, host); put(packet, roster); put(packet, u8(host.sequence == 2 ? 1 : 3));
+            put(packet, host.incarnation); put(packet, host.sequence == 3 ? incarnation + 1 : incarnation);
+            packet.resize(sizeof(host) + host.payloadBytes);
+            require(api.send(ctx, conn, GAME_RELIABLE, &packet[0], u32(packet.size())) == COOP_NET_OK, "roster failed");
+        }
+        if (!result) Sleep(1);
+    }
+    join.finish();
+    require(ack && ping && save, "JOIN did not resume clock and queued bulk after admission");
+#ifdef KENSHICOOP_NET_DIAG
+    require(mirrored.find("UpdatedHost") != std::string::npos, "missing admitted mirror bytes after roster refresh");
+#endif
+    std::printf("PASS actual NetLink JOIN lanes wait for matching host admission roster\n");
+}
+int controller(const std::wstring& udp, const std::wstring& steam, bool admissionOnly = false) {
     PrivateRuntime runtime; const std::wstring exe = runtime.path + L"\\core_native_tests.exe";
     require(CopyFileW(executablePath().c_str(), exe.c_str(), TRUE) != FALSE, "copy exact core consumer failed");
     require(CopyFileW(udp.c_str(), (runtime.path + L"\\KenshiCoopNetUDP.dll").c_str(), TRUE) != FALSE, "copy exact UDP provider failed");
-    require(CopyFileW(steam.c_str(), (runtime.path + L"\\KenshiCoopNetSteam.dll").c_str(), TRUE) != FALSE, "copy exact Steam provider failed");
+    if (!admissionOnly) require(CopyFileW(steam.c_str(), (runtime.path + L"\\KenshiCoopNetSteam.dll").c_str(), TRUE) != FALSE, "copy exact Steam provider failed");
     HANDLE job = CreateJobObjectW(0, 0); require(job != 0, "core consumer cleanup job unavailable");
     struct JobLease { HANDLE h; ~JobLease() { CloseHandle(h); } } lease = { job };
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits; std::memset(&limits, 0, sizeof(limits)); limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     require(SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits)) != FALSE, "core consumer cleanup job configuration failed");
+    admissionRegression(exe, runtime.path, job, udp);
+    if (admissionOnly) return 0;
     environmentInventoryReadinessRegression(exe,runtime.path,job);
     clockBacklogRegression(exe, runtime.path, job);
     Child host(exe, runtime.path, job); const u32 port = reservePort();
@@ -1203,8 +1301,10 @@ int controller(const std::wstring& udp, const std::wstring& steam) {
 int wmain(int argc, wchar_t** argv) {
     try {
         if (argc == 2 && std::wcscmp(argv[1], L"--actor") == 0) return actor();
+        if (argc == 4 && std::wcscmp(argv[1], L"--admission") == 0 && std::wcscmp(argv[2], L"--udp") == 0)
+            return controller(argv[3], L"", true);
         if (argc == 6 && std::wcscmp(argv[1], L"--controller") == 0 && std::wcscmp(argv[2], L"--udp") == 0 && std::wcscmp(argv[4], L"--steam") == 0)
             return controller(argv[3], argv[5]);
-        std::fprintf(stderr, "usage: core_native_tests --controller --udp <exact DLL> --steam <exact DLL>\n"); return 2;
+        std::fprintf(stderr, "usage: core_native_tests --controller --udp <exact DLL> --steam <exact DLL> | --admission --udp <exact DLL>\n"); return 2;
     } catch (const std::exception& error) { std::fprintf(stderr, "Core native consumer FAIL: %s\n", error.what()); return 1; }
 }

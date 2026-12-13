@@ -634,6 +634,7 @@ public:
     void retireInventoryPeer(GameWorld*,u32 ownerId);
     void resyncInventoryPeer(GameWorld*,NetLink&,u32 ownerId);
     bool encodeEnvironmentActor(const unsigned int local[5],u32* owner,unsigned int wire[5]) const;
+    bool encodeEnvironmentActorAnchor(const unsigned int local[5],u32* owner,unsigned int wire[5]) const;
     bool resolveEnvironmentActor(u32 owner,const unsigned int wire[5],unsigned int local[5]) const;
     void setEnvironmentActorScope(GameWorld*,u64 world,u32 load,bool host,bool live);
     void beginEnvironmentActorBindings();
@@ -1669,6 +1670,16 @@ private:
         unsigned int  sourceHand[5]; // actual DROP character wire owner
     };
     std::map<std::string, std::deque<GroundWeapon> > groundedWeapons_;
+    // Independent of the live pointer census. Only locally authored, unconsumed
+    // drops can rebuild a missing track, and only within this session.
+    struct DropReceipt {
+        std::string sid;
+        u32 type;
+        unsigned int hand[5], sourceHand[5];
+    };
+    typedef std::map<std::pair<u32,u32>, DropReceipt> DropReceipts;
+    DropReceipts authoredDrops_;
+    bool recoverGroundTrack(const std::string& sid, u32 type, u32 owner, u32 id);
     u32                               nextPickupId_;
     std::set<std::pair<u32, u32> >    appliedPickups_;
 

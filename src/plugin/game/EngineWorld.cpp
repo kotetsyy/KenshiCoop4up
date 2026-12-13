@@ -2221,12 +2221,30 @@ static void initializeLootTraderStockObserved(ActivePlatoon* ap) {
     __finally { endNativeWorldItemWorkOrigin(previousOrigin); }
 }
 #endif
+typedef bool (__fastcall* TraderCheckFn)(const Character*);
+static bool isTraderCharacterSeh(Character* ch, TraderCheckFn isTrader) {
+    __try { return isTrader(ch); } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+bool isTraderCharacter(Character* ch) {
+    if (!ch) return false;
+    static TraderCheckFn isTrader = (TraderCheckFn)KenshiLib::GetRealAddress(&Character::isATrader);
+    return isTrader && isTraderCharacterSeh(ch, isTrader);
+}
+
+bool isLivingNonPlayerCharacter(GameWorld* gw, const unsigned int cHand[5]) {
+    if (!gw || !cHand || cHand[0] != (unsigned int)CHARACTER) return false;
+    RootObject* actor = resolveObjectByHand(cHand);
+    if (!actor || isPlayerSquad(gw, actor)) return false;
+    __try {
+        return !bodyIsDown(readBodyState(static_cast<Character*>(actor)));
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
 static bool initializeLootTrader(Character* ch, bool initializeStock) {
-    typedef bool (__fastcall* IsTraderFn)(const Character*);
     typedef bool (__fastcall* IsUnsetFn)(const TimeOfDay*);
-    static IsTraderFn isTrader = (IsTraderFn)KenshiLib::GetRealAddress(&Character::isATrader);
     static IsUnsetFn isUnset = (IsUnsetFn)KenshiLib::GetRealAddress(&TimeOfDay::isUnset);
-    if (!isTrader || !isTrader(ch)) return false;
+    if (!isTraderCharacter(ch)) return false;
     // Native refresh time distinguishes an uninitialized shop from exhausted stock.
     if (initializeStock && isUnset && g_getPlatoonFn && g_platoonRefreshInvFn) {
         ActivePlatoon* ap = g_getPlatoonFn(ch);
@@ -2272,6 +2290,7 @@ unsigned int enumLootInventoriesNear(GameWorld* gw, float radius,
                 if (dup) continue;
                 fillContReadFromChar(ch, &cand[nCand].r);
                 cand[nCand].r.isTrader = trader ? 1 : 0;
+                cand[nCand].r.isDown = bodyIsDown(bs) ? 1 : 0;
                 if (!cand[nCand].r.hasInv) continue;
                 cand[nCand].d2 = minDist2ToCenters(cand[nCand].r.x, cand[nCand].r.y,
                                                    cand[nCand].r.z, centers, nc);

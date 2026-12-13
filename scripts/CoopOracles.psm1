@@ -295,7 +295,7 @@ function Invoke-OneOracle {
         "gear_repickup_dedupe" { return (Test-GearRepickup -HostFile $HostLog -JoinFile $JoinLog `
                                             -GateName "gear_repickup_dedupe" -RequireDedupe) }
         "gear_repickup_recover" { return (Test-GearRepickup -HostFile $HostLog -JoinFile $JoinLog `
-                                            -GateName "gear_repickup_recover" -RequireSiteRecovery) }
+                                            -GateName "gear_repickup_recover" -RequireIdentityRecovery) }
         "world_item_burst" { return (Test-WorldItemBurst -HostFile $HostLog -JoinFile $JoinLog) }
         "world_item_stale" { return (Test-WorldItemStale -HostFile $HostLog -JoinFile $JoinLog) }
         "nested_bag"    { return (Test-NestedBag       -HostFile $HostLog -JoinFile $JoinLog) }
@@ -560,6 +560,7 @@ Export-ModuleMember -Function @(
     "Test-RecruitProbe", "Test-RecruitSync", "Test-RecruitCtl", "Test-RecruitAuthority", "Test-OwnTabReturn",
     "Get-FacRelSeries", "Test-FactionProbe", "Test-FactionSync",
     "Get-GTimeSeries", "Test-TimeProbe", "Test-TimeSync", "Get-SlewSummary",
+    "Test-SaveResumeLineage",
     "Get-SneakSeries", "Test-SneakPose", "Test-SneakDetect",
     "Get-ShackleSeries",
     "Test-SpeedSync",

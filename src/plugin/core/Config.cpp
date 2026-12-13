@@ -284,17 +284,13 @@ void loadConfig(Config& c) {
         c.worldSync = (env == "1") || (env != "0" && auto_);
     }
 
-    // Shelf/table world items use the Harness reconciliation channel in normal
-    // free play without a special launcher. Scenarios must still opt in.
-#ifdef KENSHICOOP_HARNESS
+    // Shelf/table world items reconcile in normal free play without a special
+    // launcher. Scripted scenarios still opt in via KENSHICOOP_ENVIRONMENT_ITEMS=1.
     {
         std::string env = envOr("KENSHICOOP_ENVIRONMENT_ITEMS", "");
         bool auto_ = (c.scenario == "");
         c.environmentItems = (env == "1") || (env != "0" && auto_);
     }
-#else
-    c.environmentItems = false;
-#endif
 
     // Medical sync (phase 2 of the player-combat/medical plan): DEFAULT ON -
     // owner-authoritative vitals for player-squad members + treatment forwarding.

@@ -444,7 +444,7 @@ bool cellAt(GameWorld* gw, float x, float z, int* outCx, int* outCz);
 // loaded inside-building's ownership region, not its child's positional cell.
 // A cross-positional placement also needs finite native parent bounds containing
 // the target point. Claimed anchors alone never authorize mutation.
-bool proceduralBedCreationRegion(GameWorld*,const ProceduralObject&,i32*,i32*);
+bool proceduralBedCreationRegion(GameWorld*,const ProceduralObject&,i32*,i32*,const char** failureReason);
 
 #ifdef KENSHICOOP_NET_DIAG
 // Read-only bed census from ZoneManager's loaded ZoneMapContent::buildingList.
@@ -642,7 +642,7 @@ bool containerInventoryAvailable(const unsigned int cHand[5]);
 // Returns true if anything changed.
 bool applyContainerContents(GameWorld* gw, const unsigned int cHand[5],
                             const InvItemEntry* items, unsigned int count,
-                            bool truncated = false);
+                            bool truncated = false, bool allowLivingNpc = false);
 
 // SEH-guarded: is an inventory PANEL currently open on this container (its own loot/
 // trade/character window, or a window on a backpack it carries)? An open panel holds
@@ -2255,6 +2255,7 @@ struct ContRead {
     float x, y, z;        // world position (census diagnostics)
     int   classType;      // BuildingClassType (BCTYPE_STORAGE or a machine class)
     int   isTrader;       // character census only: native Character::isATrader()
+    int   isDown;         // character census only: bodyIsDown(readBodyState)
     int   complete;       // ConstructionState::isComplete (incomplete rides protocol 27)
     int   hasInv;         // getInventory() != null (lazy-inventory evidence)
     int   nEntries;       // distinct (sid,type,equipped) entries captured
@@ -2305,6 +2306,8 @@ unsigned int listLoadedObjectHands(GameWorld* gw, unsigned int nativeType,
 // classType = -1; hand is the character's save-stable entity-stream key.
 unsigned int enumLootInventoriesNear(GameWorld* gw, float radius,
                                      ContRead* out, unsigned int maxOut, bool initializeStock);
+bool isTraderCharacter(Character* c);
+bool isLivingNonPlayerCharacter(GameWorld* gw, const unsigned int cHand[5]);
 // SEH-guarded single-container read by local hand. Returns false when the hand
 // does not resolve locally or is not a container-bearing building class.
 bool readContainerByHand(const unsigned int cHand[5], ContRead* out);

@@ -3496,10 +3496,8 @@ Scenario* makeInventoryScenario(const std::string& name) {
     if (name == "inv_regear")            return new InventoryRegearScenario("inv_regear");
     if (name == "inv_regear_refuse")     return new InventoryRegearScenario("inv_regear_refuse");
     if (name == "inv_regear_refuse_all") return new InventoryRegearScenario("inv_regear_refuse_all");
-    // _forget discards the author's ground track the instant it is made, so the peer's pickup
-    // arrives NAMED but unmatchable. That is the state the player's session was in when a
-    // picked-up item stayed on the other side's ground, and the only exit is the site-anchored
-    // recovery (re-home a same-sid free ground item at the pickup location).
+    // _forget removes the live track at pickup; only the original drop's full
+    // native identity can restore it. A same-template neighbour is not evidence.
     if (name == "inv_regear_forget")      return new InventoryRegearScenario("inv_regear_forget");
     if (name == "inv_nested_bag") return new InvNestedBagScenario();
     // The burst the one-item gates above cannot express: a whole kit dumped at once and hoovered

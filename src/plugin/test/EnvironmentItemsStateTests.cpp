@@ -525,6 +525,24 @@ static void nativeNestOriginsBoundDeniesOnlyNewLiveBindings() {
     assert(origins.observe(birth,&overflow) && overflow.token>last.token);
     assert(origins.read(7,last.hand,last.object,last.recipe,&overflow) && overflow.token==last.token);
 }
+static void savedNpcCatalogOwnerHandoff() {
+    EnvironmentItemObject item=row(12,"cup",0);
+    EnvironmentAnchor& a=item.properOwner;
+    a.present=1;a.type=1;
+    strcpy(a.sid,"1187-gamedata.base");strcpy(a.instance,"17:40551-rebirth.mod:14:Trade Ninjas_0:0");
+    const u32 local[]={1,8,3252197376u,1,2590331904u};
+    memcpy(a.actorKey,local,sizeof(local));
+    environment::Objects before,after;before[item.id]=item;
+    a.actorOwner=1;after[item.id]=item;
+    assert(environment::digest(before)!=environment::digest(after));
+    assert(environment::savedNpcCatalogOwner(1,local,a.actorKey,true,true)==1);
+    assert(environment::savedNpcCatalogOwner(1,local,a.actorKey,false,false)==1);
+    ++a.actorKey[4];assert(environment::savedNpcCatalogOwner(1,local,a.actorKey,false,true)==1);
+    --a.actorKey[4];
+    a.actorOwner=environment::savedNpcCatalogOwner(a.actorOwner,local,a.actorKey,false,true);
+    after[item.id]=item;
+    assert(environment::digest(before)==environment::digest(after));
+}
 static void actorBindingPassCannotBorrowAnotherIdentityOrTick() {
     EnvironmentItemObject object=row(1,"cup",0);
     EnvironmentAnchor& owner=object.properOwner;
@@ -648,6 +666,27 @@ static void unavailableSourceRevisionCannotAuthorizeNativeReadiness() {
         census.begin(revision);census.finish(true,revision);
         assert(!environment::reconciledCensusCurrent(snapshot.complete(),true,census,revision));
     }
+}
+static void nativeGroupChildVisibility() {
+    EnvironmentItemObject visible=row(1,"native-cup",10),hidden=visible;
+    hidden.flags^=ENV_VISIBLE;
+    assert(!environment::sameNative(visible,hidden));
+    assert(environment::groupChildVisibilityOnly(visible,hidden));
+    assert(environment::groupChildVisibilityOnly(hidden,visible));
+    assert(!environment::groupChildVisibilityOnly(visible,visible));
+    EnvironmentItemObject other=hidden;other.flags^=ENV_FIXED;
+    assert(!environment::groupChildVisibilityOnly(visible,other));
+    other=hidden;other.item.quantity++;
+    assert(!environment::groupChildVisibilityOnly(visible,other));
+    other=hidden;other.x+=0.0001f;
+    assert(!environment::groupChildVisibilityOnly(visible,other));
+    hidden.loadedSource.present=1;
+    strcpy(hidden.loadedSource.source,"zone.20.32.zone");
+    strcpy(hidden.loadedSource.instance,"saved-child");
+    hidden.loadedSource.zoneX=20;hidden.loadedSource.zoneZ=32;
+    visible.loadedSource=hidden.loadedSource;
+    assert(environment::valid(hidden));
+    assert(!environment::groupChildVisibilityOnly(visible,hidden));
 }
 static void nativeGroupSlots() {
     EnvironmentItemObject occupied=row(7,"native-cup",10);
@@ -918,7 +957,6 @@ static void nativeLoadedWeaponReadOnly() {
     strcpy(weapon.loadedSource.source,"zone.20.32.zone");
     strcpy(weapon.loadedSource.instance,"5-zone20.32-INGAME");
     weapon.loadedSource.zoneX=20;weapon.loadedSource.zoneZ=32;
-#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
     environment::Objects wanted;wanted[weapon.id]=weapon;
     environment::Snapshot snapshot;snapshot.reset(42,7,20,32,3);
     EnvironmentItemPacket p=packet(ENV_BEGIN,1,wanted);p.regionX=20;
@@ -926,8 +964,10 @@ static void nativeLoadedWeaponReadOnly() {
     p.operation=ENV_ROW;p.object=weapon;assert(snapshot.accept(p));
     p.operation=ENV_END;assert(snapshot.accept(p));assert(snapshot.complete());
     assert(!environment::mutableStandalone(snapshot.rows().find(32)->second));
-#else
-    assert(!environment::valid(weapon)); // unverified category remains disabled in Release
+#if !defined(KENSHICOOP_HARNESS) || !defined(KENSHICOOP_NET_DIAG)
+    assert(!environment::pickupSourceValid(weapon));
+    memset(&weapon.loadedSource,0,sizeof(weapon.loadedSource));
+    assert(!environment::runtimePickupSource(weapon));
 #endif
 }
 static void generatedNestPersistentOwner() {
@@ -937,7 +977,6 @@ static void generatedNestPersistentOwner() {
     strcpy(generated.persistentOwner.sid,"native-nest");
     generated.persistentOwner.x=100;generated.persistentOwner.y=25;generated.persistentOwner.z=200;
     assert(!environment::anchorValid(generated.persistentOwner));
-#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
     const u32 standaloneTypes[]={2,3,4,46};
     for (unsigned i=0;i<sizeof(standaloneTypes)/sizeof(standaloneTypes[0]);++i) {
         EnvironmentItemObject typed=generated;typed.item.itemType=standaloneTypes[i];
@@ -987,11 +1026,6 @@ static void generatedNestPersistentOwner() {
     assert(!environment::valid(changed));
     changed=generated;changed.persistentOwner.z=std::numeric_limits<float>::quiet_NaN();
     assert(!environment::valid(changed));
-#else
-    assert(!environment::valid(generated));assert(!environment::mutableStandalone(generated));
-    strcpy(generated.persistentOwner.instance,"native-nest-uid");
-    assert(!environment::valid(generated));assert(!environment::mutableStandalone(generated));
-#endif
 }
 static void loadedNestPersistentOwner() {
     EnvironmentItemObject loaded=row(51,"world-tool",10);
@@ -1002,7 +1036,6 @@ static void loadedNestPersistentOwner() {
     strcpy(loaded.persistentOwner.sid,"native-nest");
     loaded.persistentOwner.x=100;loaded.persistentOwner.y=25;loaded.persistentOwner.z=200;
     assert(!environment::anchorValid(loaded.persistentOwner));
-#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
     assert(environment::valid(loaded));
     assert(!environment::mutableStandalone(loaded));
     environment::Objects wanted;wanted[loaded.id]=loaded;
@@ -1117,11 +1150,6 @@ static void loadedNestPersistentOwner() {
     assert(!environment::sameNative(identified,local));
     environment::Objects other;other[local.id]=local;
     assert(environment::digest(withUid)!=environment::digest(other));
-#else
-    assert(!environment::valid(loaded)); // both private diagnostics and Harness are required
-    strcpy(loaded.persistentOwner.instance,"native-nest-uid");
-    assert(!environment::valid(loaded));
-#endif
 }
 static void protectedLoadedCanonicalWitness() {
     EnvironmentItemObject host=row(41,"world-dish",10);
@@ -1391,6 +1419,10 @@ static void protectedLoadedSerialiseAliasProof(unsigned itemType=4) {
     // Native save can copy an unchanged zone without invoking any item serializer.
     environment::ProtectedLoadedSerialiseAliases copied;
     assert(copied.find(a,wa,&out) && environment::sameLoadedNative(out,a.loadedSource));
+    environment::ProtectedLoadedWitness otherType=wa;otherType.hand[0]=itemType==4?2:4;
+    assert(!copied.find(a,otherType,&out));
+    environment::ProtectedLoadedSerialiseAliases wrongType;
+    assert(!wrongType.add(a,a,otherType,otherType,aa));
     environment::ProtectedLoadedWitness missingRecord=wa;missingRecord.sourceRecordToken=0;
     assert(!copied.find(a,missingRecord,&out));
     assert(copied.beginObservation());
@@ -1495,6 +1527,32 @@ static void proceduralBirthTimingDoesNotInventSavedIdentity() {
     assert(!environment::runtimeProceduralBirthWithoutSavedOutput(0,9000,10000,false));
     assert(!environment::runtimeProceduralBirthWithoutSavedOutput(10001,9000,10000,false));
     assert(!environment::runtimeProceduralBirthWithoutSavedOutput(8726,10001,10000,false));
+}
+static void generatedNestSaveHandoff() {
+    // Real bootstrap failure: a live standalone ITEM has no loaded UID
+    // until the host's zone serializer writes it for the first time.
+    EnvironmentItemObject raw=row(1,"42319-changes_otto.mod",10);
+    raw.flags=172;raw.condition=raw.charges=raw.fullCharge=1;
+    raw.rotationW=0.973961234f;raw.rotationX=-0.217502609f;raw.rotationZ=0.0639713556f;
+    raw.persistentOwner.present=1;raw.persistentOwner.type=85;
+    strcpy(raw.persistentOwner.sid,"native-nest");
+    raw.persistentOwner.x=100;raw.persistentOwner.y=25;raw.persistentOwner.z=200;
+    const environment::SerializedProceduralWitness witness=proceduralSerialiseWitness(1);
+    const EnvironmentLoadedSourceDescriptor saved=protectedLoadedRow(1,"new-zone-uid").loadedSource;
+    environment::SerializedProceduralAliases aliases;
+    assert(aliases.add(raw,raw,witness,witness,saved));
+    EnvironmentItemObject projected=raw;
+    assert(aliases.find(raw,witness,&projected.loadedSource)==1);
+    assert(environment::valid(projected) && !environment::mutableStandalone(projected));
+    assert(environment::sameLoadedNative(projected.loadedSource,saved));
+    EnvironmentItemObject changed=raw;changed.persistentOwner.z+=0.0001f;
+    EnvironmentLoadedSourceDescriptor out={};
+    assert(aliases.find(changed,witness,&out)==-1 && !out.present);
+    assert(!aliases.add(raw,changed,witness,witness,saved));
+    changed=raw;changed.persistentOwner.sid[0]=0;
+    assert(!environment::valid(changed));
+    changed=raw;changed.properOwner=raw.persistentOwner;
+    assert(!environment::valid(changed));
 }
 static void serializedProceduralAliasProof() {
     const EnvironmentItemObject raw=row(1,"generated-cup",10);
@@ -2607,8 +2665,10 @@ int main() {
     nativeNestChildrenConflictsRequireLifetimeInvalidation();
     nativeNestChildrenResetAndZeroHandsFenceReuse();
     nativeNestChildrenCapacityPreservesExistingAncestry();
+    savedNpcCatalogOwnerHandoff();
     actorBindingPassCannotBorrowAnotherIdentityOrTick();
     nativeGroupSlots();
+    nativeGroupChildVisibility();
     streamedGroupTemplateIdentity();
     repeatedLocalTemplateNeedsNativeParentPlacement();
     nativeParentPlacementUsesRotationThenWorldTranslation();
@@ -2633,16 +2693,15 @@ int main() {
     protectedLoadedHandoffEvidence(2);
 #endif
 #endif
+    generatedNestSaveHandoff();
     serializedProceduralAliasProof();
     proceduralBirthTimingDoesNotInventSavedIdentity();
     serializedProceduralDescriptorChanges();
     serializedProceduralWitnessChanges();
     serializedProceduralSourceAndIdentityConflicts();
     serializedProceduralAliasOverflow();
-#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
     protectedLoadedSerialiseAliasProof(2);
     protectedLoadedReadbackFreshness(2);
-#endif
     loadedSerialiseZoneNamespace();
     pickupSourceAfterimages();
     runtimePickupNativeConservation();

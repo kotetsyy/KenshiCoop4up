@@ -90,7 +90,7 @@ bool environmentItemsEnabled() {
     return g_cfg.environmentItems;
 }
 bool coopEncodeEnvironmentActor(const unsigned int local[5],coop::u32* owner,unsigned int wire[5]) {
-    return g_repl.encodeEnvironmentActor(local,owner,wire);
+    return g_repl.encodeEnvironmentActorAnchor(local,owner,wire);
 }
 bool coopResolveEnvironmentActor(const coop::EnvironmentAnchor& anchor,unsigned int local[5]) {
     return g_repl.resolveEnvironmentActorAnchor(anchor,local);
@@ -437,7 +437,7 @@ void startNetworking();
 // to the role actually being played, so the new file is self-contained.
 void logStartupBanner();
 void coopUiConnect(bool isHost, bool useSteam, unsigned long long peerId,
-                   const CoopUiSettings* ui);
+                   const CoopUiSettings* ui, bool reuseSessionSettings = false);
 void coopUiDisconnect();
 void failWorldSync(const char* reason);
 void rememberUiSettings(const CoopUiSettings& ui);
@@ -1205,16 +1205,26 @@ void failWorldSync(const char* reason) {
     // Keeping peers connected to different worlds is unsafe. End the session,
     // which also clears the private READY wait and releases the host pause.
     coopUiDisconnect();
-    g_panelStartError =
-        "\xD0\x9D\xD0\xB5 \xD1\x83\xD0\xB4\xD0\xB0\xD0\xBB\xD0\xBE\xD1\x81\xD1\x8C "
-        "\xD1\x81\xD0\xBE\xD1\x85\xD1\x80\xD0\xB0\xD0\xBD\xD0\xB8\xD1\x82\xD1\x8C/"
-        "\xD0\xBF\xD0\xB5\xD1\x80\xD0\xB5\xD0\xB4\xD0\xB0\xD1\x82\xD1\x8C "
-        "\xD0\xBC\xD0\xB8\xD1\x80 \xD1\x85\xD0\xBE\xD1\x81\xD1\x82\xD0\xB0. "
-        "\xD0\xA1\xD0\xB5\xD1\x81\xD1\x81\xD0\xB8\xD1\x8F "
-        "\xD0\xBE\xD1\x81\xD1\x82\xD0\xB0\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB0. "
-        "\xD0\x9F\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB5\xD1\x80\xD1\x8C\xD1\x82\xD0\xB5 "
-        "\xD0\xBF\xD1\x83\xD1\x82\xD1\x8C \xD0\xBA \xD1\x81\xD0\xB5\xD0\xB9\xD0\xB2\xD1\x83 "
-        "\xD0\xB8 \xD0\xB6\xD1\x83\xD1\x80\xD0\xBD\xD0\xB0\xD0\xBB KenshiCoop.";
+    if (reason && (strstr(reason, "saved-item") || strstr(reason, "item identity"))) {
+        g_panelStartError =
+            "\xD0\x9C\xD0\xB8\xD1\x80 \xD1\x81\xD0\xBE\xD1\x85\xD1\x80\xD0\xB0\xD0\xBD\xD1\x91\xD0\xBD, \xD0\xBD\xD0\xBE "
+            "\xD0\xBD\xD0\xB5 \xD1\x83\xD0\xB4\xD0\xB0\xD0\xBB\xD0\xBE\xD1\x81\xD1\x8C \xD1\x81\xD0\xB2\xD0\xB5\xD1\x80\xD0\xB8\xD1\x82\xD1\x8C "
+            "\xD0\xBF\xD1\x80\xD0\xB5\xD0\xB4\xD0\xBC\xD0\xB5\xD1\x82\xD1\x8B. "
+            "\xD0\xA1\xD0\xB5\xD1\x81\xD1\x81\xD0\xB8\xD1\x8F "
+            "\xD0\xBE\xD1\x81\xD1\x82\xD0\xB0\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB0. "
+            "\xD0\xA1\xD0\xBC. \xD0\xB6\xD1\x83\xD1\x80\xD0\xBD\xD0\xB0\xD0\xBB KenshiCoop.";
+    } else {
+        g_panelStartError =
+            "\xD0\x9D\xD0\xB5 \xD1\x83\xD0\xB4\xD0\xB0\xD0\xBB\xD0\xBE\xD1\x81\xD1\x8C "
+            "\xD1\x81\xD0\xBE\xD1\x85\xD1\x80\xD0\xB0\xD0\xBD\xD0\xB8\xD1\x82\xD1\x8C/"
+            "\xD0\xBF\xD0\xB5\xD1\x80\xD0\xB5\xD0\xB4\xD0\xB0\xD1\x82\xD1\x8C "
+            "\xD0\xBC\xD0\xB8\xD1\x80 \xD1\x85\xD0\xBE\xD1\x81\xD1\x82\xD0\xB0. "
+            "\xD0\xA1\xD0\xB5\xD1\x81\xD1\x81\xD0\xB8\xD1\x8F "
+            "\xD0\xBE\xD1\x81\xD1\x82\xD0\xB0\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB0. "
+            "\xD0\x9F\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB5\xD1\x80\xD1\x8C\xD1\x82\xD0\xB5 "
+            "\xD0\xBF\xD1\x83\xD1\x82\xD1\x8C \xD0\xBA \xD1\x81\xD0\xB5\xD0\xB9\xD0\xB2\xD1\x83 "
+            "\xD0\xB8 \xD0\xB6\xD1\x83\xD1\x80\xD0\xBD\xD0\xB0\xD0\xBB KenshiCoop.";
+    }
 }
 
 const char* netPhaseTag(coop::NetPhase p) {
@@ -2550,6 +2560,21 @@ void tickProceduralWorld(GameWorld* gw,bool worldLive) {
     if (worldLive)
         coop::engine::traceNativeEnvironmentNestRegistry(gw,"post_native");
 #endif
+    if (!g_cfg.isHost && g_session.pendingReadyLoadId) {
+        static DWORD lastBlockerLog=0;
+        const DWORD now=GetTickCount();
+        if (now-lastBlockerLog>=5000u) {
+            lastBlockerLog=now;
+            coop::i32 bx=0,bz=0;
+            const char* env=environmentItemsEnabled()?g_environment.readinessBlocker(&bx,&bz):"disabled";
+            char b[256];
+            _snprintf(b,sizeof(b)-1,
+                "[boot] READY-WAIT loadId=%u live=%d issued=%d procedural=%d environment=%s region=%d,%d",
+                (unsigned)g_session.pendingReadyLoadId,g_session.proceduralLive?1:0,
+                g_session.pendingReadyLoadIssued?1:0,g_procedural.allLoadedRegionsReady()?1:0,env,(int)bx,(int)bz);
+            b[sizeof(b)-1]='\0'; coopLog(b);
+        }
+    }
     if (!g_cfg.isHost && g_session.proceduralLive && g_session.pendingReadyLoadId &&
         g_session.pendingReadyLoadIssued && g_procedural.allLoadedRegionsReady() &&
         (!environmentItemsEnabled() || g_environment.allLoadedRegionsReady())) {
@@ -3584,7 +3609,7 @@ void rememberUiSettings(const CoopUiSettings& ui) {
 // peerId: a Steam ID resolved by an invite (0 = none). ui: the panel's settings
 // when the panel asked (0 for an invite).
 void coopUiConnect(bool isHost, bool useSteam, unsigned long long peerId,
-                   const CoopUiSettings* ui) {
+                   const CoopUiSettings* ui, bool reuseSessionSettings) {
     if (g_net.isRunning()) return;
     if (coop::updater::restartRequired()) {
         g_panelStartError = "Runtime updated; restart Kenshi before connecting.";
@@ -3615,16 +3640,15 @@ void coopUiConnect(bool isHost, bool useSteam, unsigned long long peerId,
             logStartupBanner(); // only on a real switch - not once per Connect
     }
 
-    // Re-read the UDP endpoint (ip/port) from coop_config.json so editing it then
-    // hitting Connect works without restarting the game. (It also picks up a
-    // steamPeer if one is set for advanced/back-compat use.)
-    coop::reloadPeerFromFile(g_cfg);
-    // Invite-resolved peer, then the panel's settings, win over the config: the
-    // normal flow is Copy my Steam ID -> friend Pastes it -> Connect, with no
-    // file editing. Nothing set leaves the config value standing.
-    if (peerId != 0) g_cfg.steamPeer = peerId;
-    if (ui) applyUiSettings(*ui, false);
-    persistConnectMemory(false);
+    // A harness reconnect must reuse the live target (including any inline
+    // UDP port), not read or overwrite the player's remembered settings.
+    if (!reuseSessionSettings) {
+        // Panel Connect picks up file edits; invite and panel values win.
+        coop::reloadPeerFromFile(g_cfg);
+        if (peerId != 0) g_cfg.steamPeer = peerId;
+        if (ui) applyUiSettings(*ui, false);
+        persistConnectMemory(false);
+    }
     // Host streams world NPCs; join drives. Under presence authority both do,
     // each for the cells it claims.
     g_repl.setStreamNpcs(isHost || g_cfg.cellAuth);
@@ -3675,9 +3699,8 @@ void coopUiDisconnect() {
 static bool coopScenarioReconnectSession() {
     if (g_cfg.isHost || !g_net.isRunning()) return false;
     const bool steam=g_cfg.transport=="steam";
-    const coop::u64 peer=g_cfg.steamPeer;
     coopUiDisconnect();
-    coopUiConnect(false,steam,peer,0);
+    coopUiConnect(false, steam, 0, 0, /*reuseSessionSettings=*/true);
     return g_net.isRunning();
 }
 #endif

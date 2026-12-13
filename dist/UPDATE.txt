@@ -1,14 +1,14 @@
 # Schema 2: old updaters deliberately reject before download.
 schema=2
 transportAbi=3
-version=0.2.1
-proto=82
-coreSha256=645c4366de364f1cdc2b8cef2b259d7cd25be9bcc6af8d11e4f0623fe21271fd
-coreUrl=https://github.com/kotetsyy/KenshiCoop4up/releases/download/v0.2.1/KenshiCoop.dll
-uiSha256=fbc39c1f22bbb9d08b14b016d8d247829765c3e4d32f4ad668f095435d709e7c
-uiUrl=https://github.com/kotetsyy/KenshiCoop4up/releases/download/v0.2.1/KenshiCoopUI.dll
-steamSha256=3ee27083b0a224077e623bd415d94c18c835e0201889bd5b1d5bf1d52ac67ca6
-steamUrl=https://github.com/kotetsyy/KenshiCoop4up/releases/download/v0.2.1/KenshiCoopNetSteam.dll
-udpSha256=cb0dbf7f96557e5d7eff9f0f3e29a2e500305340cfc01145c3c2b47dcbb0ceb1
-udpUrl=https://github.com/kotetsyy/KenshiCoop4up/releases/download/v0.2.1/KenshiCoopNetUDP.dll
-notes=UDP: только IP:port, без ключей и приглашений. Переход с v0.2.0 вручную полным комплектом.
+version=0.2.2
+proto=91
+coreSha256=2c6f2e2ca0f96f4db205c677b063e041273c844e143586350637b41fe1274c60
+coreUrl=https://github.com/kotetsyy/KenshiCoop4up/releases/download/v0.2.2/KenshiCoop.dll
+uiSha256=76fa8ca31fdd680ec438fd7ad2d6b1e37623a52bd59aca82e3d9e12e8b7caa46
+uiUrl=https://github.com/kotetsyy/KenshiCoop4up/releases/download/v0.2.2/KenshiCoopUI.dll
+steamSha256=8ec44b9d52756c15bd83b681a707901cd3ea47b11a523838e3a2bcf9c1ce3ad7
+steamUrl=https://github.com/kotetsyy/KenshiCoop4up/releases/download/v0.2.2/KenshiCoopNetSteam.dll
+udpSha256=50429ced7bc833c0bb04a45e059987f75a4db36758c6ede3aceb4f9fade0734b
+udpUrl=https://github.com/kotetsyy/KenshiCoop4up/releases/download/v0.2.2/KenshiCoopNetUDP.dll
+notes=Синхронизация предметов окружения и новых локаций, фикс раздевания NPC, протокол 91.

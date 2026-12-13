@@ -145,9 +145,7 @@
     <ClCompile Include="game\EngineProbe.cpp">
       <ExcludedFromBuild Condition="'$(Configuration)'=='Release'">true</ExcludedFromBuild>
     </ClCompile>
-    <ClCompile Include="game\NativeWorldItemCensus.cpp">
-      <ExcludedFromBuild Condition="'$(Configuration)'=='Release'">true</ExcludedFromBuild>
-    </ClCompile>
+    <ClCompile Include="game\NativeWorldItemCensus.cpp" />
     <ClCompile Include="game\NativeEnvironmentRootState.cpp">
       <ExcludedFromBuild Condition="'$(Configuration)'=='Release'">true</ExcludedFromBuild>
     </ClCompile>

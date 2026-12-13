@@ -1419,10 +1419,14 @@ static bool applyInventoryContents(GameWorld* gw, Inventory* inv,
 
 bool applyContainerContents(GameWorld* gw, const unsigned int cHand[5],
                             const InvItemEntry* items, unsigned int count,
-                            bool truncated) {
+                            bool truncated, bool allowLivingNpc) {
     // A shop catalog is a native projection over physical furniture stock.
     // Rewriting it alongside those furniture snapshots creates two writers.
     if (isMerchantInventory(cHand)) return false;
+    // Never overwrite a living, standing non-player NPC's personal body
+    // inventory from a periodic snapshot: a host shop-catalog snapshot
+    // arriving for a minted/unrecognized NPC would strip all worn gear.
+    if (!allowLivingNpc && isLivingNonPlayerCharacter(gw, cHand)) return false;
     return applyInventoryContents(gw,transactionInventory(cHand),items,count,truncated);
 }
 
@@ -2040,7 +2044,7 @@ unsigned int enumMerchantInventoryHands(GameWorld* gw,unsigned int (*out)[5],uns
         unsigned int count=enumLootInventoriesNear(gw,400.0f,candidates,128,
             transactionHost && transactionEnabled);
         for (unsigned int i=0;i<count && written<64;++i) {
-            if (!candidates[i].isTrader) continue;
+            if (!candidates[i].isTrader || candidates[i].isDown) continue;
             TransactionHand stable=transactionHand(candidates[i].hand),native;
             if (merchantInventoryOwners.count(stable)) continue;
             RootObject* actor=resolveObjectByHand(stable.words);
@@ -2048,7 +2052,9 @@ unsigned int enumMerchantInventoryHands(GameWorld* gw,unsigned int (*out)[5],uns
             MerchantStockView& view=merchantViews[stable];
             if (view.native && g_shopGetTraderFn(view.native)!=actor) destroyMerchantView(view);
             if (!view.native) view.native=createMerchantView(static_cast<Character*>(actor));
-            if (!view.native || !invOf(view.native) || !readObjectHand(view.native,native.words)) continue;
+            Inventory* shopInv=view.native ? invOf(view.native) : 0;
+            if (!shopInv || static_cast<ShopTraderInventory*>(shopInv)->inventories.empty() ||
+                !readObjectHand(view.native,native.words)) continue;
             // Refresh at the read boundary: a native purchase can invalidate
             // borrowed item rows between census passes.
             merchantInventoryOwners[stable]=native;
@@ -7540,6 +7546,27 @@ bool reconcileNativeGroupChildImpl(GameWorld* world,const NativeEnvironmentGroup
         }
         if (!original->hasChild && !wanted &&
             (!deadline || beforeRead.respawnTime==*deadline)) return true;
+        // Room visibility can change for many slots at once. Do not retire a
+        // live child just to toggle it, or fall through to replacement on error.
+        if (deadline && beforeRead.respawnTime==*deadline && original->hasChild && wanted &&
+            environment::groupChildVisibilityOnly(original->child.state,wanted->state)) {
+            NativeEnvironmentGroupChildState adjusted=original->child;
+            adjusted.state.flags=wanted->state.flags;
+            if (sameGroupChild(adjusted,*wanted)) {
+                if (!retainedNativeOwnersCurrent(world,*wanted) || observedNativeGroup(source,0)!=group ||
+                    !environmentObservedGroupChildSafe(world,source,expected)) return false;
+                RootObject* root=resolveObjectByHand(expected);
+                if (!root || root->getDataType()!=ITEM || !root->typeIsAnItem()) return false;
+                static_cast<Item*>(root)->setVisible((wanted->state.flags&ENV_VISIBLE)!=0);
+                NativeEnvironmentGroupRead after={};
+                if (!readNativeGroupReadSeh(world,source,&after) || after.respawnTime!=*deadline ||
+                    !after.hasChild || memcmp(after.child.hand,expected,20) ||
+                    !sameGroupChild(after.child,*wanted) || !environment::same(after.child.state,wanted->state) ||
+                    observedNativeGroup(source,0)!=group || resolveObjectByHand(expected)!=root ||
+                    !environmentObservedGroupChildSafe(world,source,expected)) return false;
+                memcpy(out,expected,20);return true;
+            }
+        }
         std::auto_ptr<NativeGroupCapsule> desired(new NativeGroupCapsule);
         if (!NG_READ_TEST("admit.prepare_desired",prepareNativeDesired(world,source,group,wanted,deadline,*original,*desired)) ||
             NG_READ_TEST("admit.post_prepare_child_safety",
@@ -8677,9 +8704,7 @@ bool installGroundItemIdentityHooks() {
 void clearGroundItemIdentityRecords() {
     scenarioPickupCursor=0;
     InterlockedIncrement(&savedGroundGeneration);
-#ifdef KENSHICOOP_HARNESS
     resetNativeWorldItemLifetimeRecords();
-#endif
     if (!savedGroundLockReady) return;
     SavedGroundLockGuard guard;
 #ifdef KENSHICOOP_HARNESS

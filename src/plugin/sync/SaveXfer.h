@@ -112,6 +112,27 @@ int onSaveDone(const SaveDoneHeader& d, const u32* crcs,
                u16* outFiles, unsigned __int64* outBytes);
 
 // ---- Scenario gate accessors -------------------------------------------------
+// Host-side scenario evidence. A boot transfer may already have succeeded
+// before the scenario saves. Only a later DONE for this slot can satisfy it.
+struct SentSave {
+    u32 id;
+    std::string name;
+    int result;
+    SentSave() : id(0), result(-1) {}
+    void sent(u32 transfer, const std::string& slot) {
+        id = transfer; name = slot; result = -1;
+    }
+    void acknowledge(u32 transfer, int ok) {
+        if (transfer && transfer == id) result = ok;
+    }
+    bool sentSince(u32 baseline, const char* slot) const {
+        return id > baseline && name == slot;
+    }
+    int resultSince(u32 baseline, const char* slot) const {
+        return sentSince(baseline, slot) ? result : -1;
+    }
+};
+const SentSave& lastSentSave();
 // HOST: xferId of the last transfer whose DONE went out (0 = none yet).
 u32 lastSentXferId();
 // JOIN: outcome of the last DONE verify+commit (-1 = none yet, 1 = committed,
@@ -133,12 +154,8 @@ bool             receiving();
 unsigned __int64 recvBytes();
 unsigned __int64 recvTotalBytes();
 u16              recvFileCount();
-// HOST: the join's commit acknowledgement (Plugin.cpp feeds noteAck on the
-// PKT_SAVE_ACK drain). lastAckXferId 0 = none yet; lastAckOk 1 = the join
-// verified + committed - the load_sync scenario's "join holds my copy" gate.
+// HOST: ignore delayed acknowledgements for a different transfer.
 void noteAck(u32 xferId, int ok);
-u32  lastAckXferId();
-int  lastAckOk();
 
 // Protocol 32: a coordinated LOAD supersedes any in-flight save coordination -
 // disarm the quiescence watch and abort an active send (the join drops the

@@ -2063,12 +2063,12 @@ private:
 
     void logScopeLoss(const ScenarioContext& ctx, const char* event, const char* op,
                       bool ok, const char* reason, const char* snapshot = "current_tick",
-                      const char* detail = "") {
+                      const char* detail = "", u64 eventMs = 0) {
         if (!scopeLoss_) return;
         char b[2048]; _snprintf(b, sizeof(b) - 1,
             "SCENARIO AGGRO_SCOPE_LOSS schema=1 case=mint_aggro_scope_loss seq=%u role=%s event=%s op=%s ok=%d reason=%s snapshot=%s t=%lu bootMs=%I64u bornMs=%I64u admittedMs=%I64u pinnedWorld=%I64u pinnedLoad=%u currentWorld=%I64u currentLoad=%u currentLocal=%u nativeLive=%d paired=%d peerWitness=%d ownOwner=%u own5=%u,%u,%u,%u,%u ownCanon5=%u,%u,%u,%u,%u peerOwner=%u peer5=%u,%u,%u,%u,%u peerCanon5=%u,%u,%u,%u,%u npc5=%u,%u,%u,%u,%u npcCanon5=%u,%u,%u,%u,%u hostProbeMs=%I64u joinProbeMs=%I64u triggerAt=%I64u attemptMs=%I64u triggerResultMs=%I64u triggerAccepted=%d lossMs=%I64u nativeCalls=%u rejections=%u lost=%d%s",
             ++scopeSequence_, ctx.isHost ? "HOST" : "JOIN", event, op, ok ? 1 : 0, reason,
-            snapshot, ctx.elapsedMs, GetTickCount64(), scopeBornMs_, scopeAdmittedMs_,
+            snapshot, ctx.elapsedMs, eventMs ? eventMs : GetTickCount64(), scopeBornMs_, scopeAdmittedMs_,
             world_, load_, ctx.worldToken, ctx.loadId, ctx.localId,
             ctx.gameplayLive ? 1 : 0, ctx.pairedWorldReady ? 1 : 0, ctx.peerReady ? 1 : 0,
             ownOwner_, ownHand_[0], ownHand_[1], ownHand_[2], ownHand_[3], ownHand_[4],
@@ -2298,7 +2298,10 @@ private:
                 return failAggro(ctx, "invalid_arm_receipt");
         }
         scopeTriggerAt_ = arm.triggerAt; scopeArmed_ = true;
-        logScopeLoss(ctx, "armed", "none", true, "both_native_probes_before_real_reconnect");
+        // The host schedules from the receipt timestamp, before disk I/O.
+        // The join reports its own observation time, not the host's clock sample.
+        logScopeLoss(ctx, "armed", "none", true, "both_native_probes_before_real_reconnect",
+                     "current_tick", "", ctx.isHost ? arm.bootMs : 0);
         return false;
     }
 

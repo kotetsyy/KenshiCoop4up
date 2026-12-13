@@ -793,6 +793,20 @@ static int xferRun(const char* name, const XferSrcFile* srcs, unsigned nsrc,
 
 static void testSaveXferRoundTrip() {
     std::printf("== save-transfer receiver round-trip (stage/verify/commit) ==\n");
+    savexfer::SentSave receipt;
+    receipt.sent(1, "sync");
+    receipt.acknowledge(1, 1);
+    CHECK("bootstrap ACK cannot release a new load", receipt.resultSince(1, "coopresume") == -1);
+    CHECK("another save cannot release a load", receipt.resultSince(0, "coopresume") == -1);
+    receipt.sent(2, "coopresume");
+    receipt.acknowledge(1, 1);
+    CHECK("late old ACK ignored after DONE", receipt.resultSince(1, "coopresume") == -1);
+    receipt.acknowledge(2, 1);
+    CHECK("matching ACK releases current save", receipt.resultSince(1, "coopresume") == 1);
+    CHECK("reused slot requires another transfer", receipt.resultSince(2, "coopresume") == -1);
+    receipt.sent(3, "coopresume");
+    receipt.acknowledge(3, 0);
+    CHECK("failed commit cannot release load", receipt.resultSince(2, "coopresume") == 0);
 
     // Temp save-root so the receiver never touches the real save folder.
     wchar_t tmpWide[MAX_PATH]; tmpWide[0] = L'\0';
@@ -902,6 +916,8 @@ static void testSaveXferRoundTrip() {
     std::deque<InboundSaveDone> dones;
     inbound.drainSaveTransfer(begins, files, dones);
     savexfer::onSaveBegin(begins.front().pkt);
+    CHECK("next BEGIN cannot rename the previous completed save",
+          savexfer::lastCommitName() == "coopresume");
     savexfer::onSaveFile(files.front().hdr, files.front().path.c_str(),
                          &files.front().data[0]);
     begins.clear();

@@ -225,6 +225,13 @@ inline bool reconciledCensusCurrent(bool complete,bool reconciled,
         const procedural::NativeCensusFence& census,u64 revision) {
     return revision && complete && reconciled && census.current(revision);
 }
+// A cell handoff changes who streams an NPC, not which saved character owns
+// the goods. Only an independently proved HOST key can use its namespace.
+inline u32 savedNpcCatalogOwner(u32 stream,const u32 local[5],const u32 wire[5],
+                                bool playerClaim,bool hostIdentity) {
+    return hostIdentity && !playerClaim && stream<MAX_PLAYERS && local[0]==1 &&
+        (local[3] || local[4]) && !std::memcmp(local,wire,5*sizeof(u32)) ? 0 : stream;
+}
 inline bool anchorValid(const EnvironmentAnchor& a) {
     static const EnvironmentAnchor absent={0};
     if (!a.present) return !std::memcmp(&a,&absent,sizeof(a));
@@ -249,7 +256,6 @@ template<std::size_t N> inline bool canonicalLoadedText(const char (&text)[N]) {
 // when available, otherwise all UID bytes must be zero (never a wildcard).
 inline bool persistentAnchorValid(const EnvironmentAnchor& a) {
     if (anchorValid(a)) return true;
-#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
     static const char noInstance[sizeof(a.instance)]={0};
     return a.present==1 && a.type==85 && canonicalLoadedText(a.sid) &&
         (a.instance[0] ? canonicalLoadedText(a.instance) :
@@ -257,9 +263,6 @@ inline bool persistentAnchorValid(const EnvironmentAnchor& a) {
         !(a.actorOwner|a.actorKey[0]|a.actorKey[1]|a.actorKey[2]|a.actorKey[3]|a.actorKey[4]) &&
         procedural::detail::coordinate(a.x) && procedural::detail::coordinate(a.y) &&
         procedural::detail::coordinate(a.z);
-#else
-    return false;
-#endif
 }
 inline bool loadedSourceValid(const EnvironmentLoadedSourceDescriptor& s) {
     static const EnvironmentLoadedSourceDescriptor absent={0};
@@ -363,9 +366,14 @@ inline bool sameGroupNative(const EnvironmentGroupDescriptor& a,const Environmen
         std::fabs(a.rotationY-b.rotationY)<0.0001f && std::fabs(a.rotationZ-b.rotationZ)<0.0001f &&
         std::fabs(a.respawnTime-b.respawnTime)<0.001f;
 }
+// A saved ITEM leaf can restore a different live subtype. Proving that
+// immutable row must not grant procedural, repair or pickup permissions.
+inline bool protectedLoadedTypeValid(u32 type) {
+    return type==4 || type==2;
+}
 inline bool loadedItemTypeValid(u32 type) {
 #if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
-    return type==4 || type==2; // native ITEM leaves may restore a WEAPON object
+    return protectedLoadedTypeValid(type);
 #else
     return type==4;
 #endif
@@ -387,7 +395,7 @@ inline bool valid(const EnvironmentItemObject& o) {
         procedural::detail::text(o.item.manufacturer) && procedural::detail::text(o.item.material);
     return o.id && groupValid(o.group) && loadedSourceValid(o.loadedSource) &&
         !(o.group.present && o.loadedSource.present) &&
-        (!o.loadedSource.present || loadedItemTypeValid(o.item.itemType)) && itemValid &&
+        (!o.loadedSource.present || protectedLoadedTypeValid(o.item.itemType)) && itemValid &&
         procedural::detail::coordinate(o.x) && procedural::detail::coordinate(o.y) && procedural::detail::coordinate(o.z) &&
         procedural::detail::finite(o.rotationW) && procedural::detail::finite(o.rotationX) &&
         procedural::detail::finite(o.rotationY) && procedural::detail::finite(o.rotationZ) && q>0.99 && q<1.01 &&
@@ -442,12 +450,21 @@ inline bool sameNative(const EnvironmentItemObject& a,const EnvironmentItemObjec
         std::fabs(a.rotationY-b.rotationY)<0.0001f && std::fabs(a.rotationZ-b.rotationZ)<0.0001f &&
         std::fabs(a.condition-b.condition)<0.001f && std::fabs(a.charges-b.charges)<0.001f && std::fabs(a.fullCharge-b.fullCharge)<0.001f;
 }
+// Compare stripped child scalars only. Group membership, deadline and genuine
+// owner handles must still be proved by the native adapter.
+inline bool groupChildVisibilityOnly(const EnvironmentItemObject& local,const EnvironmentItemObject& wanted) {
+    if ((local.flags^wanted.flags)!=ENV_VISIBLE || local.group.present || local.loadedSource.present ||
+        local.item.itemType!=4 || !valid(local)) return false;
+    EnvironmentItemObject adjusted=local;adjusted.flags=wanted.flags;
+    return same(adjusted,wanted);
+}
 // Permission only to attempt native fixed-position restoration, never a match
 // or mutable-loaded policy. Require the actual same saved key and exact bytes
 // everywhere except the peer-local row ID and the single ENV_FIXED bit.
 inline bool protectedLoadedFixedPositionRepair(const EnvironmentItemObject& wanted,
                                                const EnvironmentItemObject& local) {
-    return valid(wanted) && valid(local) && wanted.loadedSource.present==1 &&
+    return loadedItemTypeValid(wanted.item.itemType) &&
+        valid(wanted) && valid(local) && wanted.loadedSource.present==1 &&
         local.loadedSource.present==1 && !wanted.group.present && !local.group.present &&
         sameLoadedKey(wanted.loadedSource,local.loadedSource) &&
         (wanted.flags^local.flags)==ENV_FIXED &&
@@ -494,7 +511,7 @@ inline bool runtimeProceduralBirthWithoutSavedOutput(u64 birthRevision,u64 captu
 }
 inline bool protectedLoadedReadbackCurrent(const ProtectedLoadedWitness& before,
         const ProtectedLoadedWitness& after,u32 identityGeneration,u64 sourceRevision) {
-    return identityGeneration && sourceRevision && loadedItemTypeValid(before.hand[0]) &&
+    return identityGeneration && sourceRevision && protectedLoadedTypeValid(before.hand[0]) &&
         (before.hand[3] || before.hand[4]) &&
         before.identityGeneration==identityGeneration && after.identityGeneration==identityGeneration &&
         before.sourceRevision==sourceRevision && after.sourceRevision==sourceRevision &&
@@ -507,7 +524,8 @@ inline bool projectProtectedLoadedReadback(const EnvironmentItemObject& before,
         const ProtectedLoadedWitness& afterWitness,u32 identityGeneration,u64 sourceRevision,
         u64 canonicalId,const EnvironmentLoadedSourceDescriptor& canonicalSource,
         EnvironmentItemObject& out) {
-    if (!canonicalId || !sameProtectedLoadedWitness(before,after) || !same(before,after) ||
+    if (!canonicalId || beforeWitness.hand[0]!=before.item.itemType ||
+        !sameProtectedLoadedWitness(before,after) || !same(before,after) ||
         !protectedLoadedReadbackCurrent(beforeWitness,afterWitness,identityGeneration,sourceRevision) ||
         canonicalSource.present!=1 || !loadedSourceValid(canonicalSource) ||
         canonicalSource.zoneX!=after.loadedSource.zoneX || canonicalSource.zoneZ!=after.loadedSource.zoneZ ||
@@ -572,7 +590,8 @@ public:
             const ProtectedLoadedWitness& beforeWitness,const ProtectedLoadedWitness& afterWitness,
             const EnvironmentLoadedSourceDescriptor& alias) {
         if (failed_) return false;
-        if (!beforeWitness.sourceRecordToken || !sameProtectedLoadedWitness(before,after) || !same(before,after) ||
+        if (!beforeWitness.sourceRecordToken || beforeWitness.hand[0]!=before.item.itemType ||
+            !sameProtectedLoadedWitness(before,after) || !same(before,after) ||
             !protectedLoadedReadbackCurrent(beforeWitness,afterWitness,
                 beforeWitness.identityGeneration,beforeWitness.sourceRevision) ||
             !loadedSourceValid(alias) || alias.present!=1 ||
@@ -599,7 +618,7 @@ public:
         if (out) std::memset(out,0,sizeof(*out));
         if (!complete() || !out || !sameProtectedLoadedWitness(object,object) ||
             !witness.identityGeneration || !witness.sourceRevision || !witness.sourceRecordToken ||
-            !loadedItemTypeValid(witness.hand[0]) || (!witness.hand[3] && !witness.hand[4])) return false;
+            witness.hand[0]!=object.item.itemType || (!witness.hand[3] && !witness.hand[4])) return false;
         bool known=false;
         for (unsigned i=0;i<rows_.size();++i) {
             const Row& row=rows_[i];
@@ -743,8 +762,7 @@ inline bool runtimePickupSource(const EnvironmentItemObject& source) {
     return mutableStandalone(source) && loadedItemTypeValid(source.item.itemType);
 }
 inline bool pickupSourceValid(const EnvironmentItemObject& source) {
-    return valid(source) && (source.loadedSource.present ||
-        (source.group.present ? source.group.occupied!=0 : loadedItemTypeValid(source.item.itemType)));
+    return valid(source) && (source.group.present ? source.group.occupied!=0 : loadedItemTypeValid(source.item.itemType));
 }
 inline bool relocatablePickupSource(const EnvironmentItemObject& source) {
     return pickupSourceValid(source) && !source.group.present;

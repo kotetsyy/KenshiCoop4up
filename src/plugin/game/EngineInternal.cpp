@@ -16,9 +16,7 @@
 #include "EngineEnvironmentItems.h"
 #include <kenshi/gui/InventoryGUI.h>
 #include <kenshi/ShopTraderInventory.h>
-#ifdef KENSHICOOP_HARNESS
 #include <kenshi/SaveFileSystem.h>
-#endif
 
 namespace coop {
 namespace engine {
@@ -90,7 +88,6 @@ SaveMgrStrFn g_saveMgrPathFn    = 0;
 // load pumps it manually from the end of the main-loop tick.
 typedef void (__fastcall* SaveMgrExecFn)(SaveManager* self);
 SaveMgrExecFn g_saveMgrExecFn = 0;
-#ifdef KENSHICOOP_HARNESS
 typedef SaveFileSystem* (__fastcall* FileSystemGetFn)();
 typedef void (__fastcall* FileSystemSyncFn)(SaveFileSystem*);
 static FileSystemGetFn g_saveFileSystemGet=0;
@@ -171,7 +168,6 @@ static bool installNativeSaveCompletionObserver() {
         (void**)&g_saveFileSystemSyncOrig)==KenshiLib::SUCCESS && g_saveFileSystemSyncOrig;
     return g_saveSyncHookReady;
 }
-#endif
 
 // Protocol 31: SaveManager::save detour. save(name, autosave) is the ONE entry
 // every save takes - the in-game save menu, quicksave, the autosave timer AND
@@ -197,7 +193,6 @@ void __fastcall saveMgrSave_hook(SaveManager* self, const std::string* name,
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) { nm[0] = '\0'; }
     const bool suppress = g_saveSuppressAll;
-#ifdef KENSHICOOP_HARNESS
     const unsigned __int64 completionToken=g_nativeSaveCompletion.token;
     bool completionCandidate=false;
     __try {
@@ -208,9 +203,7 @@ void __fastcall saveMgrSave_hook(SaveManager* self, const std::string* name,
             if (!completionCandidate) g_nativeSaveCompletion.failed=true;
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) { g_nativeSaveCompletion.failed=true; }
-#endif
     if (!suppress) g_saveHookOrig(self, name, autosave);
-#ifdef KENSHICOOP_HARNESS
     __try {
         if (completionCandidate && g_nativeSaveCompletion.armed &&
             completionToken==g_nativeSaveCompletion.token) {
@@ -219,7 +212,6 @@ void __fastcall saveMgrSave_hook(SaveManager* self, const std::string* name,
             if (!g_nativeSaveCompletion.accepted) g_nativeSaveCompletion.failed=true;
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) { g_nativeSaveCompletion.failed=true; }
-#endif
     __try {
         SaveEdgeRec r;
         memset(&r, 0, sizeof(r));
@@ -2628,9 +2620,7 @@ void resolve() {
         static_cast<void (SaveManager::*)(const std::string&)>(&SaveManager::load));
     g_saveFn = (SaveMgrSaveNameFn)KenshiLib::GetRealAddress(&SaveManager::save);
     g_saveMgrExecFn = (SaveMgrExecFn)KenshiLib::GetRealAddress(&SaveManager::execute);
-#ifdef KENSHICOOP_HARNESS
     g_saveFileSystemGet=(FileSystemGetFn)KenshiLib::GetRealAddress(&SaveFileSystem::getSingleton);
-#endif
     // Protocol 31: locate the active save on disk (spike 39 RVAs, runtime-
     // validated by save_probe). Non-fatal: saveInfo falls back to the
     // %LOCALAPPDATA%\kenshi\save convention the harness already assumes.
@@ -3166,7 +3156,6 @@ bool saveGameAs(const std::string& name) {
 }
 
 bool beginNativeSaveCompletion(const char* expectedName,const char* expectedFolder) {
-#ifdef KENSHICOOP_HARNESS
     if (!expectedName || !expectedName[0] || strlen(expectedName)>=sizeof(g_nativeSaveCompletion.name) ||
         !g_getFn || !g_saveFileSystemGet || !g_saveHookOrig || g_nativeSaveCompletion.armed ||
         g_nativeSaveToken==~(unsigned __int64)0 || !installNativeSaveCompletionObserver()) return false;
@@ -3180,14 +3169,9 @@ bool beginNativeSaveCompletion(const char* expectedName,const char* expectedFold
         next.thread=GetCurrentThreadId();next.armed=true;g_nativeSaveCompletion=next;
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
-#else
-    (void)expectedName;(void)expectedFolder;return false;
-#endif
 }
 void abortNativeSaveCompletion() {
-#ifdef KENSHICOOP_HARNESS
     memset(&g_nativeSaveCompletion,0,sizeof(g_nativeSaveCompletion));
-#endif
 }
 
 bool readNativeSaveCompletion(const char* expectedName,bool* busy,bool* complete,bool* failed) {
@@ -3195,7 +3179,6 @@ bool readNativeSaveCompletion(const char* expectedName,bool* busy,bool* complete
     if (complete) *complete=false;
     if (failed) *failed=false;
     if (!expectedName || !expectedName[0] || !busy || !complete || !failed) return false;
-#ifdef KENSHICOOP_HARNESS
     __try {
         const NativeSaveCompletion& pending=g_nativeSaveCompletion;
         if (!pending.armed || !pending.accepted || pending.thread!=GetCurrentThreadId() ||
@@ -3209,9 +3192,6 @@ bool readNativeSaveCompletion(const char* expectedName,bool* busy,bool* complete
         *busy=!*complete && !*failed;
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
-#else
-    return false;
-#endif
 }
 
 bool saveInfo(char* curGame, unsigned int curLen,

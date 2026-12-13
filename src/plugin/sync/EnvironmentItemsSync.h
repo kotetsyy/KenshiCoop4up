@@ -28,6 +28,8 @@ public:
     void retirePeer(u32 owner);
     void update(GameWorld*,NetLink&,Inbound&,bool host,u32 owner,u64 world,u32 load,bool live);
     bool allLoadedRegionsReady() const;
+    // First failing readiness condition (static string) and its region.
+    const char* readinessBlocker(i32* x,i32* z) const;
     bool peerReady(u32 owner) const;
     bool regionReady(i32 x,i32 z) const;
     // Native scenario receives the actual reconciled authoritative set.

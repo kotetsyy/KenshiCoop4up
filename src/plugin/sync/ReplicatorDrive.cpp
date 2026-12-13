@@ -3635,7 +3635,8 @@ void Replicator::applyRest(GameWorld* gw, Character* c, Driven& d, const EntityS
         // units on the host missing on the join" manual finding. AI-suspend
         // (default-on) already quiets the town-AI re-tasker for them.
         bool chained = (out.bodyState & BODY_CHAINED) != 0;
-        if (!d.detached && !noDetach_ && !isSquad && !chained) {
+        if (!d.detached && !noDetach_ && !isSquad && !chained &&
+            !engine::isTraderCharacter(c)) {
 #ifdef KENSHICOOP_NET_DIAG
             placement.read("rest-detach", -1, out.x,out.y,out.z);
 #endif

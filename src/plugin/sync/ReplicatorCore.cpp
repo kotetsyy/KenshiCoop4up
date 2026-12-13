@@ -306,6 +306,7 @@ void Replicator::resetSession() {
         pendingNpcDropCursor_.i = pendingNpcDropCursor_.s = 0;
     appliedPickups_.clear();
     groundedWeapons_.clear();
+    authoredDrops_.clear();
     pendingPickups_.clear(); // the objects those intents named belong to the old world
     // Protocol 37: every container hand and Item* baseline is stale in the new world.
     xferLatch_.clear();
@@ -1103,6 +1104,27 @@ bool Replicator::encodeEnvironmentActor(const unsigned int local[5],u32* owner,u
     wire[3]=canonical.i;wire[4]=canonical.s;
     return true;
 }
+// Item anchors only. Inventory transactions and player claims still require
+// the actual stream owner returned by encodeEnvironmentActor.
+bool Replicator::encodeEnvironmentActorAnchor(const unsigned int local[5],u32* owner,unsigned int wire[5]) const {
+    if (!encodeEnvironmentActor(local,owner,wire)) return false;
+    if (!*owner || !environmentActorWorld_ || !environmentActorWorldToken_ || !environmentActorLoad_) return true;
+    const Key key=keyForInvLocalHand(wire);
+    EnvironmentAnchor identity={};
+    if (!engine::readEnvironmentActorIdentity(environmentActorWorld_,local,&identity)) return false;
+    bool hostIdentity=environmentActorHost_ && localId_==0;
+    if (!environmentActorHost_ && environmentActorEpoch_) {
+        std::map<Key,EnvironmentActorBinding>::const_iterator it=environmentActorBindings_.find(key);
+        if (it!=environmentActorBindings_.end()) {
+            const EnvironmentActorBinding& b=it->second;
+            hostIdentity=b.epoch==environmentActorEpoch_ && !b.ambiguous && b.anchor.actorOwner==0 &&
+                b.local==key && !strcmp(b.anchor.sid,identity.sid) && !strcmp(b.anchor.instance,identity.instance);
+        }
+    }
+    *owner=environment::savedNpcCatalogOwner(*owner,local,wire,
+        playerActorOwners_.count(key) || ownHands_.count(key) || pinOwned_.count(key),hostIdentity);
+    return true;
+}
 bool Replicator::resolveEnvironmentActor(u32 owner,const unsigned int wire[5],unsigned int local[5]) const {
     if (owner>=MAX_PLAYERS || !wire || !local) return false;
     const Key key=keyForInvLocalHand(wire);
@@ -1183,7 +1205,7 @@ bool Replicator::resolveEnvironmentActorAnchor(const EnvironmentAnchor& anchor,u
         binding.epoch=environmentActorEpoch_;binding.ambiguous=false;
     }
     unsigned int roundtrip[5];u32 actualOwner=MAX_PLAYERS;
-    if (!encodeEnvironmentActor(found,&actualOwner,roundtrip) ||
+    if (!encodeEnvironmentActorAnchor(found,&actualOwner,roundtrip) ||
         actualOwner!=anchor.actorOwner ||
         memcmp(roundtrip,anchor.actorKey,sizeof(roundtrip))) {
         if (!environmentActorHost_) environmentActorBindings_.erase(wire);

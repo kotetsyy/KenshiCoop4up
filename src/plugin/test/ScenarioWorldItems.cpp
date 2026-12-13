@@ -1036,13 +1036,15 @@ public:
             if (step_ == 2 && ctx.elapsedMs >= 14000) {
                 step_ = 3;
                 saveIssued_ = true;
+                previousSend_ = savexfer::lastSentXferId();
                 saveOk_ = engine::saveGameAs(SAVE_NAME);
                 char b[112]; _snprintf(b, sizeof(b) - 1,
                     "SCENARIO RI SAVE name='%s' ok=%d t=%lu", SAVE_NAME, saveOk_ ? 1 : 0, ctx.elapsedMs);
                 b[sizeof(b) - 1] = '\0'; coop::logLine(b);
             }
-            if (step_ == 3 && saveIssued_ && !ackSeen_ && savexfer::lastAckXferId() != 0) {
-                ackSeen_ = true; ackOk_ = (savexfer::lastAckOk() == 1);
+            const int ack = saveOk_ ? savexfer::lastSentSave().resultSince(previousSend_, SAVE_NAME) : -1;
+            if (step_ == 3 && !ackSeen_ && ack != -1) {
+                ackSeen_ = true; ackOk_ = (ack == 1);
                 char b[96]; _snprintf(b, sizeof(b) - 1,
                     "SCENARIO RI ACK ok=%d t=%lu", ackOk_ ? 1 : 0, ctx.elapsedMs);
                 b[sizeof(b) - 1] = '\0'; coop::logLine(b);
@@ -1166,6 +1168,7 @@ private:
     int           baselineN_, preReloadN_, postReloadN_, lastN_;
     int           dropped_;
     bool          saveIssued_, saveOk_, ackSeen_, ackOk_, loadIssued_, loadOk_;
+    u32 previousSend_;
     unsigned long dropStartMs_;
     bool          swapSeen_, swapDone_;
     unsigned long censusAtMs_;

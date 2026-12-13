@@ -27,16 +27,15 @@
 namespace coop { namespace engine {
 unsigned int beginRawLoadedGroundItemInput(Item*,GameDataContainer*,GameData*);
 void finishRawLoadedGroundItemInput(Item*,unsigned int);
-#ifdef KENSHICOOP_HARNESS
 bool installNativeZoneItemSourceTrace();
 bool currentNativeZoneItemSource(GameDataContainer*,int*,int*);
 void resetNativeZoneItemSourceTrace();
 bool nativeZoneOwnsItemSave(Item*,GameDataContainer*,i32,i32);
-#if defined(KENSHICOOP_NET_DIAG)
+#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
 const char* nativeNestChildZoneContent(const RootObjectBase*,unsigned*,unsigned*,unsigned*);
 #endif
-#endif
 
+static __declspec(thread) const char* lastGroupGuardStage=0;
 static bool observedGroupGuardFailure(const char* stage,const NativeEnvironmentGroupSource& source,bool mutation,
     const unsigned int* child=0,const unsigned int* link=0);
 namespace {
@@ -215,7 +214,10 @@ void rejectLoadedAliasCapture(const char* reason,Item* item,GameDataContainer* c
             stagedLoadedAliases.rows.valid()?1:0,stagedLoadedAliases.rows.complete()?1:0);
         line[sizeof(line)-1]=0;coop::logLine(line);
 #else
-        (void)item;(void)container;(void)type;(void)source;
+        char line[192];
+        _snprintf(line,sizeof(line)-1,"[environment-save] ALIAS-REJECT reason=%s token=%I64u type=%d",
+            reason,stagedLoadedAliases.token,type);
+        line[sizeof(line)-1]=0;coop::logLine(line);
 #endif
     }
     stagedLoadedAliases.rows.reject();
@@ -358,6 +360,7 @@ struct CaptureProofAttempt {
             const unsigned int* link=0,const NativeLoadedWorldItemSource* source=0) {
 #ifdef KENSHICOOP_HARNESS
         observeCaptureReject(region.first,region.second,reason,item);
+#endif
         if (!lockReady) return false;
         Guard guard;
         // First failure per generation/region/gate/hand, at most 128 per process.
@@ -372,6 +375,7 @@ struct CaptureProofAttempt {
                 seen[i].reason==reason && !memcmp(seen[i].item.h,key.h,20)) return false;
         Seen& entry=seen[count++];entry.generation=currentIdentityGeneration;
         entry.region=region;entry.reason=reason;entry.item=key;
+#ifdef KENSHICOOP_HARNESS
         static const unsigned int absent[5]={0};
         if (!link) link=absent;
         char line[1024];_snprintf(line,sizeof(line)-1,
@@ -384,6 +388,11 @@ struct CaptureProofAttempt {
             currentOriginRevisionLocked(),nativeLoadedWorldItemSourceRevision(),count);
         line[sizeof(line)-1]=0;coop::logLine(line);
         if (count==128) coop::logLine("[environment-native] CAPTURE-FAIL-LIMIT cap=128 furtherFailures=unknown admission=unchanged");
+#else
+        char line[192];
+        _snprintf(line,sizeof(line)-1,"[environment-native] CAPTURE-FAIL region=%d,%d reason=%s",
+            region.first,region.second,reason?reason:"unknown");
+        line[sizeof(line)-1]=0;coop::logLine(line);
 #endif
         return false;
     }
@@ -554,7 +563,11 @@ bool appendNativeGroups(GameWorld* world,i32 x,i32 z,
     for (unsigned int i=0;i<groups.rows.size();++i) {
         const NativeEnvironmentGroupRead& read=groups.rows[i];
         EnvironmentNativeRow row={};bool included=false;
-        if (!nativeGroupRow(world,read,x,z,&row,&included)) return false;
+        lastGroupGuardStage=0;
+        if (!nativeGroupRow(world,read,x,z,&row,&included)) {
+            if (lastGroupGuardStage) *failure=lastGroupGuardStage;
+            return false;
+        }
         if (!keys.insert(&read.source).second)
             return observedGroupGuardFailure("capture_group_duplicate_source",read.source,false);
         if (read.hasChild && !groupChildren.insert(Key(read.child.hand)).second)
@@ -648,9 +661,9 @@ void remember(RootObject* object,bool replica,const char* origin) {
         line[sizeof(line)-1]=0;coop::logLine(line);
     }
 }
-#ifdef KENSHICOOP_HARNESS
 typedef void (__fastcall* RawItemLoadFn)(Item*,GameDataContainer*,GameData*);
 RawItemLoadFn rawItemLoadOriginal=0;
+#ifdef KENSHICOOP_HARNESS
 LONG rawItemLoadRows=0,activationRows=0,activationCallbacks=0;
 LONG rawSelectedRows=0,activationSelectedRows=0,rawUnavailableRows=0,activationUnavailableRows=0;
 // Observe the filename at the native container load boundary. A source name
@@ -798,7 +811,9 @@ void traceRawItemLoad(const char* phase,LONG ordinal,LONG callback,Item* item,Ga
         line[sizeof(line)-1]=0;coop::logLine(line);
     } __except(EXCEPTION_EXECUTE_HANDLER) {}
 }
+#endif
 void __fastcall rawItemLoadHook(Item* item,GameDataContainer* source,GameData* state) {
+#ifdef KENSHICOOP_HARNESS
     const LONG callback=InterlockedIncrement(&rawItemLoadRows);
     const LONG ordinal=selectTraceRow(item,callback,&rawSelectedRows,&rawUnavailableRows);
     void* caller=_ReturnAddress();
@@ -809,6 +824,7 @@ void __fastcall rawItemLoadHook(Item* item,GameDataContainer* source,GameData* s
         readRawItemLoadInput(source,state,&input);
         traceRawItemLoad("INPUT",ordinal,callback,item,source,input,caller);
     }
+#endif
     const unsigned int token=beginRawLoadedGroundItemInput(item,source,state);
     revokeNativeZoneLoadedItemBeforeReload(item);
     rawItemLoadOriginal(item,source,state);
@@ -816,9 +832,12 @@ void __fastcall rawItemLoadHook(Item* item,GameDataContainer* source,GameData* s
     // Every completed raw load must update provenance, including callbacks
     // beyond the bounded diagnostic selector and loads outside a zone scope.
     observeNativeZoneLoadedItem(item,source,state);
+#ifdef KENSHICOOP_HARNESS
     if (ordinal) traceRawItemLoad("RESULT",ordinal,callback,item,source,input,caller);
     if (ordinal==128) traceLimit("RAW-LOAD",callback);
+#endif
 }
+#ifdef KENSHICOOP_HARNESS
 void traceActivation(const char* phase,const char* mode,LONG ordinal,LONG callback,Item* item,const Ogre::Vector3* p,bool physical,int deferred) {
     __try {
         unsigned int h[5]={0,0,0,0,0};
@@ -1079,21 +1098,23 @@ bool __fastcall aiGroundPermissionHook(AI* ai,Item* item) {
 bool hook(intptr_t address,void* replacement,void** original) {
     return *original || (address && KenshiLib::AddHook(address,replacement,original)==KenshiLib::SUCCESS && *original);
 }
-#ifdef KENSHICOOP_HARNESS
 bool installRawItemLoadTraceHook() {
     const intptr_t rawLoad=KenshiLib::GetRealAddress(&Item::_NV__loadFromSerialise);
     const bool tracing=hook(rawLoad,(void*)&rawItemLoadHook,(void**)&rawItemLoadOriginal);
+#ifdef KENSHICOOP_HARNESS
     const intptr_t sourceLoad=KenshiLib::GetRealAddress(&GameDataContainer::load);
     sourceLoadTraceInstalled=hook(sourceLoad,(void*)&sourceLoadHook,(void**)&sourceLoadOriginal);
+#endif
     const bool zoneSource=installNativeZoneItemSourceTrace();
+#ifdef KENSHICOOP_HARNESS
     char line[192];_snprintf(line,sizeof(line)-1,
         "[environment-native] RAW-LOAD-HOOK installed=%d liveRva=%Ix sourceLoadInstalled=%d zoneLoadInstalled=%d observeOnly=1 cap=128 sourceCap=512",
         tracing?1:0,rawLoad?rawLoad-reinterpret_cast<intptr_t>(GetModuleHandleW(0)):0,
         sourceLoadTraceInstalled?1:0,zoneSource?1:0);
     line[sizeof(line)-1]=0;coop::logLine(line);
+#endif
     return tracing && zoneSource;
 }
-#endif
 void copyHand(const hand& h,unsigned int out[5]) {
     out[0]=(unsigned int)h.type;out[1]=h.container;out[2]=h.containerSerial;out[3]=h.index;out[4]=h.serial;
 }
@@ -2011,15 +2032,12 @@ void installNativeNestLifecycleTrace() {
         "[environment-native] NEST-LIFECYCLE-HOOK installed=0 reason=hook_failed observeOnly=1 authority=none");
 }
 #endif
+#endif
 // Persistent identity for a standalone item's generated or protected loaded
 // owner. Nest stays opaque: use the public hand accessor, never a Nest cast.
 bool readNativeNestAnchor(GameWorld* world,const unsigned int h[5],
         EnvironmentAnchor* out,TownBase** resolved,const char** failure) {
     memset(out,0,sizeof(*out));*resolved=0;
-#ifndef KENSHICOOP_NET_DIAG
-    if (failure) *failure="describe-native-nest-diagnostic-disabled";
-    return false;
-#else
     if (failure) *failure="describe-native-nest-accessor";
     if (!world || h[0]!=(unsigned int)NEST) return false;
     hand native(h[3],h[4],(itemType)h[0],h[1],h[2]);
@@ -2043,9 +2061,11 @@ bool readNativeNestAnchor(GameWorld* world,const unsigned int h[5],
     if (id && !id->uid.empty() && (id->uid.size()>=sizeof(out->instance) ||
         memchr(id->uid.data(),0,id->uid.size()))) return false;
     if (failure) *failure="describe-native-nest-position";
+#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
     Ogre::Vector3 storedBefore,cacheBefore;
     const bool tracePose=nativeNestPoseTraceEnabled() &&
         captureNativeNestPoseBefore(base,&storedBefore,&cacheBefore);
+#endif
     const Ogre::Vector3 p=base->getPosition();
     out->present=1;out->type=(u32)NEST;
     memcpy(out->sid,data->stringID.data(),data->stringID.size());
@@ -2053,11 +2073,13 @@ bool readNativeNestAnchor(GameWorld* world,const unsigned int h[5],
     if (id && !id->uid.empty()) memcpy(out->instance,id->uid.data(),id->uid.size());
     out->x=p.x;out->y=p.y;out->z=p.z;
     if (!environment::persistentAnchorValid(*out)) return false;
+#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
     if (tracePose) traceNativeNestPoseGuarded(world,base,h,*out,storedBefore,cacheBefore);
     traceNativeNestPlatoonOwners(world,base,h);
-    *resolved=base;return true;
 #endif
+    *resolved=base;return true;
 }
+#ifdef KENSHICOOP_HARNESS
 bool nativeNestTraceEnabled() {
     char enabled[4]={0};
     return GetEnvironmentVariableA("KENSHICOOP_ENV_NEST_RESOLVE_TRACE",enabled,
@@ -2128,6 +2150,7 @@ void traceNativeNestRegistry(GameWorld* world,const EnvironmentAnchor* wanted,
         stable && !fault && valid==count && sameSid==logged ? 1u:0u);
     line[sizeof(line)-1]=0;coop::logLine(line);
 }
+#endif
 
 bool resolveNativeNestAnchor(GameWorld* world,const EnvironmentAnchor& wanted,
         unsigned int out[5],const char** failure) {
@@ -2162,8 +2185,10 @@ bool resolveNativeNestAnchor(GameWorld* world,const EnvironmentAnchor& wanted,
         }
         if (failure) *failure=matches==0?"describe-native-nest-registry-missing":"describe-native-nest-registry-ambiguous";
         if (matches!=1) {
+#ifdef KENSHICOOP_HARNESS
             if (nativeNestTraceEnabled())
                 traceNativeNestRegistry(world,&wanted,"lookup-miss",list,nests,count,capacity,entries);
+#endif
             return false;
         }
         if (failure) *failure="describe-native-nest-registry-changed";
@@ -2187,7 +2212,6 @@ bool persistentNestAnchor(GameWorld* world,const unsigned int h[5],
             resolveNativeNestAnchor(world,*out,resolved,failure) && !memcmp(resolved,h,20);
     } __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
-#endif
 void readNativeItemScalars(Item* item,const GroundItemIdentityRow& row,EnvironmentItemObject* out) {
     memset(out,0,sizeof(*out));out->id=1;out->item=row.item;
     // Grid/equipment addresses belong to inventories, not free objects.
@@ -2218,7 +2242,7 @@ bool describe(GameWorld* world,const unsigned int h[5],EnvironmentItemObject* ou
         readNativeItemScalars(item,row,out);
         if (loaded) {
             if (failure) *failure="describe-loaded-source-context";
-            if (!environment::loadedItemTypeValid(h[0]) || (u32)root->getDataType()!=h[0] ||
+            if (!environment::protectedLoadedTypeValid(h[0]) || (u32)root->getDataType()!=h[0] ||
                 row.item.itemType!=h[0] || item->itemGroup ||
                 memcmp(loaded->hand,h,sizeof(loaded->hand)) ||
                 loaded->identityGeneration!=groundItemIdentityGeneration()) return false;
@@ -2243,18 +2267,27 @@ bool describe(GameWorld* world,const unsigned int h[5],EnvironmentItemObject* ou
         }
         if (failure) *failure="describe-persistent-owner-anchor";
         bool persistentValid=false;
-#ifdef KENSHICOOP_HARNESS
         if (!item->itemGroup && persistent[0]==(unsigned int)NEST)
             persistentValid=persistentNestAnchor(world,persistent,&out->persistentOwner,failure);
         else
-#endif
             persistentValid=anchor(world,persistent,&out->persistentOwner);
         if (!persistentValid) {
             if (failedAnchor) memcpy(failedAnchor,persistent,20);
             return false;
         }
-        if (failure) *failure="describe-valid";
-        return environment::valid(*out);
+        if (environment::valid(*out)) return true;
+        if (failure) *failure=loaded?"describe-invalid-loaded":"describe-invalid-generated";
+        static volatile LONG rejects=0;
+        if (InterlockedIncrement(&rejects)<=4) {
+            char line[512];
+            _snprintf(line,sizeof(line)-1,
+                "[environment-native] INVALID-ROW type=%u sid='%.47s' loaded=%u zone=%d,%d qty=%u condition=%.9g charges=%.9g/%.9g flags=%u rotation=%.9g,%.9g,%.9g,%.9g parent=%u owner=%u persistent=%u",
+                out->item.itemType,out->item.stringID,out->loadedSource.present,out->loadedSource.zoneX,out->loadedSource.zoneZ,
+                (unsigned)out->item.quantity,out->condition,out->charges,out->fullCharge,out->flags,
+                out->rotationW,out->rotationX,out->rotationY,out->rotationZ,out->parent.type,out->properOwner.type,out->persistentOwner.type);
+            line[sizeof(line)-1]=0;coop::logLine(line);
+        }
+        return false;
     } __except(EXCEPTION_EXECUTE_HANDLER) {
         if (failure) *failure="describe-exception";
         return false;
@@ -2285,9 +2318,7 @@ bool resolveAnchor(GameWorld* world,const EnvironmentAnchor& wanted,unsigned int
         EnvironmentAnchor resolved;
         return anchor(world,out,&resolved) && environment::sameAnchor(wanted,resolved);
     }
-#ifdef KENSHICOOP_HARNESS
     if (wanted.type==(u32)NEST) return resolveNativeNestAnchor(world,wanted,out,0);
-#endif
     if (wanted.type==(u32)TOWN) {
         __try {
             if (!world || !environment::anchorValid(wanted) ||
@@ -2426,9 +2457,6 @@ bool readProceduralNative(GameWorld* world,Item* item,const unsigned int h[5],
 }
 int readProceduralSerialiseWitness(GameWorld* world,Item* item,GameDataContainer* container,int type,
         EnvironmentLoadedSerialiseWitness* out,const char** failure) {
-#ifndef KENSHICOOP_HARNESS
-    (void)world;(void)item;(void)container;(void)type;(void)out;(void)failure;return 0;
-#else
     unsigned int h[5]={0};
     if (!world || !item || !container || type!=(int)ITEM || !readObjectHand(item,h) ||
         !proceduralBirthCurrent(h,groundItemIdentityGeneration(),out->environmentGeneration)) return 0;
@@ -2457,7 +2485,6 @@ int readProceduralSerialiseWitness(GameWorld* world,Item* item,GameDataContainer
     out->procedural.environmentGeneration=out->environmentGeneration;
     out->procedural.captureToken=out->captureToken;
     return 1;
-#endif
 }
 // SEH-only native reads stay outside the registry lock/unwinding boundary.
 // Zero means an unrelated serializer call; negative means a proven loaded row
@@ -2477,10 +2504,8 @@ int readLoadedSerialiseWitness(GameWorld* world,Item* item,GameDataContainer* co
             source.identityGeneration!=groundItemIdentityGeneration()) return -1;
         if (!describe(world,source.hand,&out->object,&source,failure)) return -1;
         out->item=item;out->container=container;out->type=type;out->rawSource=out->object.loadedSource;
-#ifdef KENSHICOOP_HARNESS
         *failure="serializer-native-zone-container";
         if (!nativeZoneOwnsItemSave(item,container,out->rawSource.zoneX,out->rawSource.zoneZ)) return -1;
-#endif
         memcpy(out->native.hand,source.hand,sizeof(source.hand));
         out->native.identityGeneration=source.identityGeneration;out->native.sourceRevision=revision;
         out->native.sourceRecordToken=recordToken;
@@ -2562,9 +2587,6 @@ bool serializedProceduralSourceLocked(GameWorld* world,const EnvironmentNativeRo
 }
 bool proceduralPhysicalCensus(GameWorld* world,const EnvironmentNativeRow& source,
         bool consumed,const unsigned int* actor,Item* original) {
-#ifndef KENSHICOOP_HARNESS
-    (void)world;(void)source;(void)consumed;(void)actor;(void)original;return false;
-#else
     __try {
         const bool runtime=source.runtimeWitness.birthRevision!=0;
         const unsigned int identity=runtime ? source.runtimeWitness.identityGeneration :
@@ -2613,7 +2635,6 @@ bool proceduralPhysicalCensus(GameWorld* world,const EnvironmentNativeRow& sourc
             revision==nativeLoadedWorldItemSourceRevision() &&
             identity==groundItemIdentityGeneration();
     } __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
-#endif
 }
 bool serializedProceduralPickupSource(GameWorld* world,const EnvironmentNativeRow& source,
         bool consumed,const unsigned int* actor=0) {
@@ -2699,12 +2720,10 @@ bool readEnvironmentTownIdentity(GameWorld* world,const unsigned int h[5],Enviro
     if (!world || !h || !out) return false;
     __try {
         if (h[0]==(unsigned int)TOWN) return anchor(world,h,out);
-#ifdef KENSHICOOP_HARNESS
         if (h[0]==(unsigned int)NEST) {
             const char* failure=0;
             return persistentNestAnchor(world,h,out,&failure);
         }
-#endif
         return false;
     } __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
@@ -3523,6 +3542,7 @@ bool readEnvironmentGroupChildState(Item* item,NativeEnvironmentGroupChildState*
 #undef CHILD_READ_TEST
 static bool observedGroupGuardFailure(const char* stage,const NativeEnvironmentGroupSource& source,bool mutation,
         const unsigned int* child,const unsigned int* link) {
+    lastGroupGuardStage=stage;
 #ifdef KENSHICOOP_HARNESS
     static volatile LONG rows=0;
     if (InterlockedCompareExchange(&rows,0,0)<128) {
@@ -3644,8 +3664,9 @@ static bool observedGroupChildPhysical(GameWorld* world,const NativeEnvironmentG
         if (!root || root->getDataType()!=ITEM || !root->typeIsAnItem() ||
             !readObjectHand(root,current) || memcmp(current,childHand,sizeof(current)))
             return observedGroupGuardFailure("capture_child_identity",source,false);
-        if (!static_cast<Item*>(root)->isPhysical())
-            return observedGroupGuardFailure("capture_child_not_physical",source,false);
+        // Non-physical registered group children (e.g. distant/unloaded building
+        // interiors) are valid read-only observations; mutation paths still enforce
+        // physical state separately via environmentObservedGroupChildSafe.
         return true; // Observation only; this does not grant mutation authority.
     } __except(EXCEPTION_EXECUTE_HANDLER) {
         return observedGroupGuardFailure("capture_child_native_fault",source,false);
@@ -3707,11 +3728,9 @@ bool installEnvironmentItemHooks() {
     ok=hook(KenshiLib::GetRealAddress(&Character::_NV_isItOkForMeToLoot),(void*)&lootPermissionHook,(void**)&lootPermissionOriginal) && ok;
     ok=hook(KenshiLib::GetRealAddress(&AI::isItemLootable),(void*)&aiLootableHook,(void**)&aiLootableOriginal) && ok;
     ok=hook(KenshiLib::GetRealAddress(&AI::itemOnGroundStealingCheckIsSafe),(void*)&aiGroundPermissionHook,(void**)&aiGroundPermissionOriginal) && ok;
-#ifdef KENSHICOOP_HARNESS
     ok=installRawItemLoadTraceHook() && ok;
-#ifdef KENSHICOOP_NET_DIAG
+#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
     installNativeNestLifecycleTrace();
-#endif
 #endif
     hooksReady=ok;return ok;
 }
@@ -3906,10 +3925,6 @@ bool environmentPickupSourceConsumed(GameWorld* world,const unsigned int actor[5
         return actor && runtimeProceduralPickupSource(world,source,true,actor);
     if (source.serializedWitness.captureToken)
         return actor && serializedProceduralPickupSource(world,source,true,actor);
-#ifndef KENSHICOOP_HARNESS
-    // The complete native registry/lifetime observer is harness-only.
-    (void)world;(void)actor;(void)source;return false;
-#else
     if (!world || !actor || !source.object.loadedSource.present ||
         !environment::pickupSourceValid(source.object) || !source.localLoadedSource.present ||
         !environment::loadedSourceValid(source.localLoadedSource) ||
@@ -3952,7 +3967,6 @@ bool environmentPickupSourceConsumed(GameWorld* world,const unsigned int actor[5
         origin && origin==environmentOriginRevision() &&
         source.loadedWitness.identityGeneration==groundItemIdentityGeneration();
     } __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
-#endif
 }
 #ifdef KENSHICOOP_HARNESS
 __declspec(thread) static const char* originalGroupPickupRejectReason=0;
@@ -4304,8 +4318,8 @@ void resetEnvironmentItemRecords() {
     InterlockedExchange(&rawUnavailableRows,0);
     InterlockedExchange(&activationUnavailableRows,0);
     InterlockedExchange(&sourceLoadRows,0);
-    resetNativeZoneItemSourceTrace();
 #endif
+    resetNativeZoneItemSourceTrace();
     resetNativeZoneLoadedItemSources();
 }
 void environmentSavedLoadEnter() { ++savedLoadDepth; }
@@ -5022,13 +5036,11 @@ bool environmentPreflight(GameWorld* world,const EnvironmentItemObject& o,unsign
         if (!findItemTemplateImpl(world,o.item.stringID,o.item.itemType)) return createPreflightRejected(o,"template");
         if (!resolveAnchor(world,o.parent,parent)) return createPreflightRejected(o,"parent");
         if (!resolveAnchor(world,o.properOwner,owner)) return createPreflightRejected(o,"owner");
-#ifdef KENSHICOOP_HARNESS
         if (o.persistentOwner.present && o.persistentOwner.type==(u32)NEST) {
             const char* failure="persistent_owner";
             if (!resolveNativeNestAnchor(world,o.persistentOwner,persistent,&failure))
                 return createPreflightRejected(o,failure);
         } else
-#endif
         if (!resolveAnchor(world,o.persistentOwner,persistent)) return createPreflightRejected(o,"persistent_owner");
         return true;
     } __except(EXCEPTION_EXECUTE_HANDLER) { return createPreflightRejected(o,"native_fault"); }

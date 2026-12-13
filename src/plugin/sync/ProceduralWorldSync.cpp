@@ -183,7 +183,11 @@ bool ProceduralWorldSync::reconcile(GameWorld* gw,const RegionKey& key,Region& r
             // maps elsewhere. Missing rows instead need native placement and
             // resolved parent proof before ANY removal or creation.
             i32 x,z;
-            if (!engine::proceduralBedCreationRegion(gw,wanted[i],&x,&z) || x!=key.x || z!=key.z) {
+            const char* failure=0;
+            if (!engine::proceduralBedCreationRegion(gw,wanted[i],&x,&z,&failure)) {
+                r.pendingReason=failure; return false;
+            }
+            if (x!=key.x || z!=key.z) {
                 r.pendingReason="snapshot_row_outside_native_region"; return false;
             }
             missing=true;

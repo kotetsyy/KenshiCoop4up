@@ -1420,7 +1420,7 @@ void Replicator::publishInventories(GameWorld* gw, NetLink& net, u32 ownerId) {
                 censusContainers_.insert(k);
             }
             for (unsigned int i = 0; i < nc; ++i) {
-                if (!corpses[i].hasInv) continue;
+                if (!corpses[i].hasInv || !corpses[i].isDown) continue;
                 Key k; k.t = corpses[i].hand[0]; k.c = corpses[i].hand[1];
                 k.cs = corpses[i].hand[2]; k.i = corpses[i].hand[3];
                 k.s = corpses[i].hand[4];
@@ -1850,7 +1850,7 @@ void Replicator::applyInventories(GameWorld* gw) {
                  r!=worldPickupReplicas_.end();++r)
                 if (r->first.first==it->second.wireKey && !r->second.completed && r->second.native.proven())
                     r->second.checkpointApplying=true;
-        engine::applyContainerContents(gw, cHand, items, n, it->second.truncated);
+        engine::applyContainerContents(gw, cHand, items, n, it->second.truncated, hostCommit);
         if (needsCheckpoint) {
             const bool ownCommit=hostCommit && ownsInventoryLocalHand(cHand);
             bool matches=false;
@@ -2018,6 +2018,10 @@ bool Replicator::publishPendingGearDrop(GameWorld*, NetLink& net, const Key& key
     memcpy(tracked.hand,hand,sizeof(tracked.hand));
     unsigned int wireOwner[5]={p.oType,p.oContainer,p.oContainerSerial,p.oIndex,p.oSerial};
     memcpy(tracked.sourceHand,wireOwner,sizeof(wireOwner));
+    DropReceipt& receipt=authoredDrops_[std::make_pair(p.ownerId,p.dropId)];
+    receipt.sid=p.stringID; receipt.type=p.itemType;
+    memcpy(receipt.hand,hand,sizeof(hand));
+    memcpy(receipt.sourceHand,wireOwner,sizeof(wireOwner));
     char b[512]; _snprintf(b,sizeof(b)-1,
         "[wd] DROP id=%u sid='%s' owner=%u,%u,%u,%u,%u pos=%.2f,%.2f,%.2f tracked=%u "
         "level=%u equipped=%u slot=%u section=%u native=1 dropOwner=%u type=%u itemhand=%u,%u,%u,%u,%u",
@@ -2064,6 +2068,7 @@ bool Replicator::publishNativeGearPickup(GameWorld* gw, NetLink& net, u32 localI
         p.itemType=edge.item.itemType; p.quality=edge.item.quality;
         p.refDropOwnerId=g->dropOwnerId; p.refDropId=g->dropId;
         net.queueWorldPickup(p);
+        authoredDrops_.erase(std::make_pair(g->dropOwnerId,g->dropId));
         sit->second.erase(g); // the fallback pointer census cannot publish it twice
         char b[512]; _snprintf(b,sizeof(b)-1,
             "[wd] PICKUP id=%u sid='%s' owner=%u,%u,%u,%u,%u ref=%u/%u native=1 pickupOwner=%u type=%u "
@@ -2726,6 +2731,7 @@ void Replicator::detectAndPublishWeaponDrops(GameWorld* gw, NetLink& net, u32 ow
                             if (!sameHand && !rekey) continue; // pointer equality alone cannot bind an occurrence
                             pkt.refDropOwnerId=g->dropOwnerId; pkt.refDropId=g->dropId;
                             memcpy(beforeHand,g->hand,sizeof(beforeHand)); memcpy(afterHand,actualHand,sizeof(afterHand));
+                            authoredDrops_.erase(std::make_pair(g->dropOwnerId,g->dropId));
                             q.erase(g); break;
                         }
                     }
@@ -2942,6 +2948,29 @@ void* resolveGroundGear(const unsigned int hand[5]) {
 }
 } // namespace
 
+bool Replicator::recoverGroundTrack(const std::string& sid,u32 type,u32 owner,u32 id) {
+    DropReceipts::const_iterator found=authoredDrops_.find(std::make_pair(owner,id));
+    if (found==authoredDrops_.end()) return false;
+    const DropReceipt& receipt=found->second;
+    if (receipt.sid!=sid || receipt.type!=type) return false;
+    std::deque<GroundWeapon>& tracks=groundedWeapons_[sid];
+    for (std::deque<GroundWeapon>::const_iterator g=tracks.begin();g!=tracks.end();++g)
+        if ((g->dropOwnerId==owner && g->dropId==id) ||
+            memcmp(g->hand,receipt.hand,sizeof(g->hand))==0) return false;
+
+    // Re-resolve the full local hand (including both serials). Never search
+    // the surrounding area or fabricate a substitute for an unloaded item.
+    InvItemEntry row; void* item=0;
+    if (!engine::describeGroundItem(receipt.hand,&row,&item) || row.quantity!=1 ||
+        row.itemType!=type || sid!=row.stringID) return false;
+    GroundWeapon restored;
+    restored.dropOwnerId=owner; restored.dropId=id; restored.item=item;
+    memcpy(restored.hand,receipt.hand,sizeof(restored.hand));
+    memcpy(restored.sourceHand,receipt.sourceHand,sizeof(restored.sourceHand));
+    tracks.push_back(restored);
+    return true;
+}
+
 void Replicator::retryPendingPickups(GameWorld* gw) {
     unsigned long now=nowMs();
     unsigned int attempts=(unsigned int)pendingPickups_.size();
@@ -2956,6 +2985,7 @@ void Replicator::retryPendingPickups(GameWorld* gw) {
             pp.sinceMs=now; // zone waiting is not a failed re-home attempt
         } else {
             int moved=0; unsigned int before[5]={0,0,0,0,0},after[5]={0,0,0,0,0};
+            recoverGroundTrack(pp.sid,pp.itemType,pp.refOwnerId,pp.refDropId);
             std::map<std::string,std::deque<GroundWeapon> >::iterator sit=groundedWeapons_.find(pp.sid);
             if (sit!=groundedWeapons_.end()) {
                 for (std::deque<GroundWeapon>::iterator g=sit->second.begin();g!=sit->second.end();++g) {
@@ -2969,6 +2999,7 @@ void Replicator::retryPendingPickups(GameWorld* gw) {
                             engine::addItemPtrToInventory(gw,targetHand,ro);
                         if (moved) {
                             engine::readObjectHand(reinterpret_cast<RootObject*>(ro),after);
+                            authoredDrops_.erase(drop);
                             sit->second.erase(g);
                         }
                     }
@@ -3028,6 +3059,22 @@ void Replicator::applyWeaponPickup(GameWorld* gw, const WorldPickupPacket& p) {
         }
         if (!targetLoaded) return;
         std::deque<GroundWeapon>& q = groundedWeapons_[std::string(p.stringID)];
+#ifdef KENSHICOOP_HARNESS
+        // Lose the actual live track after the scenario witnessed the drop.
+        const char* forget=getenv("KENSHICOOP_WD_FORGET_TRACK");
+        if (forget && forget[0]=='1' && p.refDropId && p.refDropOwnerId==localId_) {
+            for (std::deque<GroundWeapon>::iterator g=q.begin();g!=q.end();++g) {
+                if (g->dropOwnerId!=p.refDropOwnerId || g->dropId!=p.refDropId) continue;
+                char log[256]; _snprintf(log,sizeof(log)-1,
+                    "[wd] TRACK-FORGET-INJECTED sid='%s' ref=%u/%u itemhand=%u,%u,%u,%u,%u",
+                    p.stringID,g->dropOwnerId,g->dropId,g->hand[0],g->hand[1],g->hand[2],g->hand[3],g->hand[4]);
+                q.erase(g);
+                log[sizeof(log)-1]='\0'; coop::logLine(log);
+                break;
+            }
+        }
+#endif
+        bool recovered=p.refDropId && recoverGroundTrack(p.stringID,p.itemType,p.refDropOwnerId,p.refDropId);
         int moved=0; unsigned int before[5]={0,0,0,0,0},after[5]={0,0,0,0,0};
         std::deque<GroundWeapon>::iterator pick = q.end();
         if (p.refDropId != 0) {
@@ -3058,6 +3105,8 @@ void Replicator::applyWeaponPickup(GameWorld* gw, const WorldPickupPacket& p) {
                     engine::addItemPtrToInventory(gw,targetHand,ro);
                 if (moved) {
                     engine::readObjectHand(reinterpret_cast<RootObject*>(ro),after);
+                    authoredDrops_.erase(std::make_pair(p.refDropOwnerId,p.refDropId));
+                    if (recovered) why="recovered-by-id";
                     q.erase(pick); // re-homed; stop tracking it on the ground
                 } else {
                     // Keep the exact object AND the intent, holding the target

@@ -1,6 +1,7 @@
 #include "NativeWorldItemCensus.h"
+#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
 #include "NativeEnvironmentRootState.h"
-#ifdef KENSHICOOP_HARNESS
+#endif
 #include "../CoopLog.h"
 #include <stdio.h>
 
@@ -1851,4 +1852,3 @@ unsigned int captureGlobalEnvironmentItemCandidates(GameWorld* gw,GroundItemRow*
 }
 
 } }
-#endif

@@ -1107,10 +1107,10 @@ function Test-WorldItemStale {
 
 # W2 re-pickup must leave exactly one transferred quantity: source -1,
 # recipient +1 and unchanged ground, independently measured on both peers.
-# Refusal, retry, dedupe and site recovery must belong to this drop reference.
+# Refusal, retry, dedupe and identity recovery must belong to this drop reference.
 function Test-GearRepickup {
     param([string]$HostFile, [string]$JoinFile, [string]$GateName = 'gear_repickup',
-        [switch]$RequireRetry, [switch]$RequireDedupe, [switch]$RequireSiteRecovery)
+        [switch]$RequireRetry, [switch]$RequireDedupe, [switch]$RequireIdentityRecovery)
     $counts = @('sourceBase','sourceFinal','groundBase','groundFinal','bagR1','bagBase')
     $h = Get-PhysicalItemVerdict -File $HostFile -Prefix WGRP -Role host -Fields ($counts + @('dropped','grndPeak','grndFinal'))
     $j = Get-PhysicalItemVerdict -File $JoinFile -Prefix WGRP -Role join -Fields ($counts + @('pickedUp'))
@@ -1161,23 +1161,27 @@ function Test-GearRepickup {
                 }
             }
         }
-        $forgetRows = @($rows | Where-Object { $_.Line -match '\[wd\] TRACK-FORGET-INJECTED(?: |$)' })
+        $forgetRows = @($rows | Where-Object {
+            $_.Line -match "\[wd\] TRACK-FORGET-INJECTED sid='$sid' ref=$reference itemhand=$before(?: |$)"
+        })
         $forgot = $forgetRows.Count -gt 0
         foreach ($applied in $pickups) {
-            if ($applied.Line -match '\bwhy=recovered-by-site(?: |$)' -and
-                @($forgetRows | Where-Object { $_.LineNumber -lt $applied.LineNumber }).Count) { $recovered = $true }
+            if ($applied.Line -match '\bwhy=recovered-by-id(?: |$)' -and
+                $forgetRows.Count -eq 1 -and $pickups.Count -eq 1 -and
+                $forgetRows[0].LineNumber -lt $applied.LineNumber -and
+                (Get-LogTimeMs -Match $forgetRows[0]) -le (Get-LogTimeMs -Match $applied)) { $recovered = $true }
         }
         $risk = @($rows | Where-Object { $_.Line -match '\[wd\] REHOME-DUPE-RISK(?: |$)' }).Count -gt 0
     }
     $ok = $conserved -and $null -ne $drop -and ($pickup -or $deduped) -and -not $risk
     if ($RequireRetry -or $RequireDedupe) { $ok = $ok -and $injected -and $retried }
     if ($RequireDedupe) { $ok = $ok -and $deduped }
-    if ($RequireSiteRecovery) { $ok = $ok -and $forgot -and $recovered }
+    if ($RequireIdentityRecovery) { $ok = $ok -and $forgot -and $recovered }
     return (Add-GateResult -Name $GateName -Status $(if ($ok) { 'PASS' } else { 'FAIL' }) `
         -Detail 'Stable exact native source/recipient/ground conservation and matching full-identity drop/pickup/recovery transaction required' `
         -Metrics @{ host=$h; join=$j; exactConservation=$conserved; matchingDrop=($null -ne $drop)
             pickupApplied=$pickup; retried=$retried; deduped=$deduped; refusalInjected=$injected
-            trackForgotten=$forgot; siteRecovered=$recovered; dupeRisk=$risk })
+            trackForgotten=$forgot; identityRecovered=$recovered; dupeRisk=$risk })
 }
 
 # world_item_burst: a burst of non-gear drops landing in ONE publish pass must ALL reach the

@@ -878,6 +878,7 @@ DWORD WINAPI NetLink::threadEntry(LPVOID self) {
 void NetLink::threadLoop() {
     if(!loadProvider() || !startProvider()) {setPhase(NET_FAILED);closeProvider();InterlockedExchange(&running_,0);return;}
     u32 connectAttempts=isHost_?0:1;bool linkUp=false,linkWelcomed=false,everWelcomed=false;
+    bool hostAdmissionConfirmed=false;
     DWORD lastConnectAttempt=GetTickCount(),attemptEndedAt=0;
     bool nativeAttemptActive=!isHost_;
     DWORD lastTimePing=0,lastClockLog=0;u32 pingNonce=1;unsigned long bestRttMs=0xfffffffful;long bestOffsetMs=0;unsigned syncSamples=0;
@@ -925,7 +926,7 @@ void NetLink::threadLoop() {
                     Peer p;p.connection=ev.connection;p.steamId=ev.remoteSteamId;p.connectedAt=GetTickCount();peers_[ev.connection]=p;
                     forceEntitySend=true;
                     if(!isHost_) {
-                        serverConnection_=ev.connection;nativeAttemptActive=false;linkUp=true;linkWelcomed=false;setPhase(NET_HANDSHAKING);
+                        serverConnection_=ev.connection;nativeAttemptActive=false;linkUp=true;linkWelcomed=hostAdmissionConfirmed=false;setPhase(NET_HANDSHAKING);
                         HelloPacket h;h.type=PKT_HELLO;h.version=PROTOCOL_VERSION;char buf[sizeof(h)+HELLO_NAME_MAX];
                         NativeLock nativeLock618_nameCs_(&nameCs_);unsigned n=0;while(localName_[n] && n<HELLO_NAME_MAX)++n;h.nameLen=(u8)n;memcpy(buf,&h,sizeof(h));if(n)memcpy(buf+sizeof(h),localName_,n);nativeLock618_nameCs_.unlock();
                         sendNative(ev.connection,GAME_RELIABLE,buf,sizeof(h)+n);
@@ -1114,9 +1115,6 @@ void NetLink::threadLoop() {
                                 peer.admitted=true;peer.ready=true;peer.playerId=0;ownerIncarnation_[0]=peer.incarnation;ownerIncarnation_[w.playerId]=incarnation_;
                                 SessionAckPacket ack;ack.type=PKT_SESSION_ACK;ack.ownerId=w.playerId;
                                 sendNative(ev.connection,GAME_RELIABLE,&ack,sizeof(ack));
-#ifdef KENSHICOOP_NET_DIAG
-                                coop::logMirrorCapture(true);
-#endif
                                 {
                                     char nm[64];
                                     if (copyWelcomeName(payload,
@@ -1393,16 +1391,25 @@ void NetLink::threadLoop() {
                         if (readPacket(payload, (unsigned)payloadSize, &rp)) {
                             u32 me = (u32)InterlockedCompareExchange(&myId_, 0, 0);
                             u64 rosterInc[MAX_PLAYERS];memcpy(rosterInc,payload+sizeof(RosterPacket)+1,sizeof(rosterInc));
+                            const u32 members = payload[sizeof(RosterPacket)];
+                            // WELCOME assigns a slot, but only the host's roster after
+                            // SESSION_ACK proves it admitted this JOIN incarnation.
+                            if (!linkWelcomed || ev.connection != serverConnection_ ||
+                                frame.originIncarnation != peer.incarnation || rosterInc[0] != peer.incarnation ||
+                                !me || me >= MAX_PLAYERS || !(members & 1u) || !(members & (1u << me)) ||
+                                rosterInc[me] != incarnation_) continue;
+                            if (!hostAdmissionConfirmed) {
+                                hostAdmissionConfirmed = true;
+#ifdef KENSHICOOP_NET_DIAG
+                                coop::logMirrorCapture(true);
+#endif
+                            }
                             for(u32 oi=0;oi<MAX_PLAYERS;++oi)if(ownerIncarnation_[oi]!=rosterInc[oi]) {
                                 for(std::map<StateKey,u64>::iterator si=stateSeen_.begin();si!=stateSeen_.end();) {if(si->first.owner==oi)stateSeen_.erase(si++);else ++si;}
                                 ownerIncarnation_[oi]=rosterInc[oi];
                                 if(inbound_)inbound_->flushOwnerWorld(oi);
                                 for(std::deque<Delayed>::iterator di=delayed_.begin();di!=delayed_.end();) {if(di->ownerId==oi)di=delayed_.erase(di);else ++di;}
                             }
-                            const bool hasMembers = payloadSize > sizeof(RosterPacket);
-                            const u32 members = hasMembers
-                                ? payload[sizeof(RosterPacket)] & ((1u << MAX_PLAYERS) - 1u)
-                                : 0;
                             for (u32 i = 0; i < MAX_PLAYERS; ++i) {
                                 if (i == me) continue;
                                 rp.name[i][HELLO_NAME_MAX] = '\0';
@@ -1414,8 +1421,7 @@ void NetLink::threadLoop() {
                                 memset(peerName_[i], 0, sizeof(peerName_[i]));
                                 if (ok) memcpy(peerName_[i], parsed.c_str(), parsed.size());
                                 nativeLock1064_nameCs_.unlock();
-                                if (i != 0 && linkWelcomed)
-                                    setMemberBit(i, hasMembers ? (members & (1u << i)) != 0 : ok);
+                                if (i != 0) setMemberBit(i, (members & (1u << i)) != 0);
                                 if (changed && ok) {
                                     char lb[96];
                                     _snprintf(lb, sizeof(lb) - 1, "roster id=%u '%s'",
@@ -1636,7 +1642,7 @@ void NetLink::threadLoop() {
                 NativeLock nativeLock1263_nameCs_(&nameCs_);memset(peerName_,0,sizeof(peerName_));nativeLock1263_nameCs_.unlock();
                 if(inbound_)inbound_->pushLeave(OWNER_ID_ALL);
                 if(!linkWelcomed)setError(linkUp?NET_ERR_HANDSHAKE_DROPPED:NET_ERR_NO_RESPONSE,connectAttempts,"native connection ended before game welcome");
-                linkUp=linkWelcomed=false;nativeAttemptActive=false;attemptEndedAt=GetTickCount();
+                linkUp=linkWelcomed=hostAdmissionConfirmed=false;nativeAttemptActive=false;attemptEndedAt=GetTickCount();
                 setMembers(0);setPhase(everWelcomed?NET_RECONNECTING:NET_CONNECTING);
 #ifdef KENSHICOOP_NET_DIAG
                 coop::logMirrorCapture(false);
@@ -1646,6 +1652,9 @@ void NetLink::threadLoop() {
         nativeLock1278_outCs_.unlock();
         if(stopFlag_)break;
         sampleNativeStats();flushDelayed();
+        // Bulk and state can overtake the reliable ACK. Leave publications queued
+        // until admission; polling and pending handshake retries still run above.
+        if(linkWelcomed && !hostAdmissionConfirmed) {Sleep(TICK_MS);continue;}
 
         // Native probes retain the existing wall-clock minimum-RTT filter.
         if(!isHost_ && serverConnection_) {

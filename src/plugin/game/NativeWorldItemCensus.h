@@ -1,7 +1,6 @@
 #ifndef KENSHICOOP_NATIVE_WORLD_ITEM_CENSUS_H
 #define KENSHICOOP_NATIVE_WORLD_ITEM_CENSUS_H
 
-#ifdef KENSHICOOP_HARNESS
 #include "Engine.h"
 
 namespace coop { namespace engine {
@@ -92,5 +91,4 @@ unsigned int captureGlobalEnvironmentItemCandidates(GameWorld* gw,
     const void* observedGroup=0);
 
 } }
-#endif
 #endif

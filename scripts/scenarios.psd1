@@ -2783,10 +2783,9 @@
             Advisory = @('smoothness', 'anim_truth', 'march')
             Tier = 'smoke'; WanVariant = $false
         }
-        # The author FORGETS its ground track (KENSHICOOP_WD_FORGET_TRACK), so the peer's pickup
-        # names a drop it cannot match. Answering "untracked" and standing still is what left a
-        # picked-up item lying on the other side's ground; the run must instead converge through
-        # the site-anchored recovery. Smoke tier: this is the duplicate players actually hit.
+        # Lose the author's live ground track before applying the peer's pickup.
+        # Require the exact native instance from the original drop receipt, never
+        # a nearby item of the same template.
         inv_regear_forget = @{
             DiagEnv = @{ KENSHICOOP_INV_SYNC = '1'; KENSHICOOP_WORLD_SYNC = '1'; KENSHICOOP_INV_DUMP = '1'
                          KENSHICOOP_WD_FORGET_TRACK = '1' }

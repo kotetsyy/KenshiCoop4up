@@ -158,6 +158,21 @@ try {
     $hostGearLog = Log 'physical-gear-host.log' $gearHost
     $joinGearLog = Log 'physical-gear-join.log' $gearJoin
     Check 'exact gear pickup uses physical quantities and both native transitions' ((Test-GearRepickup -HostFile $hostGearLog -JoinFile $joinGearLog) -eq 'PASS')
+    $forget = "[10:00:16.050] [wd] TRACK-FORGET-INJECTED sid='gear' ref=1/42 itemhand=1,2,3,4,5"
+    $recovery = @($gearHost[0], $gearHost[1], $forget, $gearHost[2].Replace('why=ok','why=recovered-by-id'), $gearHost[3])
+    Check 'forgotten track recovered by exact drop identity' ((Test-GearRepickup (Log 'recover.log' $recovery) $joinGearLog -RequireIdentityRecovery) -eq 'PASS')
+    Check 'nearby same-template replacement is not recovery' ((Test-GearRepickup (Log 'site.log' ($recovery -replace 'recovered-by-id','recovered-by-site')) $joinGearLog -RequireIdentityRecovery) -eq 'FAIL')
+    foreach ($bad in @(
+        $forget.Replace('1,2,3,4,5','1,2,3,4,6')
+        $forget.Replace('ref=1/42','ref=2/42')
+        $forget.Replace('16.050','16.150')
+        ''
+    )) {
+        $recovery[2] = $bad
+        # Log timelines are cached by file path.
+        $badLog = Log ([IO.Path]::GetRandomFileName()) $recovery
+        Check 'recovery rejects unrelated, late or absent track loss' ((Test-GearRepickup $badLog $joinGearLog -RequireIdentityRecovery) -eq 'FAIL')
+    }
     foreach ($mutation in @(
         @{Name='wrong target full handle'; Old='target=21,22,23,24,25'; New='target=21,99,23,24,25'},
         @{Name='wrong host physical ground incarnation'; Old='beforeItemhand=1,2,3,4,5'; New='beforeItemhand=1,99,3,4,5'},
@@ -319,25 +334,6 @@ try {
     $hostLog = Log 'shackle-host.log' @('[10:00:00.000] SCENARIO SHACKLE hand=1,2 t=1 chained=1 shackleItem=1 lock=1 owner=1,2')
     $join = Log 'shackle-other.log' @('[10:00:00.000] SCENARIO SHACKLE hand=3,4 t=1 chained=1 shackleItem=1 lock=1 owner=3,4')
     Check 'no shared prisoner cannot prove shackle parity' ((Test-ShackleSync -HostFile $hostLog -JoinFile $join) -eq 'FAIL')
-    $savedAppData = $env:LOCALAPPDATA
-    try {
-        $env:LOCALAPPDATA = Join-Path $root 'appdata'
-        $saveDir = Join-Path $env:LOCALAPPDATA 'kenshi\save\coopresume'
-        [void][IO.Directory]::CreateDirectory($saveDir)
-        [IO.File]::WriteAllBytes((Join-Path $saveDir 'portraits_texture.png'), [byte[]]@(1))
-        $hostLines = @("SCENARIO LSBUILD rc=1 ok=1 sid='runtime-site' hand=1.2.3.4.5",'SCENARIO LSACK ok=1',"[load] GO->join id=42 name='coopresume' fp=ab",'[load] session reset','SCENARIO LSSWAPDONE',"SCENARIO LSSITE hand=1.2.3.4.5 sid='runtime-site' prog=0.5 complete=0")
-        $joinLines = @("[load] GO id=42 name='coopresume' fp=ab MATCH -> loading",'[load] session reset','SCENARIO LSSWAPDONE',"SCENARIO LSSITE hand=1.2.3.4.5 sid='runtime-site' prog=0.5 complete=0")
-        $hostLog = Log 'load-host.log' $hostLines; $join = Log 'load-join.log' $joinLines
-        Check 'matching load transaction preserves actual runtime site' ((Invoke-OneOracle -Id load_sync -HostLog $hostLog -JoinLog $join) -eq 'PASS')
-        $joinLines[0] = "[load] GO id=43 name='coopresume' fp=ab MATCH -> loading"
-        $join = Log 'load-wrong-id.log' $joinLines
-        Check 'different load transaction cannot satisfy swap proof' ((Invoke-OneOracle -Id load_sync -HostLog $hostLog -JoinLog $join) -eq 'FAIL')
-        $joinLines[0] = "[load] GO id=42 name='coopresume' fp=ac MATCH -> loading"
-        $join = Log 'load-wrong-fp.log' $joinLines
-        Check 'different save fingerprint cannot prove coordinated load' ((Invoke-OneOracle -Id load_sync -HostLog $hostLog -JoinLog $join) -eq 'FAIL')
-        $joinLines = @("SCENARIO LSSITE hand=1.2.3.4.5 sid='runtime-site' prog=0.5 complete=0","[load] GO id=42 name='coopresume' fp=ab MATCH -> loading",'[load] session reset','SCENARIO LSSWAPDONE')
-        $join = Log 'load-old-site.log' $joinLines
-        Check 'pre-swap site cannot prove post-load identity' ((Invoke-OneOracle -Id load_sync -HostLog $hostLog -JoinLog $join) -eq 'FAIL')
-    } finally { $env:LOCALAPPDATA = $savedAppData }
+    & (Join-Path $PSScriptRoot 'SaveResumeRegression.Tests.ps1') -OracleRoot $OracleRoot
 } finally { Remove-Item -LiteralPath $root -Recurse -Force }
 exit $script:failed

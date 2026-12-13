@@ -2,8 +2,7 @@
 
 ## Scope: native gameplay transport
 
-This checkout targets **0.2.1** (unreleased dev; `README.md` and `dist/RELEASE_NOTES.md`
-still document the published `v0.2.1` release on protocol **82**/**83**), Release protocol **91**, private
+This checkout targets **0.2.2**, Release protocol **91**, private
 Harness protocol **94** (authoritative source: `src/netproto/Wire.h`). The selected real native provider carries gameplay:
 Steamworks P2P or encrypted direct UDP, never ENet or an automatic fallback.
 Migration from v0.2.0 requires manual installation of all six runtime files;

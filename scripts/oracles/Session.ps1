@@ -575,6 +575,81 @@ function Test-ConnectStream {
                 -Metrics @{ sentFiles = $sFiles; sentBytes = $sBytes; commitFiles = $cFiles; commitBytes = $cBytes; xferMs = $xferMs } -Detail $detail)
 }
 
+# The latched SAVESENT/SAVECOMMIT/LSACK can still describe the initial
+# 'sync' push. Use the actual transfer edges, scoped after the build and
+# (for load_sync) before the host's LSACK and the join's LOAD_GO.
+function Get-CoopResumeTransfer {
+    param([string[]]$HostLines, [string[]]$JoinLines, [string]$Issue)
+    $edges = @($HostLines -cmatch "SCENARIO $Issue |\[save\] (?:QUIESCED|XFER-(?:BEGIN|SENT|ACK)) ")
+    if ($edges.Count -ne 5 -or
+        $edges[0] -cnotmatch "SCENARIO $Issue name='coopresume' ok=1(?:\s|$)" -or
+        $edges[2] -cnotmatch "\[save\] XFER-BEGIN id=([1-9]\d*) name='coopresume' files=([1-9]\d*) bytes=([1-9]\d*)(?:\s|$)") {
+        return $null
+    }
+    $id = $Matches[1]; $files = $Matches[2]; $bytes = $Matches[3]
+    $size = "files=$files bytes=$bytes"
+    if ($edges[1] -cnotmatch "\[save\] QUIESCED kind=settled name='coopresume' $size(?:\s|$)" -or
+        $edges[3] -cnotmatch "\[save\] XFER-SENT id=$id $size(?:\s|$)" -or
+        $edges[4] -cnotmatch "\[save\] XFER-ACK id=$id ok=1 $size(?:\s|$)") { return $null }
+
+    $received = @($JoinLines -cmatch "\[save\] XFER-(?:RECV|COMMIT|FAILED) id=(?:$id |\d+ name='coopresume')")
+    if ($received.Count -ne 2 -or
+        $received[0] -cnotmatch "\[save\] XFER-RECV id=$id name='coopresume' $size(?:\s|$)" -or
+        $received[1] -cnotmatch "\[save\] XFER-COMMIT id=$id name='coopresume' $size badCrc=0(?:\s|$)") { return $null }
+    return @{ transferId = [uint32]$id; files = [uint32]$files; bytes = [uint64]$bytes }
+}
+
+# Cross-stage proof in addition to the two child verdicts. The stage-2 host
+# can re-bake on connect, so compare the persisted site, not transfer IDs or
+# byte counts across launches.
+function Test-SaveResumeLineage {
+    param([string[]]$Stage1HostLines, [string[]]$Stage1JoinLines,
+          [string[]]$Stage2HostLines, [string[]]$Stage2JoinLines)
+    $why = @()
+    $steps = @($Stage1HostLines -cmatch 'SCENARIO (?:SAVEBUILD|SAVEPROG|SAVEISSUE) ')
+    $metrics = @{}
+    if ($steps.Count -ne 4 -or
+        $steps[0] -cnotmatch "SCENARIO SAVEBUILD rc=1 ok=1 sid='([^']+)' hand=((?:\d+\.){4}\d+)(?:\s|$)") {
+        $why += 'stage 1 missing unambiguous successful build, two progress steps and save issue'
+    } else {
+        $sid = $Matches[1]; $hand = $Matches[2]
+        if ($hand -match '\.0\.0$' -or
+            $steps[1] -cnotmatch 'SCENARIO SAVEPROG step=1 ok=1 prog=0\.250*(?:\s|$)' -or
+            $steps[2] -cnotmatch 'SCENARIO SAVEPROG step=2 ok=1 prog=0\.50*(?:\s|$)') {
+            $why += 'stage 1 did not ramp a valid hand to half-built before saving'
+        }
+        $afterBuild = $Stage1HostLines | Select-Object -Skip (1 + [array]::IndexOf($Stage1HostLines, $steps[0]))
+        $transfer = Get-CoopResumeTransfer $afterBuild $Stage1JoinLines 'SAVEISSUE'
+        if ($null -eq $transfer) { $why += 'stage 1 missing matching settled coopresume transfer, CRC-clean commit and ACK' }
+        else { $metrics = $transfer }
+        $metrics.hand = $hand; $metrics.sid = $sid
+
+        $target = "SCENARIO RESUMESITE hand=$([regex]::Escape($hand)) "
+        $expected = $target + "sid='$([regex]::Escape($sid))' prog=0\.50* complete=0(?:\s|$)"
+        foreach ($side in 'host','join') {
+            $lines = if ($side -eq 'host') { $Stage2HostLines } else { $Stage2JoinLines }
+            $loaded = $false; $found = $false
+            foreach ($line in $lines) {
+                if ($line -cmatch '\[load\] LOCAL-LOAD ') {
+                    $loaded = $line -cmatch "\[load\] LOCAL-LOAD name='coopresume' suppressed=0(?:\s|$)"
+                    $found = $false
+                } elseif ($line -cmatch 'SCENARIO RESUMECOUNT ') {
+                    $found = $false
+                } elseif ($line -cmatch $target) {
+                    if (-not $loaded -or $line -cnotmatch $expected) {
+                        $why += "stage 2 $side hand=$hand did not resume sid='$sid' at exact progress 0.500 incomplete"
+                        break
+                    }
+                    $found = $true
+                    $metrics[$side + 'Progress'] = 0.5
+                }
+            }
+            if (-not $found) { $why += "stage 2 $side missing hand=$hand in final coopresume census" }
+        }
+    }
+    return [pscustomobject]@{ ok = $why.Count -eq 0; reasons = $why; metrics = $metrics }
+}
+
 # save_resume (protocol 31 phase 12c, resume_test.ps1 stage 2): the identity-
 # reset proof. Both clients were relaunched on 'coopresume' - the save the
 # stage-1 coordinated transfer delivered to the join (stage 2 runs with NO
@@ -660,21 +735,15 @@ function Test-LoadSync {
     # 1. the host's load edge broadcast the coordinated order.
     $go = Select-String -Path $HostFile -Pattern "\[load\] GO->join id=(\d+) name='coopresume' fp=([0-9a-f]+)" -ErrorAction SilentlyContinue | Select-Object -Last 1
     if ($null -eq $go) { $why += "host never broadcast PKT_LOAD_GO" }
+    elseif ($go.Matches[0].Groups[2].Value -match '^0+$') { $why += 'LOAD_GO has no usable coopresume fingerprint' }
 
     # 2. the join received it, its copy fingerprint-MATCHed, and it loaded.
-    $joinGo = Select-String -Path $JoinFile -Pattern "\[load\] GO id=(\d+) name='coopresume' fp=([0-9a-f]+) MATCH -> loading" -ErrorAction SilentlyContinue | Select-Object -Last 1
-    if ($null -eq $joinGo) {
-        $nack = Select-String -Path $JoinFile -Pattern "\[load\] GO id=\d+ name='coopresume' hostFp=([0-9a-f]+) localFp=([0-9a-f]+) (\w+) -> NACK" -ErrorAction SilentlyContinue | Select-Object -Last 1
-        if ($null -ne $nack) {
-            $g = $nack.Matches[0].Groups
-            Write-Host "    FINDING: join NACKed ($($g[3].Value): hostFp=$($g[1].Value) localFp=$($g[2].Value)) - the transfer fallback leg fired"
-            # The fallback still has to LAND: the post-transfer load line.
-            $late = Select-String -Path $JoinFile -Pattern "\[load\] transfer committed -> loading 'coopresume'" -ErrorAction SilentlyContinue | Select-Object -Last 1
-            if ($null -eq $late) { $why += "join's copy diverged AND the transfer fallback never completed its load" }
-            else { $why += "join's copy DIVERGED right after a verified commit (fingerprint bug or save mutated between commit and load)" }
-        } else {
-            $why += "join never received/handled PKT_LOAD_GO"
-        }
+    $orders = @(Select-String -Path $JoinFile -Pattern "\[load\] GO id=(\d+) name='coopresume' (?:fp|hostFp)=([0-9a-f]+)" -ErrorAction SilentlyContinue)
+    $joinGo = $orders | Select-Object -Last 1
+    if ($null -eq $joinGo) { $why += 'join never received/handled PKT_LOAD_GO' }
+    elseif ($orders.Count -ne 1) { $why += 'ambiguous coopresume LOAD_GO transactions on join' }
+    elseif ($joinGo.Line -notmatch "name='coopresume' fp=[0-9a-f]+ MATCH -> loading") {
+        $why += 'join did not fingerprint-MATCH coopresume; fallback cannot prove the pre-load save'
     }
     if ($null -ne $go -and $null -ne $joinGo) {
         if ($go.Matches[0].Groups[1].Value -ne $joinGo.Matches[0].Groups[1].Value -or
@@ -684,6 +753,15 @@ function Test-LoadSync {
         if ($null -eq $build -or $null -eq $ackLine -or
             $build.LineNumber -ge $ackLine.LineNumber -or $ackLine.LineNumber -ge $go.LineNumber) {
             $why += 'runtime build/save ACK did not precede this load transaction'
+        } else {
+            # A fallback after GO can have the same save name. It cannot
+            # retroactively supply the commit/ACK for this coordinated save.
+            $sent = Get-Content -LiteralPath $HostFile -TotalCount ($ackLine.LineNumber - 1) |
+                Select-Object -Skip $build.LineNumber
+            $received = Get-Content -LiteralPath $JoinFile -TotalCount ($joinGo.LineNumber - 1)
+            if ($null -eq (Get-CoopResumeTransfer $sent $received 'LSSAVE')) {
+                $why += 'LSACK lacks a matching current coopresume transfer and CRC-clean commit before LOAD_GO (stale bootstrap ACK or incomplete save)'
+            }
         }
     }
     $postSwap = @{}

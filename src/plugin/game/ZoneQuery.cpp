@@ -56,8 +56,7 @@ intptr_t nativeBootstrapPopulationEntry() {
     return KenshiLib::GetRealAddress(&ZoneManager::spawnChecksUpdateThreaded);
 }
 
-#ifdef KENSHICOOP_HARNESS
-#if defined(KENSHICOOP_NET_DIAG)
+#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
 // Keep the SDK's conflicting foliage declarations out of EngineInternal's TU.
 const char* nativeNestChildZoneContent(const RootObjectBase* dummy,unsigned* read,
         unsigned* loaded,unsigned* active) {
@@ -72,6 +71,7 @@ const char* nativeNestChildZoneContent(const RootObjectBase* dummy,unsigned* rea
 }
 #endif
 
+#ifdef KENSHICOOP_HARNESS
 void traceNativeBootstrapZoneFrontier(GameWorld* world) {
     __try {
         ZoneManager* zones=world?world->zoneMgr:0;
@@ -88,9 +88,11 @@ void traceNativeBootstrapZoneFrontier(GameWorld* world) {
         coop::logLine("[environment-native] NEST-PRE-SAVE-FRONTIER observeOnly=1 fault=1 closure=unproven");
     }
 }
+#endif
 
 namespace {
 enum { NATIVE_WORLD_SOURCE_MAX=65536, NATIVE_WORLD_ZONES_MAX=4096 };
+#ifdef KENSHICOOP_HARNESS
 enum { ZONE_ITEM_ENTRY_MAX=128, ZONE_ITEM_TRACE_MAX=128 };
 struct ZoneItemEntryRow { GameData* state;char uid[128]; };
 struct ZoneItemEntrySnapshot {
@@ -147,6 +149,7 @@ void captureZoneItemEntry(ZoneItemEntrySnapshot* entry) {
         entry->complete=false;entry->reason="generation-changed";
     }
 }
+#endif
 struct NativeWorldHand {
     unsigned int value[5];
     explicit NativeWorldHand(const unsigned int h[5]) { memcpy(value,h,sizeof(value)); }
@@ -225,6 +228,7 @@ __declspec(thread) GameDataContainer* currentItemSource=0;
 __declspec(thread) unsigned int currentItemSourceDepth=0;
 __declspec(thread) int currentItemZoneX=0,currentItemZoneY=0;
 __declspec(thread) unsigned long long currentItemZoneEpoch=0;
+#ifdef KENSHICOOP_HARNESS
 __declspec(thread) ZoneItemEntrySnapshot* currentItemEntry=0;
 bool readNativeZoneLifecycleSetting() {
     char value[4]={0};
@@ -264,16 +268,21 @@ void traceNativeZoneLifecycle(const NativeZoneLifecycleRead* read,const char* ph
         line[sizeof(line)-1]=0;logNativeZoneLifecycleLine(line);
     } __except(EXCEPTION_EXECUTE_HANDLER) {}
 }
+#endif
 bool __fastcall zoneItemsLoadHook(ZoneMapContent* content,GameDataContainer* source) {
     GameDataContainer* previous=currentItemSource;
+#ifdef KENSHICOOP_HARNESS
     ZoneItemEntrySnapshot* previousEntry=currentItemEntry;
+#endif
     const unsigned int priorDepth=currentItemSourceDepth;
     const int priorX=currentItemZoneX,priorY=currentItemZoneY;
     const unsigned long long priorEpoch=currentItemZoneEpoch;
     int x=0,y=0;bool zoneReadable=false,firstTime=false,hasFile=false;
     ZoneMap* localZone=0;
     char name[256]={0};
+#ifdef KENSHICOOP_HARNESS
     const bool lifecycleEnabled=nativeZoneLifecycleEnabled();
+#endif
     __try {
         if (content && content->zoneMap && content->zoneMap->mapContent==content) {
             x=content->zoneMap->coordinates.x;y=content->zoneMap->coordinates.y;
@@ -288,11 +297,14 @@ bool __fastcall zoneItemsLoadHook(ZoneMapContent* content,GameDataContainer* sou
     currentItemSource=source;currentItemSourceDepth=priorDepth+1;
     currentItemZoneX=x;currentItemZoneY=y;
     currentItemZoneEpoch=zoneReadable?enterNativeWorldZone(x,y):0;
+#ifdef KENSHICOOP_HARNESS
     ZoneItemEntrySnapshot entry={};
     entry.source=source;entry.row=row;entry.x=x;entry.y=y;
     entry.generation=groundItemIdentityGeneration();
     currentItemEntry=&entry;
+#endif
     bool result=false;
+#ifdef KENSHICOOP_HARNESS
     NativeZoneLifecycleRead lifecycle={};
     bool lifecycleStarted=false;
     if (lifecycleEnabled) {
@@ -301,7 +313,9 @@ bool __fastcall zoneItemsLoadHook(ZoneMapContent* content,GameDataContainer* sou
         lifecycle.identityGeneration=entry.generation;lifecycle.x=x;lifecycle.z=y;
         lifecycle.zoneReadable=zoneReadable;lifecycle.firstTime=firstTime;lifecycle.hasFile=hasFile;
     }
+#endif
     __try {
+#ifdef KENSHICOOP_HARNESS
         if (row>0 && row<=512) {
             captureZoneItemEntry(&entry);
             char line[640];_snprintf(line,sizeof(line)-1,
@@ -322,23 +336,31 @@ bool __fastcall zoneItemsLoadHook(ZoneMapContent* content,GameDataContainer* sou
             lifecycle.beginTick=GetTickCount();lifecycleStarted=true;
             traceNativeZoneLifecycle(&lifecycle,"begin");
         }
+#endif
         result=zoneItemsLoadOriginal(content,source);
+#ifdef KENSHICOOP_HARNESS
         if (lifecycleStarted) {
             lifecycle.endTick=GetTickCount();lifecycle.returned=true;lifecycle.result=result;
             traceNativeZoneLifecycle(&lifecycle,"return");
         }
+#endif
     }
     __finally {
+#ifdef KENSHICOOP_HARNESS
         if (lifecycleStarted && !lifecycle.returned) lifecycle.endTick=GetTickCount();
+#endif
         currentItemSource=previous;currentItemSourceDepth=priorDepth;
         currentItemZoneX=priorX;currentItemZoneY=priorY;
         currentItemZoneEpoch=priorEpoch;
+#ifdef KENSHICOOP_HARNESS
         currentItemEntry=previousEntry;
         if (entry.rows) HeapFree(GetProcessHeap(),0,entry.rows);
         // Original exceptions keep propagating after the unchanged TLS/snapshot cleanup.
         // Returning from loadItems does not certify all delayed world generation.
         if (lifecycleStarted) traceNativeZoneLifecycle(&lifecycle,"end");
+#endif
     }
+#ifdef KENSHICOOP_HARNESS
     if (row<=512) {
         char line[640];_snprintf(line,sizeof(line)-1,
             "[environment-native] ZONE-ITEM-SOURCE observeOnly=1 row=%ld thread=%lu content=%p source=%p zone=%d,%d zoneReadable=%d newGameFirstTimeLoaded=%d hasFile=%d sourceName='%.255s' result=%d originProof=none admission=unchanged",
@@ -346,6 +368,7 @@ bool __fastcall zoneItemsLoadHook(ZoneMapContent* content,GameDataContainer* sou
             firstTime?1:0,hasFile?1:0,name,result?1:0);
         line[sizeof(line)-1]=0;coop::logLine(line);
     }
+#endif
     return result;
 }
 }
@@ -392,6 +415,7 @@ bool copyNativeWorldInput(GameDataContainer* source,GameData* state,
 }
 void traceZoneItemObservation(Item* item,GameDataContainer* source,GameData* state,
                               const char* reason) {
+#ifdef KENSHICOOP_HARNESS
     ZoneItemEntrySnapshot* entry=currentItemEntry;
     if (!entry || entry->row<=0 || entry->row>512 ||
         entry->observations>=ZONE_ITEM_TRACE_MAX) return;
@@ -432,11 +456,14 @@ void traceZoneItemObservation(Item* item,GameDataContainer* source,GameData* sta
             entry->row,(unsigned int)ZONE_ITEM_TRACE_MAX);
         line[sizeof(line)-1]=0;coop::logLine(line);
     }
+#else
+    (void)item;(void)source;(void)state;(void)reason;
+#endif
 }
 bool currentNativeWorldItem(Item* item,NativeLoadedWorldItemSource* out) {
     __try {
         if (!item || !readObjectHand(item,out->hand) ||
-            !environment::loadedItemTypeValid(out->hand[0]) ||
+            !environment::protectedLoadedTypeValid(out->hand[0]) ||
             resolveObjectByHand(out->hand)!=item ||
             (u32)item->getDataType()!=out->hand[0] || !item->typeIsAnItem() ||
             item->itemGroup || item->isInInventory || item->isEquipped ||
@@ -446,7 +473,7 @@ bool currentNativeWorldItem(Item* item,NativeLoadedWorldItemSource* out) {
 }
 bool registeredNativeWorldHand(Item* item,unsigned int out[5]) {
     __try {
-        return item && readObjectHand(item,out) && environment::loadedItemTypeValid(out[0]) &&
+        return item && readObjectHand(item,out) && environment::protectedLoadedTypeValid(out[0]) &&
             resolveObjectByHand(out)==item && (u32)item->getDataType()==out[0] && item->typeIsAnItem();
     } __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
@@ -616,16 +643,6 @@ u64 nativeLoadedWorldItemSourceRevision() {
     ReleaseSRWLockShared(&nativeWorldSourceLock);
     return revision;
 }
-#else
-bool observeNativeZoneLoadedItem(Item*,GameDataContainer*,GameData*) { return false; }
-void revokeNativeZoneLoadedItemBeforeReload(Item*) {}
-bool readNativeZoneLoadedItemSource(Item*,NativeLoadedWorldItemSource* out,u64* recordToken) {
-    if (recordToken) *recordToken=0;
-    if (out) memset(out,0,sizeof(*out));return false;
-}
-void resetNativeZoneLoadedItemSources() {}
-u64 nativeLoadedWorldItemSourceRevision() { return 0; }
-#endif
 
 namespace {
 // this=RCX, const Ogre::Vector3& = pointer in RDX.
@@ -1508,10 +1525,8 @@ unsigned int proceduralZones(GameWorld* world,ProceduralRegionRead* out,unsigned
         out[n].x=zone->coordinates.x; out[n].z=zone->coordinates.y;
         out[n].complete=zone->mapContent && zone->mapContent->loaded;
         out[n].sourceLoadEpoch=0;
-#ifdef KENSHICOOP_HARNESS
         // The registry lock covers only this copied invocation witness, never SDK calls.
         out[n].sourceLoadEpoch=readNativeWorldZoneEpoch(out[n].x,out[n].z);
-#endif
         if (!out[n].complete) *complete=false;
         ++n;
     }
@@ -1629,6 +1644,7 @@ void captureProceduralLoaderRegion(const void* opaque,ProceduralLoaderRegionRead
         out->flags|=8;
     } __except(EXCEPTION_EXECUTE_HANDLER) { out->flags|=16; }
 }
+#endif
 bool nativeZoneOwnsItemSave(Item* item,GameDataContainer* destination,i32 x,i32 z) {
     __try {
         if (!item || !destination || !g_zoneIsLoadedFn || !g_zoneIsLoadingFn) return false;
@@ -1640,7 +1656,6 @@ bool nativeZoneOwnsItemSave(Item* item,GameDataContainer* destination,i32 x,i32 
             content->selfType==DataObjectContainer::TYPE_ZONEMAP && content->objectDatas==destination;
     } __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
-#endif
 bool proceduralRegionAtObject(void* opaque,i32* x,i32* z) {
     if (!opaque || !x || !z) return false;
     __try {

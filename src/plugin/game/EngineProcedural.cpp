@@ -1,8 +1,6 @@
 #include "EngineInternal.h"
 #include "EngineEnvironmentItems.h"
-#ifdef KENSHICOOP_HARNESS
 #include "NativeWorldItemCensus.h"
-#endif
 #include <float.h>
 #include <stddef.h>
 #include <kenshi/GameDataManager.h>
@@ -681,13 +679,14 @@ GameData* __fastcall nativeItemSerialiseHook(Item* item,GameDataContainer* conta
     bool member=false;
     try { member=beginNativeGroupMember(item,container,type,span); }
     catch (...) { if (span) invalidateNativeGroupMember(span,item,container,0,0xe06d7363); }
-#ifdef KENSHICOOP_HARNESS
+    // Bootstrap needs the native item -> saved UID association in both builds.
     EnvironmentLoadedSerialiseWitness loaded;loaded.captured=false;loaded.captureToken=0;
     try {
         environmentLoadedSerialiseBefore(item,container,(int)type,&loaded);
     } catch (...) {
         abortEnvironmentLoadedSerialiseAliases();loaded.captured=false;
     }
+#ifdef KENSHICOOP_HARNESS
     unsigned int event=0;
     if (span) {
         const LONG ticket=InterlockedCompareExchange(&nativeItemAssociationEvents,0,0);
@@ -701,7 +700,6 @@ GameData* __fastcall nativeItemSerialiseHook(Item* item,GameDataContainer* conta
         try { finishNativeGroupMember(item,container,result,span); }
         catch (...) { invalidateNativeGroupMember(span,item,container,result,0xe06d7363); }
     }
-#ifdef KENSHICOOP_HARNESS
     if (loaded.captured || loaded.captureToken) {
         try {
             environmentLoadedSerialiseAfter(item,container,(int)type,result,loaded);
@@ -709,6 +707,7 @@ GameData* __fastcall nativeItemSerialiseHook(Item* item,GameDataContainer* conta
             abortEnvironmentLoadedSerialiseAliases();
         }
     }
+#ifdef KENSHICOOP_HARNESS
     if (event) { try { observeNativeItemSeh(item,container,span,event,type,result,false); } catch (...) {} }
 #endif
     return result;
@@ -3292,9 +3291,9 @@ bool installProceduralWorldHooks() {
 #endif
         lockInitialized=true;
     }
-#ifdef KENSHICOOP_HARNESS
     if (!installNativeWorldItemLifetimeObservers())
         coop::logLine("[environment-native] native lifetime observers unavailable; complete global census blocked");
+#ifdef KENSHICOOP_HARNESS
     char trace[4]={0};
     subsetTraceEnabled=GetEnvironmentVariableA("KENSHICOOP_BED_TASK_TRACE",trace,sizeof(trace))==1 && trace[0]=='1';
 #if defined(KENSHICOOP_NET_DIAG)
@@ -3898,11 +3897,13 @@ bool resolvePendingCreation(GameWorld* world,ProceduralBedRead* rows) {
     return false;
 }
 }
-bool proceduralBedCreationRegion(GameWorld* world,const ProceduralObject& object,i32* rx,i32* rz) {
+bool proceduralBedCreationRegion(GameWorld* world,const ProceduralObject& object,i32* rx,i32* rz,
+                                 const char** failureReason) {
+    if (failureReason) *failureReason="placement/exception";
     if (!rx || !rz) return false;
     __try {
         TownBase* town=0; Building* inside=0;
-        return proceduralBedPlacement(world,object,&town,&inside,rx,rz,0);
+        return proceduralBedPlacement(world,object,&town,&inside,rx,rz,failureReason);
     } __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 bool createProceduralBed(GameWorld* world,const ProceduralObject& object,

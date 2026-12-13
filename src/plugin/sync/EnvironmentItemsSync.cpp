@@ -919,6 +919,25 @@ bool EnvironmentItemsSync::allLoadedRegionsReady() const {
              !environment::reconciledCensusCurrent(it->second.complete,it->second.ready,it->second.nativeCensus,revision)))) return false;
     return nativeCensus_.current(engine::environmentOriginRevision());
 }
+const char* EnvironmentItemsSync::readinessBlocker(i32* x,i32* z) const {
+    if (x) *x=0;if (z) *z=0;
+    if (!world_) return "no-world";
+    if (!complete_) return "registry-incomplete";
+    const u64 revision=engine::environmentOriginRevision();
+    if (!revision) return "origin-revision-zero";
+    for (std::map<Key,Region>::const_iterator it=regions_.begin();it!=regions_.end();++it) {
+        if (x) *x=it->first.first;if (z) *z=it->first.second;
+        if (it->second.retiring) return "region-retiring";
+        if (!it->second.loaded) continue;
+        if (!engine::environmentRegionReady(it->first.first,it->first.second)) return "native-region-certificate";
+        if (!it->second.complete) return "region-census-incomplete";
+        if (!it->second.ready) return "region-not-reconciled";
+        if (!environment::reconciledCensusCurrent(it->second.complete,it->second.ready,it->second.nativeCensus,revision))
+            return "region-census-stale";
+    }
+    if (x) *x=0;if (z) *z=0;
+    return nativeCensus_.current(revision)?"ready":"global-census-stale";
+}
 bool EnvironmentItemsSync::peerReady(u32 peer) const {
     if (!host_ || !complete_ || peer>=MAX_PLAYERS || !scopes_[peer].committed()) return false;
     const u64 revision=engine::environmentOriginRevision();

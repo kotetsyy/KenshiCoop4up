@@ -528,9 +528,14 @@ void Replicator::syncSpawns(GameWorld* gw, Inbound& in, NetLink& net, u32 ownerI
                 // skip the AI detach and the townsperson keeps re-deciding to walk
                 // back to its stool, fighting the stream for as long as it is bound.
                 if (!engine::park(twin,px,py,pz,heading)) { ++it; continue; }
-                engine::detachFromTownAI(gw,twin);
+                // Detaching a town merchant re-containers them into a new platoon
+                // and invalidates their pre-detach handle, breaking item->properOwner
+                // on every bar/shop display item in the region. AI-suspend handles them.
+                if (!p.shopHome[3] && !engine::isTraderCharacter(twin))
+                    engine::detachFromTownAI(gw,twin);
                 engine::clearGoals(twin);
                 proxyByKey_[k] = twin;
+                canonicalOf_[twin] = k;
                 commitActorPosition(k,placement);
                 ++adoptedThisTick;
                 ++censusAdopts_;
