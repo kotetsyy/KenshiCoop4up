@@ -104,18 +104,30 @@ function Get-OwnedKenshiProcesses {
 }
 
 $launcher=$null
+$nativeWindowObserved=$false
+$nativeExe=Join-Path $WorkDir 'RE_Kenshi\kenshi_x64.exe'
+$expectedGameExe=if (Test-Path -LiteralPath $nativeExe -PathType Leaf) { $nativeExe } else { $ExePath }
 while ([DateTime]::UtcNow -lt $deadline) {
     foreach ($candidate in @(Get-OwnedKenshiProcesses)) {
+        # RE_Kenshi can already have passed its launcher. Admit only an owned
+        # exact-path candidate here; the existing native HWND/PID fence below
+        # still verifies the actual game before returning GAMEPID.
+        if ($candidate.Path -ieq $expectedGameExe -and $candidate.MainWindowHandle -ne [IntPtr]::Zero -and
+            [KenLauncher]::FindButton($candidate.MainWindowHandle,'OK') -eq [IntPtr]::Zero) {
+            $nativeWindowObserved=$true
+            break
+        }
         if ($candidate.MainWindowHandle -ne [IntPtr]::Zero -and
             [KenLauncher]::FindButton($candidate.MainWindowHandle,'OK') -ne [IntPtr]::Zero) {
             $launcher=$candidate
             break
         }
     }
-    if ($launcher) { break }
+    if ($launcher -or $nativeWindowObserved) { break }
     Start-Sleep -Milliseconds 500
 }
-if (-not $launcher) { throw 'Timed out waiting for the owned Kenshi launcher.' }
+if (-not $launcher -and -not $nativeWindowObserved) { throw 'Timed out waiting for the owned Kenshi launcher.' }
+if ($launcher) {
 if ($BeforeLauncherClick) { & $BeforeLauncherClick $launcher | Out-Null }
 $launcherWindow=$launcher.MainWindowHandle
 [uint32]$windowOwner=0
@@ -124,6 +136,7 @@ if ($launcher.HasExited -or $windowOwner -ne $launcher.Id) { throw 'Owned launch
 Write-Host ("Launcher up: PID=" + $launcher.Id + " '" + $launcher.MainWindowTitle + "' - clicking OK")
 $remainingMs=[Math]::Min([uint32]::MaxValue,[Math]::Floor(($deadline-[DateTime]::UtcNow).TotalMilliseconds))
 if ($remainingMs -le 0 -or -not [KenLauncher]::ClickButton($launcherWindow,'OK',$launcher,[uint32]$remainingMs)) { throw 'Owned launcher OK click failed or timed out.' }
+}
 
 $game=$null
 while ([DateTime]::UtcNow -lt $deadline) {

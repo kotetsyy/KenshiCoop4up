@@ -15,15 +15,20 @@
 #include "EngineInternal.h"
 #include "EngineProcedural.h"
 #include "EngineEnvironmentItems.h"
+#include "EngineNativeEnvironmentGroups.h"
+#include "NativeWorldItemCensus.h"
 #include <kenshi/GameDataManager.h>
 #include <kenshi/Building/ProductionBuilding.h>
 #include <kenshi/gui/InventoryGUI.h>
 #include <kenshi/gui/InventoryTraderGUI.h>
 #include <kenshi/ShopTraderInventory.h>
 #include <algorithm>
+#include <functional>
+#include <float.h>
 #include <memory>
 #include "InventoryTransactionBridge.h"
 #include "../core/InventoryTransactionRules.h"
+#include "../core/EnvironmentItemsState.h"
 
 namespace coop {
 namespace engine {
@@ -140,8 +145,9 @@ void fillItemProvenance(Item* it, InvItemEntry& e) {
 // top-level reconcile did exactly that, saw every bagged item as surplus, and ran a removal
 // for it against the wrong Inventory on every single apply.
 // External linkage (EngineInternal.h): the world TU's vendor probe shares it.
-unsigned int readInvItems(Inventory* inv, InvItemEntry* out, Item** outItems,
-                          unsigned int maxOut, bool* outTruncated, bool includeNested) {
+static unsigned int readInvItemsRecipe(Inventory* inv, InvItemEntry* out, Item** outItems,
+                          unsigned int maxOut, bool* outTruncated, bool includeNested,
+                          bool equipmentOnly, bool* incomplete, bool* readFault) {
     if (outTruncated) *outTruncated = false;
     if (!inv || !out || maxOut == 0) return 0;
     unsigned int n = 0;
@@ -160,16 +166,34 @@ unsigned int readInvItems(Inventory* inv, InvItemEntry* out, Item** outItems,
         __try {
             lektor<InventorySection*>* secs = g_getSectionsFn(inv);
             unsigned int ns = secs ? secs->size() : 0;
+            if (equipmentOnly && (!secs || ns>64)) {
+                if (incomplete) *incomplete=true;
+                if (outTruncated) *outTruncated=ns>64;
+                return 0;
+            }
             for (unsigned int s = 0; s < ns; ++s) {
                 InventorySection* sec = (*secs)[s];
+                if (equipmentOnly && !sec && incomplete) *incomplete=true;
                 if (!sec || !sec->isAnEquippedItemSection) continue;
+                if (equipmentOnly && (unsigned int)sec->limitedSlot>255 && incomplete) *incomplete=true;
                 const Ogre::vector<InventorySection::SectionItem>::type& its = sec->items;
                 unsigned int ni = (unsigned int)its.size();
+                if (equipmentOnly && ni>64) {
+                    if (outTruncated) *outTruncated=true;
+                    if (incomplete) *incomplete=true;
+                    return n;
+                }
                 for (unsigned int i = 0; i < ni; ++i) {
                     Item* it = its[i].item;
-                    if (!itemPtrLive(it)) continue;
+                    if (!itemPtrLive(it)) {
+                        if (equipmentOnly && incomplete) *incomplete=true;
+                        continue;
+                    }
                     GameData* gd = it->getGameData();
-                    if (!gd) continue;
+                    if (!gd) {
+                        if (equipmentOnly && incomplete) *incomplete=true;
+                        continue;
+                    }
                     if (n >= maxOut) { trunc = true; break; }
                     memset(&out[n], 0, sizeof(InvItemEntry));
                     const char* sid = gd->stringID.c_str();
@@ -194,6 +218,7 @@ unsigned int readInvItems(Inventory* inv, InvItemEntry* out, Item** outItems,
                 if (trunc) break;
             }
         } __except (EXCEPTION_EXECUTE_HANDLER) {
+            if (readFault) *readFault=true;
             if (outTruncated) *outTruncated = true; // partial read: not a full description
             return n;
         }
@@ -211,9 +236,15 @@ unsigned int readInvItems(Inventory* inv, InvItemEntry* out, Item** outItems,
             wpns[1] = g_getSecondaryWeaponFn ? g_getSecondaryWeaponFn(inv) : 0;
             for (int w = 0; w < 2; ++w) {
                 Item* it = wpns[w];
-                if (!itemPtrLive(it)) continue;
+                if (!itemPtrLive(it)) {
+                    if (equipmentOnly && it && incomplete) *incomplete=true;
+                    continue;
+                }
                 GameData* gd = it->getGameData();
-                if (!gd) continue;
+                if (!gd) {
+                    if (equipmentOnly && incomplete) *incomplete=true;
+                    continue;
+                }
                 const char* sid = gd->stringID.c_str();
                 unsigned int wtype = (unsigned int)gd->type;
                 // A section and a held-slot getter may expose the SAME physical
@@ -241,9 +272,14 @@ unsigned int readInvItems(Inventory* inv, InvItemEntry* out, Item** outItems,
                 ++n;
             }
         } __except (EXCEPTION_EXECUTE_HANDLER) {
+            if (readFault) *readFault=true;
             if (outTruncated) *outTruncated = true;
             return n;
         }
+    }
+    if (equipmentOnly) {
+        if (outTruncated) *outTruncated=trunc;
+        return n; // Worn containers are gear; never inspect their contents here.
     }
     // LOOSE items last: whatever cap remains after the irreplaceable worn kit.
     __try {
@@ -352,6 +388,70 @@ unsigned int readInvItems(Inventory* inv, InvItemEntry* out, Item** outItems,
     if (outTruncated) *outTruncated = trunc;
     return n;
 }
+
+unsigned int readInvItems(Inventory* inv, InvItemEntry* out, Item** outItems,
+                          unsigned int maxOut, bool* outTruncated, bool includeNested) {
+    return readInvItemsRecipe(inv,out,outItems,maxOut,outTruncated,includeNested,false,0,0);
+}
+
+#ifdef KENSHICOOP_HARNESS
+// Physical Character inventory only: no commerce projection, initialization, or mutation.
+void observePersonalEquipment(GameWorld* gw,const unsigned int hand[5],PersonalEquipmentRead* out) {
+    if (!out) return;
+    memset(out,0,sizeof(*out));
+    if (!gw || !hand || !g_getSectionsFn || !g_getPrimaryWeaponFn || !g_getSecondaryWeaponFn) return;
+    __try {
+        RootObject* ro=resolveObjectByHand(hand);
+        Character* character=resolveCharByHand(hand[3],hand[4],hand[0],hand[1],hand[2]);
+        if (!ro || !character || ro!=static_cast<RootObject*>(character) ||
+            !readObjectHand(ro,out->hand) || memcmp(hand,out->hand,sizeof(out->hand))) return;
+        Inventory* inv=invOf(ro);
+        if (!inv) return;
+        Item* items[PERSONAL_EQUIPMENT_MAX]={0};
+        bool incomplete=false,readFault=false;
+        out->count=readInvItemsRecipe(inv,out->items,items,PERSONAL_EQUIPMENT_MAX,
+            &out->truncated,false,true,&incomplete,&readFault);
+        out->readable=!readFault;
+        if (out->count>=PERSONAL_EQUIPMENT_MAX) out->truncated=true;
+        for (unsigned int i=0;i<out->count;++i) {
+            Item* it=items[i];
+            GameData* gd=it ? it->getGameData() : 0;
+            if (!gd || !readObjectHand(it,out->itemHands[i]) ||
+                resolveObjectByHand(out->itemHands[i])!=it) { incomplete=true; continue; }
+            for (unsigned int j=0;j<i;++j)
+                if (items[j]==it || !memcmp(out->itemHands[i],out->itemHands[j],sizeof(out->itemHands[i])))
+                    incomplete=true;
+            // The ordinary replication recipe tolerates/clamps bad identity fields.
+            // An observation must instead expose any such loss as incomplete.
+            if (gd->stringID.empty() || it->quantity<1 ||
+                !(it->quality>=0.0f && it->quality<=100.0f)) incomplete=true;
+            if (gd->stringID.size()>=sizeof(out->items[i].stringID) || it->quantity>65535)
+                out->truncated=true;
+            if (it->isGear()) {
+                const int level=it->getLevel();
+                if (level<0) incomplete=true;
+                if (level>254) out->truncated=true;
+            }
+            if ((it->manufacturerData && it->manufacturerData->stringID.size()>=sizeof(out->items[i].manufacturer)) ||
+                (it->materialData && it->materialData->stringID.size()>=sizeof(out->items[i].material)))
+                out->truncated=true;
+            // Re-read provenance inside this outer fault boundary: the shared
+            // publisher helper intentionally swallows faults for production.
+            const char* maker=it->manufacturerData ? it->manufacturerData->stringID.c_str() : "";
+            const char* material=it->materialData ? it->materialData->stringID.c_str() : "";
+            if (strcmp(maker,out->items[i].manufacturer) || strcmp(material,out->items[i].material))
+                incomplete=true;
+            const char* texts[3]={gd->stringID.c_str(),maker,material};
+            for (unsigned int t=0;t<3;++t)
+                if (strpbrk(texts[t],"'\\\r\n")) incomplete=true;
+        }
+        out->complete=out->readable && !incomplete && !out->truncated;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out->readable=false;
+        out->complete=false;
+    }
+}
+#endif
 
 // SEH-guarded: find an item template by stringID within its itemType category.
 // External linkage (EngineInternal.h): the spawn/combat TU's limb-item mint shares it.
@@ -557,7 +657,14 @@ int removeByKey(Inventory* inv, Item** items, InvItemEntry* meta, unsigned int n
                 (material && strcmp(meta[i].material,material)!=0)) continue;
             int have = meta[i].quantity; if (have < 1) have = 1;
             int take = qty - removed; if (take > have) take = have;
+#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
+            const char* previousOrigin=beginNativeWorldItemWorkOrigin("inventory_remove_by_key");
+            __try {
+#endif
             inv->removeItemAutoDestroy(items[i], take); // virtual; destroys the stack
+#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
+            } __finally { endNativeWorldItemWorkOrigin(previousOrigin); }
+#endif
             removed += take;
             meta[i].quantity-=take;
             if (meta[i].quantity==0) items[i]=0;
@@ -746,7 +853,14 @@ static bool applyStockLayout(GameWorld* gw, Inventory* inv,
                     if (inv->removeItemDontDestroy_returnsItem(curItems[j],cur[j].quantity,false)
                         !=curItems[j]) { valid=false; break; }
                 } else {
+#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
+                    const char* previousOrigin=beginNativeWorldItemWorkOrigin("inventory_stock_layout_remove");
+                    __try {
+#endif
                     inv->removeItemAutoDestroy(curItems[j],cur[j].quantity);
+#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
+                    } __finally { endNativeWorldItemWorkOrigin(previousOrigin); }
+#endif
                 }
             }
             if (valid) for (unsigned int i=0; i<count; ++i) {
@@ -758,8 +872,16 @@ static bool applyStockLayout(GameWorld* gw, Inventory* inv,
             inventoryGuiRefresh(inv);
         }
         for (unsigned int i=0; i<count; ++i) {
-            if (placed[i] && !reused[i])
+            if (placed[i] && !reused[i]) {
+#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
+                const char* previousOrigin=beginNativeWorldItemWorkOrigin("inventory_rejected_stock_staging_destroy");
+                __try {
+#endif
                 g_destroyObjFn(gw,placed[i],false,"coop-stock-staging");
+#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
+                } __finally { endNativeWorldItemWorkOrigin(previousOrigin); }
+#endif
+            }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) { valid=false; }
     g_invVetoSuspend=vetoSaved;
@@ -1297,10 +1419,14 @@ static bool applyInventoryContents(GameWorld* gw, Inventory* inv,
 
 bool applyContainerContents(GameWorld* gw, const unsigned int cHand[5],
                             const InvItemEntry* items, unsigned int count,
-                            bool truncated) {
+                            bool truncated, bool allowLivingNpc) {
     // A shop catalog is a native projection over physical furniture stock.
     // Rewriting it alongside those furniture snapshots creates two writers.
     if (isMerchantInventory(cHand)) return false;
+    // Never overwrite a living, standing non-player NPC's personal body
+    // inventory from a periodic snapshot: a host shop-catalog snapshot
+    // arriving for a minted/unrecognized NPC would strip all worn gear.
+    if (!allowLivingNpc && isLivingNonPlayerCharacter(gw, cHand)) return false;
     return applyInventoryContents(gw,transactionInventory(cHand),items,count,truncated);
 }
 
@@ -1774,7 +1900,15 @@ bool transactionOwner(RootObject* owner,unsigned int out[5]) {
 // underlying items just as opening/closing the game's trade window does.
 ShopTrader* createMerchantView(Character* trader) { return new ShopTrader(trader); }
 void destroyMerchantView(MerchantStockView& view) {
-    delete view.native; view.native=0; view.projection=0; view.stockKnown=false;
+#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
+    const char* previousOrigin=beginNativeWorldItemWorkOrigin("merchant_view_destroy");
+    __try {
+#endif
+    delete view.native;
+#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
+    } __finally { endNativeWorldItemWorkOrigin(previousOrigin); }
+#endif
+    view.native=0; view.projection=0; view.stockKnown=false;
     view.stock.clear(); view.observed.clear();
 }
 bool captureMerchantSources(ShopTraderInventory* inventory,std::vector<MerchantStockRow>& out) {
@@ -1827,7 +1961,14 @@ Inventory* currentMerchantView(MerchantStockView& view,ShopTrader* native) {
         // do that for an unchanged physical stock set, nor use a timer/hash as
         // evidence that the full item identities and properties still match.
         if (inventoryGuiOpen(inventory) && !g_invGuiRefreshFn) return 0;
+#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
+        const char* previousOrigin=beginNativeWorldItemWorkOrigin("merchant_view_update_inventory");
+        __try {
+#endif
         native->updateInventory();
+#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
+        } __finally { endNativeWorldItemWorkOrigin(previousOrigin); }
+#endif
         inventoryGuiRefresh(inventory);
         view.stock.swap(view.observed); view.projection=inventory; view.stockKnown=true;
     }
@@ -1903,7 +2044,7 @@ unsigned int enumMerchantInventoryHands(GameWorld* gw,unsigned int (*out)[5],uns
         unsigned int count=enumLootInventoriesNear(gw,400.0f,candidates,128,
             transactionHost && transactionEnabled);
         for (unsigned int i=0;i<count && written<64;++i) {
-            if (!candidates[i].isTrader) continue;
+            if (!candidates[i].isTrader || candidates[i].isDown) continue;
             TransactionHand stable=transactionHand(candidates[i].hand),native;
             if (merchantInventoryOwners.count(stable)) continue;
             RootObject* actor=resolveObjectByHand(stable.words);
@@ -1911,7 +2052,9 @@ unsigned int enumMerchantInventoryHands(GameWorld* gw,unsigned int (*out)[5],uns
             MerchantStockView& view=merchantViews[stable];
             if (view.native && g_shopGetTraderFn(view.native)!=actor) destroyMerchantView(view);
             if (!view.native) view.native=createMerchantView(static_cast<Character*>(actor));
-            if (!view.native || !invOf(view.native) || !readObjectHand(view.native,native.words)) continue;
+            Inventory* shopInv=view.native ? invOf(view.native) : 0;
+            if (!shopInv || static_cast<ShopTraderInventory*>(shopInv)->inventories.empty() ||
+                !readObjectHand(view.native,native.words)) continue;
             // Refresh at the read boundary: a native purchase can invalidate
             // borrowed item rows between census passes.
             merchantInventoryOwners[stable]=native;
@@ -1971,6 +2114,7 @@ bool isMerchantInventory(const unsigned int hand[5]) {
 }
 
 void configureInventoryTransactions(bool host,bool enabled,bool commerce) {
+    g_inventoryBookkeepingThread=true;
     if (!productionReplicaLockReady) {
         InitializeCriticalSection(&productionReplicaLock);productionReplicaLockReady=true;
     }
@@ -2036,6 +2180,12 @@ void setInventoryCheckpointPending(const unsigned int hand[5],bool pending) {
     else inventoryCheckpointsPending.erase(transactionHand(hand));
 }
 bool inventoryCheckpointReady(Inventory* inventory) {
+    if (!inventory) return false;
+    __try {
+        unsigned int actor[5];
+        if (inventory->owner && readPhysicalInventoryRootOwner(inventory->owner,actor) &&
+            environmentPickupActorPending(actor)) return false;
+    } __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
     if (!transactionEnabled || transactionHost) return true;
     __try {
         unsigned int root[5];
@@ -2895,7 +3045,14 @@ void updateWorldItemProxy(RootObject* proxy, float x, float y, float z) {
 bool removeWorldItemProxy(GameWorld* gw, RootObject* proxy) {
     if (!gw || !proxy || !g_destroyObjFn) return false;
     __try {
+#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
+        const char* previousOrigin=beginNativeWorldItemWorkOrigin("world_item_proxy_destroy");
+        __try {
+#endif
         return g_destroyObjFn(gw, proxy, /*justUnloaded*/false, "coop-worlditem-cull");
+#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
+        } __finally { endNativeWorldItemWorkOrigin(previousOrigin); }
+#endif
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
@@ -2926,8 +3083,15 @@ int destroyWorldItemsNear(GameWorld* gw, float radius) {
             }
         }
         for (unsigned int i = 0; i < nv; ++i) {
+#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
+            const char* previousOrigin=beginNativeWorldItemWorkOrigin("world_item_test_despawn");
+            __try {
+#endif
             if (g_destroyObjFn(gw, victims[i], /*justUnloaded*/false, "coop-worlditem-test-despawn"))
                 ++destroyed;
+#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
+            } __finally { endNativeWorldItemWorkOrigin(previousOrigin); }
+#endif
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) { return destroyed; }
     return destroyed;
@@ -3519,8 +3683,16 @@ bool seedGearIdentityVariant(GameWorld* gw,const unsigned int ownerHand[5],
                 holder.containerSerial,holder.index,holder.serial};
             RootObject* actualOwner=resolveObjectByHand(key);
             Inventory* actualInventory=actualOwner ? invOf(actualOwner) : 0;
-            if (inventoryContainsPhysicalItem(actualInventory,fixture))
+            if (inventoryContainsPhysicalItem(actualInventory,fixture)) {
+#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
+                const char* previousOrigin=beginNativeWorldItemWorkOrigin("inventory_rejected_identity_fixture_remove");
+                __try {
+#endif
                 actualInventory->removeItemAutoDestroy(fixture,1);
+#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
+                } __finally { endNativeWorldItemWorkOrigin(previousOrigin); }
+#endif
+            }
         } else if (!valid) removeWorldItemProxy(gw,fixture);
     } __except (EXCEPTION_EXECUTE_HANDLER) { valid=false; }
     if (!valid) {
@@ -3664,6 +3836,509 @@ int pickupPhysicalItemByHand(GameWorld* gw,const unsigned int ownerHand[5],
     } __except (EXCEPTION_EXECUTE_HANDLER) { moved=0; }
     return moved;
 }
+
+namespace {
+bool appendPickupInventoryItem(Item* item,Item** items,unsigned int* count,
+                                unsigned int capacity) {
+    if (!itemPtrLive(item) || *count==capacity) return false;
+    items[(*count)++]=item;
+    return true;
+}
+bool readPickupInventoryMembers(Inventory* inventory,Item** items,
+                                unsigned int capacity,unsigned int* count) {
+    *count=0;
+    if (!inventory || !g_getSectionsFn || !g_getPrimaryWeaponFn ||
+        !g_getSecondaryWeaponFn) return false;
+    __try {
+        const lektor<Item*>& loose=inventory->_allItems;
+        if (loose.size()>capacity) return false;
+        for (unsigned int i=0;i<loose.size();++i)
+            if (!appendPickupInventoryItem(loose[i],items,count,capacity)) return false;
+        lektor<InventorySection*>* sections=g_getSectionsFn(inventory);
+        if (!sections || sections->size()>INV_SNAPSHOT_ITEMS_MAX) return false;
+        for (unsigned int s=0;s<sections->size();++s) {
+            InventorySection* section=(*sections)[s];
+            if (!section || section->parentInventory!=inventory) return false;
+            const Ogre::vector<InventorySection::SectionItem>::type& entries=section->items;
+            if (entries.size()>capacity-*count) return false;
+            for (unsigned int i=0;i<entries.size();++i)
+                if (!appendPickupInventoryItem(entries[i].item,items,count,capacity)) return false;
+        }
+        Item* primary=g_getPrimaryWeaponFn(inventory);
+        Item* secondary=g_getSecondaryWeaponFn(inventory);
+        if (primary && !appendPickupInventoryItem(primary,items,count,capacity)) return false;
+        if (secondary && !appendPickupInventoryItem(secondary,items,count,capacity)) return false;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+bool capturePickupInventoryRows(GameWorld* gw,const unsigned int ownerHand[5],
+        NativeEnvironmentInventoryRow* rows,unsigned int* outCount) {
+    *outCount=0;
+    if (!gw || !ownerHand || !rows) return false;
+    RootObject* owner=resolveObjectByHand(ownerHand);
+    Inventory* inventory=owner ? invOf(owner) : 0;
+    if (!inventory) return false;
+    // Game-thread only: this is the exact bounded native inventory tree.
+    static Inventory* pending[64];
+    static RootObject* holders[64];
+    static Item* members[2*INV_SNAPSHOT_ITEMS_MAX+2];
+    pending[0]=inventory; holders[0]=owner;
+    unsigned int queued=1,totalItems=0;
+    __try {
+        if (owner->getDataType()!=CHARACTER) return false;
+        for (unsigned int q=0;q<queued;++q) {
+            Inventory* current=pending[q];
+            RootObject* holder=holders[q];
+            unsigned int root[5],holderKey[5];
+            if (current->owner!=holder || !readObjectHand(holder,holderKey) ||
+                resolveObjectByHand(holderKey)!=holder ||
+                !readPhysicalInventoryRootOwner(holder,root) ||
+                memcmp(root,ownerHand,sizeof(root))!=0) return false;
+            unsigned int count=0;
+            if (!readPickupInventoryMembers(current,members,
+                    (unsigned int)(sizeof(members)/sizeof(members[0])),&count)) return false;
+            // Native sections and _allItems legitimately expose the same Item*.
+            std::sort(members,members+count,std::less<Item*>());
+            count=(unsigned int)(std::unique(members,members+count)-members);
+            if (count>INV_SNAPSHOT_ITEMS_MAX-totalItems) return false;
+            for (unsigned int i=0;i<count;++i) {
+                Item* item=members[i];
+                InvItemEntry actual; unsigned int key[5];
+                if (!readPhysicalItemMetadata(item,&actual,key) || !item->isInInventory)
+                    return false;
+                const hand& nativeHolder=item->_whosInventoryWeAreIn;
+                unsigned int actualHolder[5]={(unsigned int)nativeHolder.type,
+                    nativeHolder.container,nativeHolder.containerSerial,
+                    nativeHolder.index,nativeHolder.serial};
+                if (memcmp(actualHolder,holderKey,sizeof(actualHolder))!=0) return false;
+                LockedArmour* locked=item->isLockedArmour();
+                actual.locked=locked && locked->lock ? 1 : 0;
+                for (unsigned int prior=0;prior<totalItems;++prior)
+                    if (!memcmp(rows[prior].hand,key,20)) return false;
+                if (holder!=owner) {
+                    unsigned int parent=0;
+                    for (unsigned int prior=0;prior<totalItems;++prior)
+                        if (!memcmp(rows[prior].hand,holderKey,20)) {
+                            parent=prior+1;break;
+                        }
+                    if (!parent || parent>65535) return false;
+                    actual.parentIdx=(unsigned short)parent;
+                }
+                rows[totalItems].item=actual;
+                memcpy(rows[totalItems].hand,key,20);
+                ++totalItems;
+                Inventory* nested=item->getInventory();
+                if (!nested) continue;
+                if (queued==sizeof(pending)/sizeof(pending[0])) return false;
+                for (unsigned int p=0;p<queued;++p)
+                    if (pending[p]==nested) return false; // shared subtree or cycle
+                pending[queued]=nested; holders[queued]=item; ++queued;
+            }
+        }
+        for (unsigned int i=0;i<totalItems;++i) {
+            RootObject* object=resolveObjectByHand(rows[i].hand);
+            if (!object || !object->typeIsAnItem()) return false;
+            Item* item=static_cast<Item*>(object);
+            InvItemEntry again;unsigned int key[5];
+            if (!readPhysicalItemMetadata(item,&again,key) ||
+                memcmp(key,rows[i].hand,20) || !item->isInInventory) return false;
+            LockedArmour* locked=item->isLockedArmour();
+            again.locked=locked && locked->lock ? 1 : 0;
+            const InvItemEntry& before=rows[i].item;
+            if (!samePhysicalItemIdentity(again,before) ||
+                again.quantity!=before.quantity || again.locked!=before.locked ||
+                again.equipped!=before.equipped || again.slot!=before.slot ||
+                again.section!=before.section) return false;
+            const unsigned int* holder=before.parentIdx ?
+                rows[before.parentIdx-1].hand : ownerHand;
+            const hand& nativeHolder=item->_whosInventoryWeAreIn;
+            unsigned int actualHolder[5]={(unsigned int)nativeHolder.type,
+                nativeHolder.container,nativeHolder.containerSerial,
+                nativeHolder.index,nativeHolder.serial};
+            if (memcmp(holder,actualHolder,20)) return false;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+    *outCount=totalItems;
+    return true;
+}
+}
+
+bool captureEnvironmentPickupInventory(GameWorld* gw,const unsigned int ownerHand[5],
+        std::vector<NativeEnvironmentInventoryRow>& out) {
+    out.clear();
+    static NativeEnvironmentInventoryRow rows[INV_SNAPSHOT_ITEMS_MAX];
+    unsigned int count=0;
+    if (!capturePickupInventoryRows(gw,ownerHand,rows,&count)) return false;
+    try { out.assign(rows,rows+count);return true; }
+    catch (...) { out.clear();return false; }
+}
+bool relocateEnvironmentPickupReplica(GameWorld* gw,const unsigned int actorHand[5],
+        const EnvironmentNativeRow& source) {
+    if (!gw || !actorHand || !environmentPickupSourceCurrent(gw,source)) return false;
+    __try {
+        RootObject* actor=resolveObjectByHand(actorHand);
+        RootObject* root=resolveObjectByHand(source.hand);
+        Inventory* inventory=actor?invOf(actor):0;
+        unsigned int actual[5],holder[5];InvItemEntry metadata;
+        if (!actor || actor->getDataType()!=CHARACTER || !inventory || inventory->owner!=actor ||
+            !readObjectHand(actor,actual) || memcmp(actual,actorHand,20) ||
+            !readPhysicalInventoryRootOwner(actor,holder) || memcmp(holder,actorHand,20) ||
+            !root || !root->typeIsAnItem() ||
+            !readPhysicalItemMetadata(static_cast<Item*>(root),&metadata,actual) ||
+            memcmp(actual,source.hand,20) || !samePhysicalItemIdentity(metadata,source.object.item) ||
+            metadata.quantity!=source.object.item.quantity ||
+            environmentPickupInsertionAllowed(inventory,static_cast<Item*>(root))!=1) return false;
+        // The exact native grant bypasses only this actor's insertion gate.
+        // Never retain/dereference the input after a possible native merge.
+        return inventory->tryAddItem(static_cast<Item*>(root),source.object.item.quantity);
+    } __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+#ifdef KENSHICOOP_HARNESS
+
+bool readEnvironmentPickupUnits(GameWorld* gw,const unsigned int ownerHand[5],
+                                const InvItemEntry& identity,u32* outUnits) {
+    if (outUnits) *outUnits=0;
+    if (!outUnits || !identity.stringID[0] ||
+        !memchr(identity.stringID,0,sizeof(identity.stringID)) ||
+        !memchr(identity.manufacturer,0,sizeof(identity.manufacturer)) ||
+        !memchr(identity.material,0,sizeof(identity.material))) return false;
+    static NativeEnvironmentInventoryRow rows[INV_SNAPSHOT_ITEMS_MAX];
+    unsigned int count=0;
+    if (!capturePickupInventoryRows(gw,ownerHand,rows,&count)) return false;
+    u32 units=0;
+    for (unsigned int i=0;i<count;++i) {
+        const InvItemEntry& actual=rows[i].item;
+        if (samePhysicalItemIdentity(actual,identity) && actual.locked==identity.locked) {
+            if (actual.quantity>~(u32)0-units) return false;
+            units+=actual.quantity;
+        }
+    }
+    *outUnits=units;
+    return true;
+}
+
+// tryAddItem may consume or merge its input. Find the original address only
+// through a fresh, complete destination inventory census before using it again.
+bool readOriginalAfterTryAdd(GameWorld* gw,const unsigned int actorHand[5],
+        const InvItemEntry& expected,const void* original,unsigned int outHand[5]) {
+    std::vector<NativeEnvironmentInventoryRow> rows;
+    if (!original || !captureEnvironmentPickupInventory(gw,actorHand,rows)) return false;
+    unsigned matches=0;
+    for (unsigned i=0;i<rows.size();++i) {
+        RootObject* live=resolveObjectByHand(rows[i].hand);
+        if (live!=original) continue;
+        unsigned int root[5];bool inInventory=false;void* located=0;
+        if (++matches!=1 || !samePhysicalItemIdentity(rows[i].item,expected) ||
+            rows[i].item.quantity!=expected.quantity || rows[i].item.locked!=expected.locked ||
+            !readPhysicalItemLocation(rows[i].hand,root,&inInventory,&located) ||
+            !inInventory || located!=original || memcmp(root,actorHand,sizeof(root))) return false;
+        memcpy(outHand,rows[i].hand,5*sizeof(unsigned int));
+    }
+    return matches==1;
+}
+
+bool readOriginalEnvironmentGroupItemSourceReference(GameWorld* gw,
+        const unsigned int actorHand[5],const unsigned int itemHand[5],
+        const NativeEnvironmentGroupSource& source,const InvItemEntry& expected,
+        const void* originalItem,bool* referencesSource) {
+    if (referencesSource) *referencesSource=false;
+    if (!gw || !actorHand || !itemHand || !referencesSource || !originalItem ||
+        !source.complete || source.identityGeneration!=groundItemIdentityGeneration()) return false;
+    __try {
+        hand groupHand(source.groupHand[3],source.groupHand[4],
+            (itemType)source.groupHand[0],source.groupHand[1],source.groupHand[2]);
+        RootObjectBase* group=groupHand.getRootObjectBase();
+        NativeEnvironmentGroupSource current={};
+        unsigned int root[5],actual[5];bool inInventory=false;void* located=0;
+        InvItemEntry metadata;
+        if (!group || !readNativeEnvironmentGroupSource(group,&current) ||
+            memcmp(&current,&source,sizeof(source)) ||
+            !readPhysicalItemLocation(itemHand,root,&inInventory,&located) ||
+            !inInventory || located!=originalItem || memcmp(root,actorHand,sizeof(root)) ||
+            !readPhysicalItemMetadata(static_cast<Item*>(located),&metadata,actual) ||
+            memcmp(actual,itemHand,sizeof(actual)) ||
+            !samePhysicalItemIdentity(metadata,expected) || metadata.quantity!=expected.quantity)
+            return false;
+        const void* link=static_cast<Item*>(located)->itemGroup;
+        if (link && link!=group) return false; // a different group is not a clean release
+        *referencesSource=link==group;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+bool requestOriginalEnvironmentGroupPickup(GameWorld* gw,const unsigned int ownerHand[5],
+        const unsigned int itemHand[5],const NativeEnvironmentGroupSource& source) {
+    if (!gw || !gw->player || !ownerHand || !itemHand || !g_addOrderFn ||
+        !source.complete || source.identityGeneration!=groundItemIdentityGeneration() ||
+        environmentItemInteraction(itemHand)<0) return false;
+    RootObject* actor=resolveObjectByHand(ownerHand);
+    RootObject* object=resolveObjectByHand(itemHand);
+    if (!actor || !object || !invOf(actor)) return false;
+    __try {
+        if (actor->getDataType()!=CHARACTER || !object->typeIsAnItem()) return false;
+        Character* character=static_cast<Character*>(actor);
+        bool nativePlayer=false;
+        for (unsigned int i=0;i<gw->player->playerCharacters.size();++i)
+            if (gw->player->playerCharacters[i]==character) { nativePlayer=true;break; }
+        if (!nativePlayer) return false; // scenario also proves current network ownership
+        Item* item=static_cast<Item*>(object);
+        unsigned int actual[5];
+        NativeEnvironmentGroupSource observed;
+        NativeEnvironmentGroupChildState child;
+        bool hasChild=false;
+        if (!readObjectHand(item,actual) || memcmp(actual,itemHand,sizeof(actual)) ||
+            !item->itemGroup || !item->isPhysical() || item->isInInventory || item->isEquipped ||
+            !readNativeEnvironmentGroupSource(item->itemGroup,&observed) ||
+            memcmp(&observed,&source,sizeof(source)) ||
+            !readNativeEnvironmentGroupChild(gw,source,&child,&hasChild) || !hasChild ||
+            memcmp(child.hand,itemHand,sizeof(child.hand)) ||
+            !environmentObservedGroupChildSafe(gw,source,itemHand)) return false;
+        Building* destination=0;
+        const hand& inside=item->isInsideBuilding;
+        if (inside.index || inside.serial) {
+            unsigned int parent[5]={(unsigned int)inside.type,inside.container,
+                inside.containerSerial,inside.index,inside.serial};
+            RootObject* building=resolveObjectByHand(parent);
+            if (!building || building->getDataType()!=BUILDING) return false;
+            destination=static_cast<Building*>(building);
+        }
+        const Ogre::Vector3 position=item->getPosition();
+        g_addOrderFn(character,destination,(int)PICKUP,item,false,true,&position);
+        return true; // native permission and the later complete census decide success
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+#ifdef KENSHICOOP_HARNESS
+void logNativeTryAddMismatch(const char* field,const void* actual,const void* expected,size_t size) {
+    const unsigned char* a=static_cast<const unsigned char*>(actual);
+    const unsigned char* b=static_cast<const unsigned char*>(expected);
+    for (size_t i=0;i<size;++i) if (a[i]!=b[i]) {
+        char line[192];_snprintf(line,sizeof(line),
+            "[environment-native] GROUP-TRYADD MISMATCH field=%s offset=%u actual=%u expected=%u ack=0",
+            field,(unsigned)i,(unsigned)a[i],(unsigned)b[i]);
+        line[sizeof(line)-1]=0;coop::logLine(line);
+        return;
+    }
+}
+#endif
+bool probeOriginalEnvironmentGroupTryAdd(GameWorld* gw,const unsigned int actorHand[5],
+        const NativeEnvironmentGroupSource& source,const NativeEnvironmentGroupChildState& expected,
+        OriginalGroupTryAddObservation* after) {
+    if (after) memset(after,0,sizeof(*after));
+    if (!gw || !gw->player || !actorHand || !after || !source.complete ||
+        source.identityGeneration!=groundItemIdentityGeneration() ||
+        !(expected.hand[3] || expected.hand[4])) {
+#ifdef KENSHICOOP_HARNESS
+        coop::logLine("[environment-native] GROUP-TRYADD PREFLIGHT stage=input_or_generation ack=0");
+#endif
+        return false;
+    }
+    NativeEnvironmentGroupRead before={};
+    const char* reject=0;
+    if (!readNativeEnvironmentGroupByIdentity(gw,source.sourceName,source.instanceID,
+            source.groupSID,source.placement,&before)) reject="source_read";
+    else if (!before.hasChild) reject="source_empty";
+    else if (memcmp(&before.source,&source,sizeof(source))) {
+        reject="source_identity";
+#ifdef KENSHICOOP_HARNESS
+        logNativeTryAddMismatch("source",&before.source,&source,sizeof(source));
+#endif
+    }
+    else if (memcmp(before.child.hand,expected.hand,sizeof(expected.hand))) reject="child_hand";
+    else if (memcmp(before.child.parent,expected.parent,sizeof(expected.parent))) reject="child_parent";
+    else if (memcmp(before.child.owner,expected.owner,sizeof(expected.owner))) reject="child_owner";
+    else if (memcmp(before.child.persistent,expected.persistent,sizeof(expected.persistent))) reject="child_persistent";
+    else if (!environment::same(before.child.state,expected.state)) {
+        reject="child_state_bytes";
+#ifdef KENSHICOOP_HARNESS
+        logNativeTryAddMismatch("state_after_id",&before.child.state.item,
+            &expected.state.item,sizeof(EnvironmentItemObject)-sizeof(expected.state.id));
+#endif
+    }
+    else if (!environmentObservedGroupChildSafe(gw,source,expected.hand)) reject="child_mutation_guard";
+    if (reject) {
+#ifdef KENSHICOOP_HARNESS
+        char line[256];_snprintf(line,sizeof(line),
+            "[environment-native] GROUP-TRYADD PREFLIGHT stage=%s child=%u,%u,%u,%u,%u ack=0",
+            reject,expected.hand[0],expected.hand[1],expected.hand[2],expected.hand[3],expected.hand[4]);
+        line[sizeof(line)-1]=0;coop::logLine(line);
+#endif
+        return false;
+    }
+    RootObject* actor=resolveObjectByHand(actorHand);
+    RootObject* physical=resolveObjectByHand(expected.hand);
+    if (!actor || !physical) {
+#ifdef KENSHICOOP_HARNESS
+        coop::logLine(actor ? "[environment-native] GROUP-TRYADD PREFLIGHT stage=item_resolution ack=0" :
+            "[environment-native] GROUP-TRYADD PREFLIGHT stage=actor_resolution ack=0");
+#endif
+        return false;
+    }
+    __try {
+        if (actor->getDataType()!=CHARACTER || !physical->typeIsAnItem()) {
+#ifdef KENSHICOOP_HARNESS
+            coop::logLine("[environment-native] GROUP-TRYADD PREFLIGHT stage=actor_or_item_type ack=0");
+#endif
+            return false;
+        }
+        Character* character=static_cast<Character*>(actor);
+        bool nativePlayer=false;
+        for (unsigned int i=0;i<gw->player->playerCharacters.size();++i)
+            if (gw->player->playerCharacters[i]==character) { nativePlayer=true;break; }
+        Inventory* inventory=invOf(actor);
+        unsigned int actualActor[5],root[5],actualItem[5];
+        InvItemEntry metadata;
+        Item* item=static_cast<Item*>(physical);
+        NativeEnvironmentGroupSource linkedSource={};
+        hand groupHand(source.groupHand[3],source.groupHand[4],
+            (itemType)source.groupHand[0],source.groupHand[1],source.groupHand[2]);
+        RootObjectBase* group=groupHand.getRootObjectBase();
+        reject=0;
+        if (!nativePlayer) reject="native_player";
+        else if (!isPlayerSquad(gw,character)) reject="player_squad";
+        else if (!inventory) reject="actor_inventory";
+        else if (inventory->owner!=actor) reject="inventory_owner";
+        else if (!readObjectHand(actor,actualActor) || memcmp(actualActor,actorHand,sizeof(actualActor))) reject="actor_hand";
+        else if (!readPhysicalInventoryRootOwner(actor,root) || memcmp(root,actorHand,sizeof(root))) reject="actor_root";
+        else if (!readPhysicalItemMetadata(item,&metadata,actualItem)) reject="item_metadata";
+        else if (memcmp(actualItem,expected.hand,sizeof(actualItem))) reject="item_hand";
+        else if (!samePhysicalItemIdentity(metadata,expected.state.item)) reject="item_identity";
+        else if (metadata.quantity!=expected.state.item.quantity) reject="item_quantity";
+        else if (metadata.equipped || item->isInInventory || !item->isPhysical()) reject="item_physical_state";
+        // Native onGround rejects every itemGroup member. A physical group
+        // child instead belongs to the exact registered source outside bags.
+        else if (item->getInventory() || !item->getInventoryWeAreIn().isNull()) reject="item_location";
+        else if (!item->itemGroup) reject="item_group_link";
+        else if (!group || static_cast<const void*>(item->itemGroup)!=static_cast<const void*>(group) ||
+            !readNativeEnvironmentGroupSource(group,&linkedSource) ||
+            memcmp(&linkedSource,&source,sizeof(source))) reject="item_group_source";
+        else if (!item->getGameData()) reject="item_recipe";
+        else if (!inventory->hasRoomForItem(item->getGameData())) reject="inventory_room";
+        if (reject) {
+#ifdef KENSHICOOP_HARNESS
+            char line[256];_snprintf(line,sizeof(line),
+                "[environment-native] GROUP-TRYADD PREFLIGHT stage=%s actor=%u,%u,%u,%u,%u child=%u,%u,%u,%u,%u ack=0",
+                reject,actorHand[0],actorHand[1],actorHand[2],actorHand[3],actorHand[4],
+                expected.hand[0],expected.hand[1],expected.hand[2],expected.hand[3],expected.hand[4]);
+            line[sizeof(line)-1]=0;coop::logLine(line);
+#endif
+            return false;
+        }
+        unsigned int beforeUnits=0;
+        if (!readEnvironmentPickupUnits(gw,actorHand,expected.state.item,&beforeUnits)) {
+#ifdef KENSHICOOP_HARNESS
+            coop::logLine("[environment-native] GROUP-TRYADD PREFLIGHT stage=actor_units_census ack=0");
+#endif
+            return false;
+        }
+        const bool beforeReadSafe=environmentObservedGroupChildReadSafe(gw,source,expected.hand);
+        const bool beforeMutationSafe=environmentObservedGroupChildSafe(gw,source,expected.hand);
+        if (!beforeReadSafe || !beforeMutationSafe) {
+#ifdef KENSHICOOP_HARNESS
+            char line[192];_snprintf(line,sizeof(line),
+                "[environment-native] GROUP-TRYADD PREFLIGHT stage=child_safety read=%d mutation=%d ack=0",
+                beforeReadSafe?1:0,beforeMutationSafe?1:0);
+            line[sizeof(line)-1]=0;coop::logLine(line);
+#endif
+            return false;
+        }
+        after->originalItem=item; // address token only after the native add
+        char line[768];
+        _snprintf(line,sizeof(line)-1,
+            "[environment-native] GROUP-TRYADD BEFORE child=%u,%u,%u,%u,%u occupied=1 respawn=%.9g actor=%u,%u,%u,%u,%u units=%u qty=%u targetReadSafe=%d targetMutationSafe=%d",
+            expected.hand[0],expected.hand[1],expected.hand[2],expected.hand[3],expected.hand[4],
+            before.respawnTime,actorHand[0],actorHand[1],actorHand[2],actorHand[3],actorHand[4],
+            beforeUnits,(unsigned)metadata.quantity,beforeReadSafe?1:0,beforeMutationSafe?1:0);
+        line[sizeof(line)-1]=0;coop::logLine(line);
+        // This is the only mutation in the probe. The native return is evidence,
+        // never an accepted pickup until the complete source/actor census agrees.
+        after->nativeReturned=inventory->tryAddItem(item,metadata.quantity);
+        // The input may have been consumed by a native merge. Establish its
+        // current inventory membership and live identity before any later read
+        // of the surviving Item or the source's child relationship.
+        after->originalItemInActorInventory=readOriginalAfterTryAdd(gw,actorHand,
+            expected.state.item,after->originalItem,after->originalItemAfterHand);
+        if (!after->originalItemInActorInventory) return true; // caller rejects unsupported transition
+        NativeEnvironmentGroupRead observed={};
+        after->sourceReadable=readNativeEnvironmentGroupByIdentity(gw,source.sourceName,
+            source.instanceID,source.groupSID,source.placement,&observed) &&
+            memcmp(&observed.source,&source,sizeof(source))==0;
+        if (after->sourceReadable) {
+            after->sourceOccupied=observed.hasChild;
+            after->sourceRespawnTime=observed.respawnTime;
+            if (observed.hasChild)
+                memcpy(after->sourceChildHand,observed.child.hand,sizeof(after->sourceChildHand));
+        }
+        after->actorUnitsReadable=readEnvironmentPickupUnits(gw,actorHand,
+            expected.state.item,&after->actorUnits);
+        RootObject* oldChild=resolveObjectByHand(expected.hand);
+        after->oldChildResolves=oldChild!=0;
+        after->sourceReferenceReadable=readOriginalEnvironmentGroupItemSourceReference(
+            gw,actorHand,after->originalItemAfterHand,source,expected.state.item,
+            after->originalItem,&after->oldChildReferencesSource);
+        after->oldChildReadSafe=environmentObservedGroupChildReadSafe(gw,source,expected.hand);
+        after->oldChildMutationSafe=environmentObservedGroupChildSafe(gw,source,expected.hand);
+        _snprintf(line,sizeof(line)-1,
+            "[environment-native] GROUP-TRYADD AFTER child=%u,%u,%u,%u,%u nativeReturn=%d sourceReadable=%d occupied=%d respawn=%.9g currentChild=%u,%u,%u,%u,%u actor=%u,%u,%u,%u,%u unitsReadable=%d units=%u originalInActor=%d originalHand=%u,%u,%u,%u,%u oldChildResolves=%d sourceReferenceReadable=%d oldChildReferencesSource=%d targetReadSafe=%d targetMutationSafe=%d",
+            expected.hand[0],expected.hand[1],expected.hand[2],expected.hand[3],expected.hand[4],
+            after->nativeReturned?1:0,after->sourceReadable?1:0,after->sourceOccupied?1:0,
+            after->sourceRespawnTime,after->sourceChildHand[0],after->sourceChildHand[1],
+            after->sourceChildHand[2],after->sourceChildHand[3],after->sourceChildHand[4],
+            actorHand[0],actorHand[1],actorHand[2],actorHand[3],actorHand[4],
+            after->actorUnitsReadable?1:0,after->actorUnits,
+            after->originalItemInActorInventory?1:0,
+            after->originalItemAfterHand[0],after->originalItemAfterHand[1],
+            after->originalItemAfterHand[2],after->originalItemAfterHand[3],
+            after->originalItemAfterHand[4],after->oldChildResolves?1:0,
+            after->sourceReferenceReadable?1:0,after->oldChildReferencesSource?1:0,
+            after->oldChildReadSafe?1:0,after->oldChildMutationSafe?1:0);
+        line[sizeof(line)-1]=0;coop::logLine(line);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        after->fault=true;
+        after->nativeReturned=false;
+        after->originalItemInActorInventory=false;
+        coop::logLine("[environment-native] GROUP-TRYADD fault=1 acceptance=0");
+        return false;
+    }
+}
+
+bool requestEnvironmentItemPickup(GameWorld* gw,const unsigned int ownerHand[5],
+                                  const unsigned int itemHand[5]) {
+    if (!gw || !gw->player || !ownerHand || !itemHand || !g_addOrderFn ||
+        environmentItemInteraction(itemHand)!=1) return false;
+    RootObject* actor=resolveObjectByHand(ownerHand);
+    RootObject* object=resolveObjectByHand(itemHand);
+    if (!actor || !object || !invOf(actor)) return false;
+    __try {
+        if (actor->getDataType()!=CHARACTER || !object->typeIsAnItem()) return false;
+        Character* character=static_cast<Character*>(actor);
+        bool nativePlayer=false;
+        for (unsigned int i=0;i<gw->player->playerCharacters.size();++i)
+            if (gw->player->playerCharacters[i]==character) { nativePlayer=true; break; }
+        if (!nativePlayer) return false; // caller additionally proves current network ownership
+        Item* item=static_cast<Item*>(object);
+        InvItemEntry metadata; unsigned int actual[5];
+        if (!readPhysicalItemMetadata(item,&metadata,actual) ||
+            memcmp(actual,itemHand,sizeof(actual))!=0 || !item->isPhysical() ||
+            item->isInInventory || item->isEquipped) return false;
+        Building* destination=0;
+        const hand& inside=item->isInsideBuilding;
+        if (inside.index || inside.serial) {
+            unsigned int parent[5]={(unsigned int)inside.type,inside.container,
+                inside.containerSerial,inside.index,inside.serial};
+            RootObject* building=resolveObjectByHand(parent);
+            if (!building || building->getDataType()!=BUILDING) return false;
+            destination=static_cast<Building*>(building);
+        }
+        const Ogre::Vector3 position=item->getPosition();
+        // Same public Character::addOrder boundary as native player pickup, for
+        // this actor only. No selection, commerce, inventory insertion or deletion.
+        g_addOrderFn(character,destination,(int)PICKUP,item,false,true,&position);
+        return true; // only the later real world/inventory census can prove success
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+#endif
 
 bool equipPhysicalItemByHand(GameWorld* gw,const unsigned int ownerHand[5],
                              const unsigned int itemHand[5]) {
@@ -4272,7 +4947,14 @@ int seedEquippedItem(GameWorld* gw, const unsigned int cHand[5],
                             sidbuf[sizeof(sidbuf) - 1] = '\0';
                             ok = sidbuf[0] ? 1 : 0;
                         } else {
+#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
+                            const char* previousOrigin=beginNativeWorldItemWorkOrigin("inventory_rejected_wearable_remove");
+                            __try {
+#endif
                             inv->removeItemAutoDestroy(it, 1);     // not wearable here
+#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
+                            } __finally { endNativeWorldItemWorkOrigin(previousOrigin); }
+#endif
                         }
                     }
                 }
@@ -4433,6 +5115,65 @@ bool savedContainerLoadInstalled=false;
 CRITICAL_SECTION savedGroundLock;
 bool savedGroundLockReady=false;
 std::map<SavedGroundKey,SavedGroundInput> savedGroundInputs;
+struct NativeEnvironmentGroupSavedIdentity {
+    const void* container; // Local native-save receiver, never a network identity.
+    char sourceName[128],instanceID[128];
+    bool staged,confirmed;
+};
+struct NativeEnvironmentGroupRecord {
+    RootObjectBase* object; // Genuine process result, never an opaque itemGroup cast.
+    RootObjectFactory* factory; // Observed producer; read-only queries prove same-world ownership.
+    NativeEnvironmentGroupSource source;
+    // Positive factory provenance survives only raw saved-tuple collisions.
+    bool producerComplete;
+    NativeEnvironmentGroupSavedIdentity savedIdentity;
+};
+// Bounded source table. Only a positively absent full native hand can free a row.
+NativeEnvironmentGroupRecord nativeGroupSources[coop::ENVIRONMENT_ITEMS_MAX]={0};
+unsigned int nativeGroupSourceCount=0;
+// Publication is independent of observation caches and readable without taking
+// savedGroundLock from an environment journal reader. Never reset this nonce.
+__declspec(align(8)) volatile LONG64 nativeGroupSourceRevision=1;
+void publishNativeGroupSourceChange() {
+    // All source edits are serialized by savedGroundLock. Exhaustion is sticky:
+    // a negative value is never advanced back into a certifiable generation.
+    if (InterlockedCompareExchange64(&nativeGroupSourceRevision,0,0)>0)
+        InterlockedIncrement64(&nativeGroupSourceRevision);
+}
+bool nativeGroupSourceOverflow=false;
+bool nativeGroupEpochArmed=false;
+struct NativeEnvironmentGroupSavedAliasCapture {
+    GameWorld* world;
+    RootObjectFactory* factory;
+    unsigned int generation,count;
+    u64 revision;
+    bool active,rejected;
+};
+NativeEnvironmentGroupSavedAliasCapture nativeGroupSavedAliases={0};
+bool retireNativeGroupRecovery(unsigned int index);
+bool nativeGroupObservationReady() {
+    if (environmentItemHooksReady()) return true;
+#ifdef KENSHICOOP_HARNESS
+    return environmentItemTraceHooksReady();
+#else
+    return false;
+#endif
+}
+
+// Raw serialisation has a source/state identity, but no GameSaveState envelope.
+// Keep it separate: a state SID is not an instanceID and firstTime is unknown.
+struct RawLoadedGroundInput {
+    Item* object;
+    unsigned int generation,token,inputHand[5],objectType;
+    bool inputRegistered,inputReadable,inputTruncated,inputFault,readbackLogged;
+    int stateType;
+    char sourceName[256],stateID[256],baseSID[48];
+};
+const unsigned int RAW_LOADED_PENDING_MAX=64;
+RawLoadedGroundInput rawLoadedPending[RAW_LOADED_PENDING_MAX]={0};
+std::map<SavedGroundKey,RawLoadedGroundInput> rawLoadedGroundInputs;
+unsigned int rawLoadedToken=0,rawLoadedTraceRows=0,rawLoadedReadbackRows=0;
+bool rawLoadedPendingOverflow=false,rawLoadedRegistryOverflow=false;
 
 struct SavedGroundLockGuard {
     SavedGroundLockGuard() { EnterCriticalSection(&savedGroundLock); }
@@ -4488,6 +5229,63 @@ bool savedGroundRegistered(RootObject* object) {
     return object && readPhysicalItemMetadata(reinterpret_cast<Item*>(object),&metadata,hand) &&
         resolveObjectByHand(hand)==object;
 }
+
+bool copyRawLoadedText(char* out,unsigned int capacity,const std::string& text,bool* truncated) {
+    const std::string::size_type size=text.size();
+    const unsigned int count=static_cast<unsigned int>(size<capacity ? size : capacity-1);
+    if (size>=capacity) *truncated=true;
+    memcpy(out,text.c_str(),count);
+    out[count]=0;
+    return size!=0 && size<capacity;
+}
+bool snapshotRawLoadedGroundInput(Item* item,GameDataContainer* source,GameData* state,
+                                  RawLoadedGroundInput* out) {
+    bool templateReadable=false;
+    // Copy the typed producer arguments and physical template before the original.
+    // Source/state text alone does not prove a native save or fresh population.
+    __try {
+        GameData* base=item->getGameData();
+        bool templateTruncated=false;
+        if (!base || !copyRawLoadedText(out->baseSID,sizeof(out->baseSID),base->stringID,
+                                        &templateTruncated)) return false;
+        out->objectType=static_cast<unsigned int>(base->type);
+        templateReadable=true;
+        if (!source || !state) return true;
+        out->stateType=static_cast<int>(state->type);
+        const bool sourceReadable=copyRawLoadedText(out->sourceName,sizeof(out->sourceName),
+                                                    source->name,&out->inputTruncated);
+        const bool stateReadable=copyRawLoadedText(out->stateID,sizeof(out->stateID),
+                                                   state->stringID,&out->inputTruncated);
+        out->inputReadable=sourceReadable && stateReadable;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out->inputFault=true;
+        return templateReadable;
+    }
+}
+void logRawLoadedGroundInput(const char* phase,const char* result,
+                             const RawLoadedGroundInput& input,const unsigned int hand[5],
+                             bool force=false) {
+#ifdef KENSHICOOP_HARNESS
+    unsigned int& rows=phase[0]=='L' ? rawLoadedReadbackRows : rawLoadedTraceRows;
+    if (!force && rows>=128) return;
+    ++rows;
+    char line[1536];_snprintf(line,sizeof(line)-1,
+        "[environment-native] RAW-LOADED-IDENTITY phase=%s observeOnly=1 result=%s generation=%u "
+        "inputGeneration=%u token=%u hand=%u,%u,%u,%u,%u inputHand=%u,%u,%u,%u,%u "
+        "inputRegistered=%d inputReadable=%d inputTruncated=%d inputFault=%d "
+        "source='%s' state='%s' stateType=%d base='%s' objectType=%u "
+        "savedEnvelope=0 firstTimeKnown=0 proceduralCertified=0",
+        phase,result,groundItemIdentityGeneration(),input.generation,input.token,
+        hand[0],hand[1],hand[2],hand[3],hand[4],
+        input.inputHand[0],input.inputHand[1],input.inputHand[2],input.inputHand[3],input.inputHand[4],
+        input.inputRegistered?1:0,input.inputReadable?1:0,input.inputTruncated?1:0,input.inputFault?1:0,
+        input.sourceName,input.stateID,input.stateType,input.baseSID,input.objectType);
+    line[sizeof(line)-1]=0;coop::logLine(line);
+#else
+    (void)phase;(void)result;(void)input;(void)hand;(void)force;
+#endif
+}
 void savedItemLoadScoped(Item* item,GameSaveState* state) {
     const bool environment=environmentItemHooksReady();
     if (environment) environmentSavedLoadEnter();
@@ -4519,33 +5317,728 @@ void __fastcall savedContainerLoadHook(ContainerItem* item,GameSaveState* state)
     if (environmentItemHooksReady()) environmentSavedItemLoaded(item,captured,input.firstTime);
 }
 bool readFactorySavedInput(RootObjectFactory::CreatelistItem* work,SavedGroundInput* input,
-                           bool* statePresent,bool* itemWork) {
-    *statePresent=false; *itemWork=false;
+                           bool* statePresent,bool* itemWork,int* workType) {
+    *statePresent=false; *itemWork=false; *workType=-1;
     __try {
         if (!work) return false;
+        if (work->data) *workType=(int)work->data->type;
+        *itemWork=*workType==ITEM || *workType==WEAPON ||
+            *workType==ARMOUR || *workType==CONTAINER;
         *statePresent=work->saveState!=0;
-        *itemWork=work->data && (work->data->type==ITEM || work->data->type==WEAPON ||
-            work->data->type==ARMOUR || work->data->type==CONTAINER);
         return readSavedGroundInput(work->saveState,input);
     } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
-RootObjectBase* processFactoryWithProceduralOrigin(RootObjectFactory* factory,
-        RootObjectFactory::CreatelistItem* work) {
-    proceduralFactoryWorkEnter(work);
-    RootObjectBase* result=0;
-    const u32 environmentOrigin=environmentFactoryWorkBegin(work);
+GameData* findNativeGroupState(const GameSaveState* state) {
+    const auto& states=state->states;
+    const auto it=states.find(ITEM_PLACEMENT_GROUP);
+    return it==states.end() ? 0 : it->second;
+}
+bool readNativeGroupHand(RootObjectBase* object,unsigned int words[5]) {
+    if (!object) return false;
     __try {
-        result=savedFactoryProcessOriginal(factory,work);
-        environmentFactoryProcessed(result,environmentOrigin);
+        const hand& h=object->getHandle();
+        words[0]=(unsigned int)h.type;words[1]=h.container;words[2]=h.containerSerial;
+        words[3]=h.index;words[4]=h.serial;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+#ifdef KENSHICOOP_HARNESS
+unsigned int savedGroupTraceGeneration=0,savedGroupTraceRows=0;
+unsigned int reserveSavedGroupTrace(unsigned int generation) {
+    // Observe real queued group input without enabling reconciliation or vetoes.
+    if ((!environmentItemHooksReady() && !environmentItemTraceHooksReady()) ||
+        !savedGroundLockReady) return 0;
+    SavedGroundLockGuard guard;
+    if (generation!=groundItemIdentityGeneration()) return 0;
+    if (savedGroupTraceGeneration!=generation) {
+        savedGroupTraceGeneration=generation;
+        savedGroupTraceRows=0;
     }
-    __finally { proceduralFactoryWorkLeave(); }
+    if (savedGroupTraceRows<128) return ++savedGroupTraceRows;
+    if (savedGroupTraceRows==128) {
+        ++savedGroupTraceRows;
+        char line[256];_snprintf(line,sizeof(line)-1,
+            "[environment-native] GROUP-FACTORY-TRUNCATED observeOnly=1 generation=%u cap=128 furtherOccurrencesOmitted=1",generation);
+        line[sizeof(line)-1]=0;coop::logLine(line);
+    }
+    return 0;
+}
+// All native input reads finish before process consumes work/saveState. These
+// POD snapshots are evidence only: neither absent state nor lookup success is
+// permission to adopt a group or its children. Bounds are per occurrence.
+enum GroupTraceStatus { GROUP_UNREAD, GROUP_OK, GROUP_NULL, GROUP_ABSENT, GROUP_FAULT };
+const char* groupTraceStatus(int status) {
+    switch (status) {
+    case GROUP_OK:return "ok";
+    case GROUP_NULL:return "null";
+    case GROUP_ABSENT:return "absent";
+    case GROUP_FAULT:return "fault";
+    default:return "not-read";
+    }
+}
+enum { GROUP_TRACE_CHILDREN=4, GROUP_TRACE_STATES=3 };
+struct GroupTraceData {
+    GameData* pointer;
+    int status,type;
+    bool truncated;
+    char sid[256];
+};
+struct GroupTraceState {
+    char id[256];
+    bool truncated;
+    GroupTraceData source;
+};
+struct GroupTraceChild {
+    const void* pointer;
+    int status;
+    char key[256],ref[256];
+    bool truncated,statesTruncated;
+    unsigned int stateCount,stateRows;
+    GroupTraceData source;
+    GroupTraceState states[GROUP_TRACE_STATES];
+};
+struct GroupTraceInstances {
+    int status;
+    size_t count;
+    unsigned int rows;
+    bool truncated;
+    GroupTraceChild children[GROUP_TRACE_CHILDREN];
+};
+struct GroupTraceInput {
+    const void* work;
+    GameSaveState* state;
+    GameDataContainer* source;
+    const void* home;
+    const void* container;
+    const void* callback;
+    int workStatus,stateStatus,hasStatus,getStatus,homeStatus;
+    bool hasState,firstTime;
+    unsigned int homeHand[5];
+    GroupTraceData data,nested;
+    GroupTraceInstances templateInstances,savedInstances;
+};
+void copyGroupTraceText(char text[256],const std::string& source,bool* truncated) {
+    if (source.size()>=256) *truncated=true;
+    strncpy(text,source.c_str(),255);text[255]=0;
+}
+void readGroupTraceData(GameData* data,GroupTraceData* out) {
+    out->pointer=data;out->type=-1;
+    if (!data) { out->status=GROUP_NULL;return; }
+    __try {
+        out->type=(int)data->type;
+        copyGroupTraceText(out->sid,data->stringID,&out->truncated);
+        out->status=GROUP_OK;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { out->status=GROUP_FAULT; }
+}
+void readGroupTraceSource(GameDataContainer* source,const std::string& id,GroupTraceData* out) {
+    out->type=-1;
+    if (!source) { out->status=GROUP_ABSENT;return; }
+    __try { readGroupTraceData(source->getData(id),out); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { out->status=GROUP_FAULT; }
+}
+void readGroupTraceHand(RootObjectBase* object,unsigned int words[5],int* status) {
+    if (!object) { *status=GROUP_NULL;return; }
+    __try {
+        const hand& h=object->getHandle();
+        words[0]=(unsigned int)h.type;words[1]=h.container;words[2]=h.containerSerial;
+        words[3]=h.index;words[4]=h.serial;
+        *status=GROUP_OK;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { *status=GROUP_FAULT; }
+}
+void readGroupTraceChild(const std::string& key,const GameData::ObjectInstance& instance,
+        GameDataContainer* source,GroupTraceChild* out) {
+    out->pointer=&instance;
+    __try {
+        copyGroupTraceText(out->key,key,&out->truncated);
+        copyGroupTraceText(out->ref,instance.refID,&out->truncated);
+        readGroupTraceSource(source,instance.refID,&out->source);
+        out->stateCount=instance.stateIDs.size();
+        out->statesTruncated=out->stateCount>GROUP_TRACE_STATES;
+        for (unsigned int i=0;i<out->stateCount && i<GROUP_TRACE_STATES;++i) {
+            GroupTraceState* state=&out->states[i];
+            ++out->stateRows; // Preserve partial rows if a native string faults.
+            copyGroupTraceText(state->id,instance.stateIDs[i],&state->truncated);
+            readGroupTraceSource(source,instance.stateIDs[i],&state->source);
+        }
+        out->status=GROUP_OK;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { out->status=GROUP_FAULT; }
+}
+void copyGroupTraceInstances(GameData* data,GameDataContainer* source,GroupTraceInstances* out) {
+    out->count=data->instances.size();
+    out->truncated=out->count>GROUP_TRACE_CHILDREN;
+    // Keep map iterator destruction outside the v100 SEH function.
+    for (auto it=data->instances.begin();it!=data->instances.end() &&
+            out->rows<GROUP_TRACE_CHILDREN;++it) {
+        GroupTraceChild* child=&out->children[out->rows++];
+        readGroupTraceChild(it->first,it->second,source,child);
+    }
+    out->status=GROUP_OK;
+}
+void readGroupTraceInstances(GameData* data,GameDataContainer* source,GroupTraceInstances* out) {
+    if (!data) { out->status=GROUP_NULL;return; }
+    __try { copyGroupTraceInstances(data,source,out); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { out->status=GROUP_FAULT; }
+}
+void readFactoryGroupInput(RootObjectFactory::CreatelistItem* work,GroupTraceInput* out) {
+    memset(out,0,sizeof(*out));out->work=work;
+    out->data.type=out->nested.type=-1;
+    if (!work) { out->workStatus=GROUP_NULL;return; }
+    __try {
+        out->state=work->saveState;
+        out->home=work->homeBuilding;out->container=work->container;
+        out->callback=work->callbackObject;
+        readGroupTraceHand(static_cast<RootObjectBase*>(work->homeBuilding),out->homeHand,&out->homeStatus);
+        readGroupTraceData(work->data,&out->data);
+        out->workStatus=GROUP_OK;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { out->workStatus=GROUP_FAULT;return; }
+    if (out->state) {
+        __try {
+            out->source=out->state->dataSource;
+            out->firstTime=out->state->firstTime;
+            out->stateStatus=GROUP_OK;
+        } __except (EXCEPTION_EXECUTE_HANDLER) { out->stateStatus=GROUP_FAULT; }
+        __try {
+            out->hasState=out->state->hasState(ITEM_PLACEMENT_GROUP);
+            out->hasStatus=GROUP_OK;
+        } __except (EXCEPTION_EXECUTE_HANDLER) { out->hasStatus=GROUP_FAULT; }
+        __try {
+            readGroupTraceData(findNativeGroupState(out->state),&out->nested);
+            out->getStatus=GROUP_OK;
+        } __except (EXCEPTION_EXECUTE_HANDLER) { out->getStatus=GROUP_FAULT; }
+        if (out->hasStatus==GROUP_OK && !out->hasState &&
+                out->getStatus==GROUP_OK && !out->nested.pointer)
+            out->nested.status=GROUP_ABSENT;
+    } else {
+        out->stateStatus=GROUP_NULL;
+        out->hasStatus=out->getStatus=out->nested.status=GROUP_ABSENT;
+    }
+    readGroupTraceInstances(out->data.pointer,out->source,&out->templateInstances);
+    readGroupTraceInstances(out->nested.pointer,out->source,&out->savedInstances);
+}
+void readFactoryGroupResult(RootObjectBase* result,unsigned int words[5],
+                            int* status,bool* registered) {
+    *registered=false;
+    readGroupTraceHand(result,words,status);
+    if (*status!=GROUP_OK) return;
+    __try { *registered=result->getHandle().getRootObjectBase()==result; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { *status=GROUP_FAULT; }
+}
+#endif
+bool copyNativeGroupSourceText(char text[128],const std::string& source) {
+    const size_t size=source.size();
+    if (!size || size>=128 || memchr(source.c_str(),0,size)) return false;
+    memcpy(text,source.c_str(),size);
+    text[size]=0;
+    return true;
+}
+bool nativeGroupSourceIdentityValid(const NativeEnvironmentGroupSource& source) {
+    return source.groupSID[0] && memchr(source.groupSID,0,sizeof(source.groupSID)) &&
+        source.sourceName[0] && memchr(source.sourceName,0,sizeof(source.sourceName)) &&
+        source.instanceID[0] && memchr(source.instanceID,0,sizeof(source.instanceID)) &&
+        environment::groupPlacementValid(source.placement) &&
+        (!source.placement.present || source.firstTime);
+}
+bool sameNativeGroupIdentity(const NativeEnvironmentGroupSource& a,const NativeEnvironmentGroupSource& b) {
+    return nativeGroupSourceIdentityValid(a) && nativeGroupSourceIdentityValid(b) &&
+        !strcmp(a.groupSID,b.groupSID) && !strcmp(a.sourceName,b.sourceName) &&
+        !strcmp(a.instanceID,b.instanceID) &&
+        !environment::compareGroupPlacement(a.placement,b.placement);
+}
+bool nativeGroupHandResolves(const unsigned int words[5],RootObjectBase* object) {
+    __try {
+        hand recorded(words[3],words[4],(itemType)words[0],words[1],words[2]);
+        return object && !recorded.isNull() && recorded.getRootObjectBase()==object;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+bool nativeGroupHandPositivelyAbsent(const unsigned int words[5]) {
+    __try {
+        hand recorded(words[3],words[4],(itemType)words[0],words[1],words[2]);
+        return !recorded.isNull() && recorded.getRootObjectBase()==0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+// BuildingInterior is opaque in the SDK. Observe the Building* actually passed
+// by the two native type-83 dispatch branches instead of reading its layout.
+typedef RootObjectBase* (__fastcall* NativeGroupConstructFn)(RootObjectBase*,GameData*,
+    const hand*,Building*,const Ogre::Vector3*,const Ogre::Quaternion*,void*);
+NativeGroupConstructFn nativeGroupConstructOriginal=0;
+bool nativeGroupConstructInstalled=false;
+const void* nativeGroupConstructParentCaller=0;
+const void* nativeGroupConstructWorldCaller=0;
+struct NativeGroupConstructionSpan {
+    NativeEnvironmentGroupSource* source;
+    const GameData* data;
+    RootObjectBase* object;
+    Building* parent;
+    EnvironmentGroupPlacement local,parentPlacement;
+    unsigned int parentHand[5],calls;
+    const char* rejected;
+};
+__declspec(thread) NativeGroupConstructionSpan* nativeGroupConstructionSpan=0;
+bool captureNativeGroupParent(Building* parent,unsigned int words[5],
+        EnvironmentGroupPlacement* placement) {
+    __try {
+        if (!parent || !readNativeGroupHand(parent,words) ||
+            words[0]!=(unsigned int)BUILDING || !nativeGroupHandResolves(words,parent) ||
+            parent->getDataType()!=BUILDING) return false;
+        const Ogre::Vector3 position=parent->getPosition();
+        const Ogre::Quaternion rotation=parent->getOrientation();
+        placement->present=1;
+        placement->x=position.x;placement->y=position.y;placement->z=position.z;
+        placement->rotationW=rotation.w;placement->rotationX=rotation.x;
+        placement->rotationY=rotation.y;placement->rotationZ=rotation.z;
+        unsigned int closing[5]={0};
+        return environment::groupPlacementValid(*placement) &&
+            readNativeGroupHand(parent,closing) && !memcmp(words,closing,sizeof(closing)) &&
+            nativeGroupHandResolves(words,parent);
+    } __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+void observeNativeGroupConstruction(NativeGroupConstructionSpan* span,RootObjectBase* object,
+        GameData* data,Building* parent,const Ogre::Vector3* position,
+        const Ogre::Quaternion* rotation,const void* caller) {
+    if (!span || !span->source->firstTime) return;
+    if (++span->calls!=1) { span->rejected="constructor_occurrence_ambiguous";return; }
+    if (span->rejected) return;
+    __try {
+        if ((caller!=nativeGroupConstructParentCaller && caller!=nativeGroupConstructWorldCaller) ||
+            (caller==nativeGroupConstructParentCaller)!=bool(parent) ||
+            span->source->identityGeneration!=groundItemIdentityGeneration() ||
+            data!=span->data || !position || !rotation ||
+            position->x!=span->local.x || position->y!=span->local.y || position->z!=span->local.z ||
+            rotation->w!=span->local.rotationW || rotation->x!=span->local.rotationX ||
+            rotation->y!=span->local.rotationY || rotation->z!=span->local.rotationZ) {
+            span->rejected="constructor_input_mismatch";return;
+        }
+        span->object=object;span->parent=parent;
+        if (parent && !captureNativeGroupParent(parent,span->parentHand,&span->parentPlacement)) {
+            span->rejected="constructor_parent_unregistered";return;
+        }
+        EnvironmentGroupPlacement world={0};
+        if (!environment::composeGroupPlacement(span->local,
+                parent?&span->parentPlacement:0,world)) {
+            span->rejected="constructor_placement_invalid";return;
+        }
+        span->source->placement=world;
+        if (parent) {
+            const unsigned int* home=span->source->homeHand;
+            if ((home[0]|home[1]|home[2]|home[3]|home[4]) &&
+                    memcmp(home,span->parentHand,sizeof(span->parentHand))) {
+                span->rejected="constructor_home_mismatch";return;
+            }
+            memcpy(span->source->homeHand,span->parentHand,sizeof(span->parentHand));
+        }
+    } __except(EXCEPTION_EXECUTE_HANDLER) { span->rejected="constructor_input_fault"; }
+}
+RootObjectBase* __fastcall nativeGroupConstructHook(RootObjectBase* object,GameData* data,
+        const hand* handle,Building* parent,const Ogre::Vector3* position,
+        const Ogre::Quaternion* rotation,void* finalArgument) {
+    NativeGroupConstructionSpan* span=nativeGroupConstructionSpan;
+    observeNativeGroupConstruction(span,object,data,parent,position,rotation,_ReturnAddress());
+    // Never catch, retry or veto native construction. All work input was copied
+    // before this call; the original producer and return value remain intact.
+    RootObjectBase* result=nativeGroupConstructOriginal(object,data,handle,parent,
+        position,rotation,finalArgument);
+    if (span && span->source->firstTime && !span->rejected) {
+        unsigned int closingHand[5]={0};EnvironmentGroupPlacement closing={0};
+        if (result!=span->object || span->source->identityGeneration!=groundItemIdentityGeneration())
+            span->rejected="constructor_lifetime_changed";
+        else if (parent && (!nativeGroupHandResolves(span->parentHand,parent) ||
+                !captureNativeGroupParent(parent,closingHand,&closing) ||
+                memcmp(closingHand,span->parentHand,sizeof(closingHand)) ||
+                memcmp(&closing,&span->parentPlacement,sizeof(closing))))
+            span->rejected="constructor_parent_changed";
+    }
     return result;
 }
+intptr_t nativeGroupConstructorAddress(intptr_t process) {
+    // Steam 1.0.65: reviewed .pdata factory body 580CE0..5825EA, group
+    // constructor 552A60..552DD8. Resolve relative calls, not header RVAs.
+    const unsigned char selector[]={0x83,0xfb,0x53,0x0f,0x85,0xbc,0x01,0,0,
+        0x49,0x8b,0x04,0x24,0x48,0x85,0xc0,0x0f,0x84,0xcb,0,0,0,
+        0x83,0x78,0x40,0x05,0x0f,0x85,0xc1,0,0,0,0x48,0x8b,0xb8,0x90,0,0,0};
+    const unsigned char parentArgs[]={0x49,0x8d,0x44,0x24,0x30,0x49,0x8d,0x4c,0x24,0x20,
+        0x48,0x89,0x74,0x24,0x30,0x48,0x89,0x44,0x24,0x28,0x48,0x89,0x4c,0x24,0x20,
+        0x4c,0x8b,0xcf,0x4c,0x8d,0x45,0xf0,0x49,0x8b,0x54,0x24,0x18,0x49,0x8b,0xcb,0xe8};
+    const unsigned char worldArgs[]={0x45,0x33,0xc9,0x4c,0x8d,0x45,0xf0,
+        0x49,0x8b,0x54,0x24,0x18,0x49,0x8b,0xcb,0xe8};
+    const unsigned char entry[]={0x40,0x55,0x56,0x57,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57,
+        0x48,0x8b,0xec,0x48,0x81,0xec,0x80,0,0,0};
+    const unsigned char parentReads[]={0x48,0x8b,0x06,0x48,0x8d,0x55,0xa0,0x48,0x8b,0xce,0xff,0x50,0x40,
+        0x4c,0x8b,0x1e,0x48,0x8d,0x55,0xd0,0x48,0x8b,0xce,0x41,0xff,0x93,0xc0,0,0,0};
+    __try {
+        const unsigned char* p=reinterpret_cast<const unsigned char*>(process);
+        if (!p || memcmp(p+0x681,selector,sizeof(selector)) ||
+            memcmp(p+0x6f8,parentArgs,sizeof(parentArgs)) ||
+            memcmp(p+0x794,parentArgs,25) ||
+            memcmp(p+0x7ad,worldArgs,sizeof(worldArgs))) return 0;
+        const unsigned char* parentThunk=p+0x725+*reinterpret_cast<const int*>(p+0x721);
+        const unsigned char* worldThunk=p+0x7c1+*reinterpret_cast<const int*>(p+0x7bd);
+        if (parentThunk!=worldThunk || *parentThunk!=0xe9) return 0;
+        const unsigned char* target=parentThunk+5+*reinterpret_cast<const int*>(parentThunk+1);
+        if (memcmp(target,entry,sizeof(entry)) ||
+            memcmp(target+0x2a4,parentReads,sizeof(parentReads))) return 0;
+        nativeGroupConstructParentCaller=p+0x725;
+        nativeGroupConstructWorldCaller=p+0x7c1;
+        return reinterpret_cast<intptr_t>(target);
+    } __except(EXCEPTION_EXECUTE_HANDLER) { return 0; }
+}
+const char* snapshotNativeGroupSource(RootObjectFactory::CreatelistItem* work,
+        unsigned int generation,NativeEnvironmentGroupSource* out,NativeGroupConstructionSpan* construction) {
+    memset(out,0,sizeof(*out));
+    out->identityGeneration=generation;
+    // This invocation owns its immutable typed arguments across nested/deferred
+    // native work. Never read the consumed queue entry or current group pose.
+    __try {
+        if (!work || !work->data || work->data->type!=ITEM_PLACEMENT_GROUP)
+            return "input_not_typed_group";
+        construction->data=work->data;
+        if (!copyNativeGroupSourceText(out->groupSID,work->data->stringID))
+            return "input_group_sid_invalid";
+        GameSaveState* state=work->saveState;
+        if (!state || !state->dataSource || !state->baseData)
+            return "input_envelope_missing";
+        if (state->baseData->type!=ITEM_PLACEMENT_GROUP ||
+            state->baseData->stringID!=work->data->stringID ||
+            (state->instance && state->instance->refID!=work->data->stringID))
+            return "input_envelope_group_mismatch";
+        if (!copyNativeGroupSourceText(out->sourceName,state->dataSource->name) ||
+            !copyNativeGroupSourceText(out->instanceID,state->instanceID))
+            return "input_source_tuple_invalid";
+        out->firstTime=state->firstTime;
+        if (out->firstTime) {
+            out->placement.present=1;
+            out->placement.x=work->position.x;
+            out->placement.y=work->position.y;
+            out->placement.z=work->position.z;
+            out->placement.rotationW=work->rotation.w;
+            out->placement.rotationX=work->rotation.x;
+            out->placement.rotationY=work->rotation.y;
+            out->placement.rotationZ=work->rotation.z;
+            if (!environment::groupPlacementValid(out->placement))
+                return "input_template_placement_invalid";
+            // Raw job arguments are only constructor-match evidence. They are
+            // not admitted as identity until the actual parent input is observed.
+            construction->local=out->placement;
+            if (!nativeGroupConstructInstalled) return "constructor_hook_unavailable";
+        }
+        if (work->homeBuilding) {
+            RootObjectBase* home=static_cast<RootObjectBase*>(work->homeBuilding);
+            if (!readNativeGroupHand(home,out->homeHand) ||
+                !nativeGroupHandResolves(out->homeHand,home)) return "input_home_unregistered";
+        }
+        out->complete=true;
+        return 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { out->complete=false;return "input_read_fault"; }
+}
+bool nativeGroupSourceMatches(RootObjectBase* object,const NativeEnvironmentGroupSource& source) {
+    __try {
+        // Resolve the stored full native hand BEFORE touching the captured address.
+        // A pointer supplied by a caller is never converted to a native object.
+        if (!nativeGroupSourceIdentityValid(source) ||
+            source.groupHand[0]!=(unsigned int)ITEM_PLACEMENT_GROUP ||
+            !nativeGroupHandResolves(source.groupHand,object)) return false;
+        unsigned int current[5]={0};
+        if (!readNativeGroupHand(object,current) || memcmp(current,source.groupHand,sizeof(current)) ||
+            object->getDataType()!=ITEM_PLACEMENT_GROUP) return false;
+        GameData* data=object->getGameData();
+        return data && data->type==ITEM_PLACEMENT_GROUP &&
+            data->stringID.size()==strlen(source.groupSID) &&
+            !memcmp(data->stringID.c_str(),source.groupSID,data->stringID.size());
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+bool readNativeGroupResult(RootObjectBase* result,unsigned int words[5]) {
+    if (!readNativeGroupHand(result,words) || words[0]!=(unsigned int)ITEM_PLACEMENT_GROUP ||
+        !nativeGroupHandResolves(words,result))
+        return false;
+    __try {
+        GameData* data=result->getGameData();
+        return result->getDataType()==ITEM_PLACEMENT_GROUP &&
+            data && data->type==ITEM_PLACEMENT_GROUP;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+void reapNativeGroupSources() {
+    for (unsigned int i=0;i<nativeGroupSourceCount;++i) {
+        NativeEnvironmentGroupRecord& row=nativeGroupSources[i];
+        if (!row.object || !nativeGroupHandPositivelyAbsent(row.source.groupHand) ||
+            !retireNativeGroupRecovery(i)) continue;
+        memset(&row,0,sizeof(row));
+        publishNativeGroupSourceChange();
+    }
+    while (nativeGroupSourceCount && !nativeGroupSources[nativeGroupSourceCount-1].object)
+        --nativeGroupSourceCount;
+}
+void logNativeGroupSourceIssue(const NativeEnvironmentGroupSource& source,const char* reason,
+        const unsigned int conflict[5]) {
+    // Called only at a factory occurrence under savedGroundLock, never from a
+    // capture retry. This budget is independent of the initial factory trace.
+    static unsigned int generation=0,rows=0;
+    if (generation!=source.identityGeneration) { generation=source.identityGeneration;rows=0; }
+    if (rows>=64) return;
+    ++rows;
+    const EnvironmentGroupPlacement& p=source.placement;
+    const unsigned int empty[5]={0};
+    const unsigned int* other=conflict?conflict:empty;
+    char line[1536];_snprintf(line,sizeof(line)-1,
+        "[environment-native] GROUP-SOURCE-INCOMPLETE observeOnly=1 reason=%s generation=%u event=%u cap=64 groupHand=%u,%u,%u,%u,%u conflictHand=%u,%u,%u,%u,%u firstTime=%d source='%.127s' instance='%.127s' groupSID='%.127s' placement=%u position=%.9g,%.9g,%.9g rotation=%.9g,%.9g,%.9g,%.9g admission=unchanged ack=0",
+        reason?reason:"producer_incomplete",source.identityGeneration,rows,
+        source.groupHand[0],source.groupHand[1],source.groupHand[2],source.groupHand[3],source.groupHand[4],
+        other[0],other[1],other[2],other[3],other[4],source.firstTime?1:0,
+        source.sourceName,source.instanceID,source.groupSID,p.present,
+        p.x,p.y,p.z,p.rotationW,p.rotationX,p.rotationY,p.rotationZ);
+    line[sizeof(line)-1]=0;
+    try { logLine(line); } catch (...) {} // Diagnostics cannot alter provenance.
+}
+void rememberNativeGroupSource(RootObjectFactory* factory,RootObjectBase* result,
+        NativeEnvironmentGroupSource& source,const char* incompleteReason) {
+    if (!result || !savedGroundLockReady) return;
+    const bool groupResult=readNativeGroupResult(result,source.groupHand);
+    if (!incompleteReason && !nativeGroupEpochArmed) incompleteReason="epoch_unarmed";
+    if (!incompleteReason && !groupResult) incompleteReason="result_not_registered_group";
+    if (!incompleteReason && !nativeGroupSourceMatches(result,source))
+        incompleteReason="result_source_mismatch";
+    source.complete=source.complete && !incompleteReason;
+    bool producerComplete=source.complete;
+    if (groupResult) { try { installNativeGroupSavedIdentityObservers(result); } catch (...) {} }
+    SavedGroundLockGuard guard;
+    if (source.identityGeneration!=groundItemIdentityGeneration()) return;
+    reapNativeGroupSources();
+    bool seenPointer=false,ambiguous=false;
+    unsigned int collisionHand[5]={0};
+    for (unsigned int i=0;i<nativeGroupSourceCount;++i) {
+        NativeEnvironmentGroupRecord& previous=nativeGroupSources[i];
+        if (!previous.object) continue;
+        const bool samePointer=previous.object==result;
+        const bool sameHand=groupResult &&
+            !memcmp(previous.source.groupHand,source.groupHand,sizeof(source.groupHand));
+        const bool sameRawIdentity=source.sourceName[0] && source.instanceID[0] && source.groupSID[0] &&
+            !strcmp(previous.source.sourceName,source.sourceName) &&
+            !strcmp(previous.source.instanceID,source.instanceID) &&
+            !strcmp(previous.source.groupSID,source.groupSID);
+        // Only validated exact typed placements disambiguate a reused template
+        // tuple. Invalid placement evidence must not escape a raw collision.
+        const bool sameIdentity=sameRawIdentity &&
+            (!environment::groupPlacementValid(previous.source.placement) ||
+             !environment::groupPlacementValid(source.placement) ||
+             !environment::compareGroupPlacement(previous.source.placement,source.placement));
+        if (!samePointer && !sameHand && !sameIdentity) continue;
+        // A still-registered duplicate is ambiguous for this generation.
+        previous.source.complete=false;
+        if (samePointer || sameHand || (sameIdentity &&
+            (source.placement.present || previous.source.placement.present))) {
+            previous.producerComplete=false;
+            producerComplete=false;
+        }
+        if (!ambiguous) {
+            incompleteReason=samePointer?"duplicate_pointer":sameHand?"duplicate_full_hand":
+                "duplicate_full_identity";
+            memcpy(collisionHand,previous.source.groupHand,sizeof(collisionHand));
+        }
+        publishNativeGroupSourceChange();
+        ambiguous=true;
+        seenPointer=seenPointer || samePointer;
+    }
+    source.complete=source.complete && !ambiguous;
+    if (!source.complete) logNativeGroupSourceIssue(source,incompleteReason,collisionHand);
+    if (seenPointer || !groupResult || nativeGroupSourceOverflow) return;
+    unsigned int slot=0;
+    while (slot<nativeGroupSourceCount && nativeGroupSources[slot].object) ++slot;
+    if (slot>=coop::ENVIRONMENT_ITEMS_MAX) {
+        logNativeGroupSourceIssue(source,"source_table_overflow",0);
+        nativeGroupSourceOverflow=true; // All lookups fail until generation reset.
+        publishNativeGroupSourceChange();
+        return;
+    }
+    if (slot==nativeGroupSourceCount) ++nativeGroupSourceCount;
+    NativeEnvironmentGroupRecord& stored=nativeGroupSources[slot];
+    stored.object=result;
+    stored.factory=factory;
+    stored.source=source;
+    stored.producerComplete=producerComplete;
+    publishNativeGroupSourceChange();
+}
+#ifdef KENSHICOOP_HARNESS
+void logGroupTraceInstances(const char* kind,const GroupTraceInstances& instances,
+        unsigned int generation,unsigned int row) {
+    char line[2048];
+    _snprintf(line,sizeof(line)-1,
+        "[environment-native] GROUP-FACTORY-INSTANCES phase=INPUT observeOnly=1 generation=%u row=%u kind=%s "
+        "status=%s count=%Iu rows=%u childCap=%u truncated=%d stateCap=%u",
+        generation,row,kind,groupTraceStatus(instances.status),instances.count,instances.rows,
+        GROUP_TRACE_CHILDREN,instances.truncated?1:0,GROUP_TRACE_STATES);
+    line[sizeof(line)-1]=0;coop::logLine(line);
+    for (unsigned int i=0;i<instances.rows;++i) {
+        const GroupTraceChild& child=instances.children[i];
+        _snprintf(line,sizeof(line)-1,
+            "[environment-native] GROUP-FACTORY-CHILD phase=INPUT observeOnly=1 generation=%u row=%u kind=%s child=%u "
+            "instance=%p status=%s key='%.255s' ref='%.255s' textTruncated=%d stateCount=%u stateRows=%u statesTruncated=%d "
+            "sourceLookup=%s sourceData=%p sourceSID='%.255s' sourceType=%d sourceTextTruncated=%d",
+            generation,row,kind,i,child.pointer,groupTraceStatus(child.status),child.key,child.ref,
+            child.truncated?1:0,child.stateCount,child.stateRows,child.statesTruncated?1:0,
+            groupTraceStatus(child.source.status),child.source.pointer,child.source.sid,
+            child.source.type,child.source.truncated?1:0);
+        line[sizeof(line)-1]=0;coop::logLine(line);
+        for (unsigned int j=0;j<child.stateRows;++j) {
+            const GroupTraceState& state=child.states[j];
+            _snprintf(line,sizeof(line)-1,
+                "[environment-native] GROUP-FACTORY-CHILD-STATE phase=INPUT observeOnly=1 generation=%u row=%u kind=%s child=%u state=%u "
+                "id='%.255s' textTruncated=%d sourceLookup=%s sourceData=%p sourceSID='%.255s' sourceType=%d sourceTextTruncated=%d",
+                generation,row,kind,i,j,state.id,state.truncated?1:0,groupTraceStatus(state.source.status),
+                state.source.pointer,state.source.sid,state.source.type,state.source.truncated?1:0);
+            line[sizeof(line)-1]=0;coop::logLine(line);
+        }
+    }
+}
+void logFactoryGroupBoundary(const char* phase,int workType,RootObjectBase* result,
+        bool statePresent,bool captured,const SavedGroundInput& input,
+        const GroupTraceInput& native,unsigned int generation,unsigned int row) {
+    unsigned int words[5]={0,0,0,0,0};int resultStatus=GROUP_UNREAD;bool registered=false;
+    if (result || phase[0]=='R') readFactoryGroupResult(result,words,&resultStatus,&registered);
+    const bool textTruncated=native.data.truncated || input.instanceID.size()>255 ||
+        input.sourceName.size()>255 || input.instanceRef.size()>255 || input.baseSID.size()>255;
+    char line[4096];_snprintf(line,sizeof(line)-1,
+        "[environment-native] GROUP-FACTORY phase=%s observeOnly=1 generation=%u currentGeneration=%u inputGeneration=%u row=%u cap=128 "
+        "work=%p type=%d sid='%.255s' sidCaptured=%d result=%p group=%p groupHand=%u,%u,%u,%u,%u handRead=%d groupRegistered=%d resultStatus=%s "
+        "statePresent=%d captured=%d captureMeaning=plugin-envelope firstTime=%d instance='%.255s' source='%.255s' ref='%.255s' base='%.255s' textTruncated=%d "
+        "snapshot=input-before-original sidStatus=%s nativeWorkStatus=%s nativeState=%p nativeStateStatus=%s nativeFirstTime=%d dataSource=%p "
+        "hasGroupStateStatus=%s hasGroupState=%d getGroupStateStatus=%s nestedStatus=%s nested=%p nestedSID='%.255s' nestedType=%d nestedTextTruncated=%d "
+        "homeBuilding=%p homeHand=%u,%u,%u,%u,%u homeHandStatus=%s container=%p callback=%p originScope=not-observed",
+        phase,generation,groundItemIdentityGeneration(),input.generation,row,native.work,workType,
+        native.data.sid,native.data.status==GROUP_OK?1:0,result,result,
+        words[0],words[1],words[2],words[3],words[4],resultStatus==GROUP_OK?1:0,registered?1:0,groupTraceStatus(resultStatus),
+        statePresent?1:0,captured?1:0,input.firstTime?1:0,input.instanceID.c_str(),input.sourceName.c_str(),
+        input.instanceRef.c_str(),input.baseSID.c_str(),textTruncated?1:0,
+        groupTraceStatus(native.data.status),groupTraceStatus(native.workStatus),native.state,groupTraceStatus(native.stateStatus),native.firstTime?1:0,native.source,
+        groupTraceStatus(native.hasStatus),native.hasState?1:0,groupTraceStatus(native.getStatus),
+        groupTraceStatus(native.nested.status),native.nested.pointer,native.nested.sid,native.nested.type,native.nested.truncated?1:0,
+        native.home,native.homeHand[0],native.homeHand[1],native.homeHand[2],native.homeHand[3],native.homeHand[4],
+        groupTraceStatus(native.homeStatus),native.container,native.callback);
+    line[sizeof(line)-1]=0;coop::logLine(line);
+}
+#endif
+void publishFactoryGroupSource(RootObjectFactory* factory,RootObjectBase* result,
+        NativeGroupConstructionSpan& construction) {
+    NativeEnvironmentGroupSource& source=*construction.source;
+    // Use only the pre-call source and constructor occurrence: native process
+    // has consumed work/saveState. Finish enrollment before its scopes unwind.
+    if (!construction.rejected && source.firstTime &&
+            (construction.calls!=1 || construction.object!=result))
+        construction.rejected="constructor_occurrence_missing";
+#ifdef KENSHICOOP_HARNESS
+    char lifecycleValue[4]={0};
+    const bool lifecycleTrace=GetEnvironmentVariableA("KENSHICOOP_ENV_LIFECYCLE_DIAG",
+        lifecycleValue,sizeof(lifecycleValue))==1 && lifecycleValue[0]=='1';
+    const u64 groupRevisionBefore=lifecycleTrace?nativeEnvironmentGroupSourceRevision():0;
+    const u64 originBefore=lifecycleTrace?environmentOriginRevision():0;
+#endif
+    rememberNativeGroupSource(factory,result,source,construction.rejected);
+#ifdef KENSHICOOP_HARNESS
+    if (lifecycleTrace) {
+        const u64 groupRevisionAfter=nativeEnvironmentGroupSourceRevision();
+        const u64 originAfter=environmentOriginRevision();
+        if (groupRevisionBefore!=groupRevisionAfter) {
+            char line[1024];_snprintf(line,sizeof(line)-1,
+                "[environment-native] GROUP-SOURCE-PUBLISHED observeOnly=1 identityGeneration=%u source='%.127s' instance='%.127s' sid='%.127s' firstTime=%d complete=%d groupRevisionBefore=%I64u groupRevisionAfter=%I64u originBefore=%I64u originAfter=%I64u originInvalidated=%d localWitness=1 hand=%u,%u,%u,%u,%u",
+                source.identityGeneration,source.sourceName,source.instanceID,source.groupSID,
+                source.firstTime?1:0,source.complete?1:0,groupRevisionBefore,groupRevisionAfter,
+                originBefore,originAfter,originBefore!=originAfter?1:0,
+                source.groupHand[0],source.groupHand[1],source.groupHand[2],source.groupHand[3],source.groupHand[4]);
+            line[sizeof(line)-1]=0;coop::logLine(line);
+        }
+    }
+#endif
+}
+RootObjectBase* processFactoryWithProceduralOrigin(RootObjectFactory* factory,
+        RootObjectFactory::CreatelistItem* work,NativeGroupConstructionSpan* construction=0) {
+    proceduralFactoryWorkEnter(work);
+    RootObjectBase* result=0;
+    const bool environmentScope=environmentItemHooksReady();
+    const u32 environmentOrigin=environmentFactoryWorkBegin(work);
+    NativeGroupConstructionSpan* previous=nativeGroupConstructionSpan;
+    nativeGroupConstructionSpan=construction;
+    __try {
+#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
+        result=observeNativeNestFactoryProcess(factory,work,savedFactoryProcessOriginal);
+#else
+        result=savedFactoryProcessOriginal(factory,work);
+#endif
+        environmentFactoryProcessed(result,environmentOrigin);
+        if (construction && construction->source) publishFactoryGroupSource(factory,result,*construction);
+    }
+    __finally {
+        nativeGroupConstructionSpan=previous;
+        if (environmentScope) environmentFactoryWorkEnd();
+        proceduralFactoryWorkLeave();
+    }
+    return result;
+}
+#ifdef KENSHICOOP_HARNESS
+__declspec(noinline) RootObjectBase* traceFactoryGroupProcess(RootObjectFactory* factory,
+        RootObjectFactory::CreatelistItem* work,int workType,bool statePresent,
+        bool captured,const SavedGroundInput& input,unsigned int generation,unsigned int row,
+        NativeGroupConstructionSpan* construction) {
+    // Keep the bounded nested-state snapshot off every non-traced factory frame.
+    GroupTraceInput groupInput;
+    readFactoryGroupInput(work,&groupInput);
+    logFactoryGroupBoundary("INPUT",workType,0,statePresent,captured,input,groupInput,generation,row);
+    logGroupTraceInstances("template",groupInput.templateInstances,generation,row);
+    logGroupTraceInstances("saved",groupInput.savedInstances,generation,row);
+    RootObjectBase* result=processFactoryWithProceduralOrigin(factory,work,construction);
+    logFactoryGroupBoundary("RESULT",workType,result,statePresent,captured,input,groupInput,generation,row);
+    return result;
+}
+#endif
+void logNativeGroupPlacement(const NativeGroupConstructionSpan& construction) {
+#ifdef KENSHICOOP_HARNESS
+    const NativeEnvironmentGroupSource& source=*construction.source;
+    if (!source.firstTime) return;
+    static unsigned int generation=0,rows=0;
+    SavedGroundLockGuard guard;
+    if (source.identityGeneration!=groundItemIdentityGeneration()) return;
+    if (generation!=source.identityGeneration) { generation=source.identityGeneration;rows=0; }
+    if (rows>512) return;
+    if (++rows==513) {
+        coop::logLine("[environment-native] GROUP-PLACEMENT-TRUNCATED observeOnly=1 cap=512 furtherOccurrencesOmitted=1");
+        return;
+    }
+    const EnvironmentGroupPlacement& l=construction.local;
+    const EnvironmentGroupPlacement& p=construction.parentPlacement;
+    const EnvironmentGroupPlacement& w=source.placement;
+    const unsigned int* h=construction.parentHand;
+    char line[2048];_snprintf(line,sizeof(line)-1,
+        "[environment-native] GROUP-PLACEMENT observeOnly=1 generation=%u event=%u cap=512 firstTime=1 source='%s' instance='%s' groupSID='%s' constructorCalls=%u binding=%s complete=%d parentPresent=%d parentHand=%u,%u,%u,%u,%u localPosition=%.9g,%.9g,%.9g localRotation=%.9g,%.9g,%.9g,%.9g parentPosition=%.9g,%.9g,%.9g parentRotation=%.9g,%.9g,%.9g,%.9g position=%.9g,%.9g,%.9g rotation=%.9g,%.9g,%.9g,%.9g admission=unchanged ack=0",
+        generation,rows,source.sourceName,source.instanceID,source.groupSID,construction.calls,
+        construction.rejected?construction.rejected:"exact-native-constructor",source.complete?1:0,
+        construction.parent?1:0,h[0],h[1],h[2],h[3],h[4],
+        l.x,l.y,l.z,l.rotationW,l.rotationX,l.rotationY,l.rotationZ,
+        p.x,p.y,p.z,p.rotationW,p.rotationX,p.rotationY,p.rotationZ,
+        w.x,w.y,w.z,w.rotationW,w.rotationX,w.rotationY,w.rotationZ);
+    line[sizeof(line)-1]=0;coop::logLine(line);
+#endif
+}
 RootObjectBase* __fastcall savedFactoryProcessHook(RootObjectFactory* factory,RootObjectFactory::CreatelistItem* work) {
-    SavedGroundInput input; bool statePresent=false,itemWork=false;
-    bool captured=readFactorySavedInput(work,&input,&statePresent,&itemWork);
+    SavedGroundInput input; bool statePresent=false,itemWork=false;int workType=-1;
+    const unsigned int sourceGeneration=groundItemIdentityGeneration();
+    const bool captured=readFactorySavedInput(work,&input,&statePresent,&itemWork,&workType);
+    const bool groupWork=workType==ITEM_PLACEMENT_GROUP;
+    if (groupWork && nativeGroupObservationReady()) {
+        NativeEnvironmentGroupSource source;
+        NativeGroupConstructionSpan construction={0};construction.source=&source;
+        construction.rejected=snapshotNativeGroupSource(work,sourceGeneration,&source,&construction);
+#ifdef KENSHICOOP_HARNESS
+        const unsigned int traceRow=reserveSavedGroupTrace(sourceGeneration);
+        RootObjectBase* result=traceRow ?
+            traceFactoryGroupProcess(factory,work,workType,statePresent,captured,
+                input,sourceGeneration,traceRow,&construction) :
+            processFactoryWithProceduralOrigin(factory,work,&construction);
+#else
+        RootObjectBase* result=processFactoryWithProceduralOrigin(factory,work,&construction);
+#endif
+        logNativeGroupPlacement(construction);
+        return result;
+    }
     // Observe the exact consumed queue occurrence, preserving native call count and return.
     RootObjectBase* result=processFactoryWithProceduralOrigin(factory,work);
+    // A known group is never an Item, even if an Item-shaped read would succeed.
+    if (groupWork) return result;
     RootObject* object=reinterpret_cast<RootObject*>(result);
     bool registered=savedGroundRegistered(object);
     if (itemWork || registered) {
@@ -4606,6 +6099,2562 @@ bool readGroundItemPhysicalIdentity(const unsigned int hand[5],GroundItemIdentit
 }
 } // namespace
 
+namespace {
+struct NativeGroupCapsule {
+    GameDataContainer source;
+    std::auto_ptr<GameSaveState> save; // Destroy envelope before its owned source.
+    EnvironmentGroupPlacement placement; // Immutable producer binding, not the saved/current pose.
+    NativeEnvironmentGroupChildState child;
+    unsigned int loadedHand[5];
+    Item* loadedObject;
+    bool hasChild,activationIssued,loadAttempted;
+    NativeGroupCapsule():loadedObject(0),hasChild(false),activationIssued(false),loadAttempted(false) {
+        memset(&child,0,sizeof(child));memset(loadedHand,0,sizeof(loadedHand));
+        memset(&placement,0,sizeof(placement));
+    }
+};
+struct NativeGroupLoadSpan {
+    NativeGroupLoadSpan* previous;
+    GameDataContainer* source;
+    GameData* raw;
+    Item* child;
+    unsigned int callbacks,completed,hand[5];
+    unsigned int* outHand;
+    Item** outChild;
+};
+__declspec(thread) NativeGroupLoadSpan* nativeGroupLoadSpan=0;
+void observeNativeGroupLoadBegin(Item* item,GameDataContainer* source,GameData* raw) {
+    NativeGroupLoadSpan* span=nativeGroupLoadSpan;
+    if (!span || source!=span->source) return;
+    ++span->callbacks;
+    if (raw==span->raw && !span->child) {
+        span->child=item;
+        *span->outChild=item;
+        if (item && readObjectHand(item,span->hand) && resolveObjectByHand(span->hand)==item)
+            memcpy(span->outHand,span->hand,sizeof(span->hand));
+    }
+}
+void observeNativeGroupLoadEnd(Item* item) {
+    NativeGroupLoadSpan* span=nativeGroupLoadSpan;
+    if (!span || item!=span->child) return;
+    ++span->completed;
+    if (!readObjectHand(item,span->hand) || resolveObjectByHand(span->hand)!=item)
+        memset(span->hand,0,sizeof(span->hand));
+    memcpy(span->outHand,span->hand,sizeof(span->hand));
+}
+void invokeNativeGroupLoad(RootObjectBase* group,GameSaveState* save,NativeGroupLoadSpan* span) {
+    nativeGroupLoadSpan=span;
+    __try { group->loadFromSerialise(save); }
+    __finally { nativeGroupLoadSpan=span->previous; }
+}
+struct NativeGroupRecovery {
+    NativeGroupCapsule* original;
+    NativeGroupCapsule* desired;
+    NativeGroupCapsule* prior;
+    NativeGroupCapsule* live; // Exact envelope used by the last successful native load.
+    GameWorld* world;
+    RootObjectBase* group;
+    RootObject* retiring; // Opaque identity only after destroy; never dereference it.
+    NativeEnvironmentGroupSource source;
+    NativeEnvironmentGroupChildState wanted;
+    unsigned int expected[5],retiringHand[5];
+    float respawnTime;
+    bool failed,pending,retirementPending,wantedPresent,authoritative,emptyHandoffLoaded;
+#ifdef KENSHICOOP_HARNESS
+    // Recent operation receipt, not the rollback base in original (which may
+    // revert to prior). Copy before that capsule can be deleted on success.
+    NativeEnvironmentGroupChildState emptyCompleteChild;
+    float emptyCompleteOriginalRespawn;
+    bool emptyComplete;
+#endif
+};
+NativeGroupRecovery nativeGroupRecovery[coop::ENVIRONMENT_ITEMS_MAX]={0};
+struct NativeBorrowedEnvelope {
+    NativeGroupCapsule* capsule;
+    RootObjectBase* group;
+    RootObject* child;
+    unsigned int groupHand[5],childHand[5];
+    bool uncertainChild;
+};
+// An attempted native load may retain pointers even when our readback fails.
+// Reap only after both exact registered objects have gone away.
+NativeBorrowedEnvelope nativeBorrowed[coop::ENVIRONMENT_ITEMS_MAX]={0};
+unsigned int nativeBorrowedCount=0;
+bool nativeBorrowedOverflow=false;
+bool reapNativeBorrowed() {
+    unsigned int write=0;
+    for (unsigned int i=0;i<nativeBorrowedCount;++i) {
+        NativeBorrowedEnvelope& row=nativeBorrowed[i];
+        if (!row.uncertainChild && !nativeGroupHandResolves(row.groupHand,row.group) &&
+            (!row.child || resolveObjectByHand(row.childHand)!=row.child)) {
+            delete row.capsule;
+            continue;
+        }
+        if (write!=i) nativeBorrowed[write]=row;
+        ++write;
+    }
+    nativeBorrowedCount=write;
+    return write<coop::ENVIRONMENT_ITEMS_MAX;
+}
+bool retainNativeBorrowed(NativeGroupCapsule*& capsule,RootObjectBase* group,
+        const NativeEnvironmentGroupSource& source) {
+    if (!capsule) return true;
+    if (!capsule->loadAttempted) { delete capsule;capsule=0;return true; }
+    if (!reapNativeBorrowed()) {
+        if (!nativeBorrowedOverflow) {
+            nativeBorrowedOverflow=true;publishNativeGroupSourceChange();
+        }
+        return false;
+    }
+    NativeBorrowedEnvelope& row=nativeBorrowed[nativeBorrowedCount++];
+    memset(&row,0,sizeof(row));
+    row.capsule=capsule;row.group=group;
+    memcpy(row.groupHand,source.groupHand,20);
+    memcpy(row.childHand,capsule->loadedHand,20);
+    row.child=capsule->loadedObject;
+    row.uncertainChild=capsule->hasChild &&
+        (!row.child || (!row.childHand[3] && !row.childHand[4]));
+    capsule=0;
+    return true;
+}
+bool retireNativeGroupRecovery(unsigned int index) {
+    NativeGroupRecovery& recovery=nativeGroupRecovery[index];
+    if (!retainNativeBorrowed(recovery.desired,recovery.group,recovery.source) ||
+        !retainNativeBorrowed(recovery.live,recovery.group,recovery.source)) return false;
+    delete recovery.original;
+    delete recovery.prior;
+    memset(&recovery,0,sizeof(recovery));
+    return true;
+}
+bool nativeBorrowedCapacityForLoad() {
+    if (nativeBorrowedOverflow || !reapNativeBorrowed()) return false;
+    unsigned int reserved=2; // The requested load and its replaced live envelope.
+    for (unsigned int i=0;i<coop::ENVIRONMENT_ITEMS_MAX;++i) {
+        const NativeGroupRecovery& recovery=nativeGroupRecovery[i];
+        if (recovery.live && recovery.live->loadAttempted) ++reserved;
+        if (recovery.desired && recovery.desired->loadAttempted) ++reserved;
+        if (reserved>=coop::ENVIRONMENT_ITEMS_MAX) return false;
+    }
+    return nativeBorrowedCount+reserved<coop::ENVIRONMENT_ITEMS_MAX;
+}
+void clearNativeGroupRecovery() {
+    for (unsigned int i=0;i<coop::ENVIRONMENT_ITEMS_MAX;++i) {
+        NativeGroupRecovery& recovery=nativeGroupRecovery[i];
+        const bool desiredHeld=retainNativeBorrowed(recovery.desired,recovery.group,recovery.source);
+        const bool liveHeld=retainNativeBorrowed(recovery.live,recovery.group,recovery.source);
+        delete recovery.original;
+        delete recovery.prior;
+        recovery.original=recovery.prior=0;
+        if (desiredHeld && liveHeld) memset(&recovery,0,sizeof(recovery));
+    }
+    reapNativeBorrowed();
+}
+bool sameNativeSource(const NativeEnvironmentGroupSource& a,const NativeEnvironmentGroupSource& b) {
+    return a.complete && b.complete && a.identityGeneration==b.identityGeneration &&
+        a.firstTime==b.firstTime && !memcmp(a.groupHand,b.groupHand,20) &&
+        !memcmp(a.homeHand,b.homeHand,20) && sameNativeGroupIdentity(a,b);
+}
+RootObjectBase* observedNativeGroup(const NativeEnvironmentGroupSource& source,unsigned int* index) {
+    if (!source.complete || !nativeGroupSourceIdentityValid(source) || !savedGroundLockReady) return 0;
+    SavedGroundLockGuard guard;
+    // Batch capture, registration and saved-alias entry reap stale sources.
+    // A point lookup must validate its own full hand below, not sweep all
+    // groups again for every member of the same complete capture.
+    if (nativeGroupSourceOverflow || nativeBorrowedOverflow ||
+        source.identityGeneration!=groundItemIdentityGeneration()) return 0;
+    for (unsigned int i=0;i<nativeGroupSourceCount;++i) {
+        NativeEnvironmentGroupRecord& record=nativeGroupSources[i];
+        if (memcmp(record.source.groupHand,source.groupHand,20)) continue;
+        if (!sameNativeSource(record.source,source)) return 0;
+        if (!nativeGroupSourceMatches(record.object,record.source)) {
+            record.source.complete=false;
+            record.producerComplete=false;
+            publishNativeGroupSourceChange();
+            return 0;
+        }
+        if (index) *index=i;
+        return record.object;
+    }
+    return 0; // Resolving a caller's unobserved hand never adopts a source.
+}
+bool sameGroupRecipe(const InvItemEntry& a,const InvItemEntry& b) {
+    return a.itemType==(unsigned int)ITEM && b.itemType==(unsigned int)ITEM &&
+        !strcmp(a.stringID,b.stringID) && !strcmp(a.manufacturer,b.manufacturer) &&
+        !strcmp(a.material,b.material) && a.level==b.level;
+}
+bool nativeGroupLinkAbsent(const unsigned int h[5]) {
+    // Native NULL_ITEM is absent even when setNull left residual payload words.
+    // Only the adapter's all-zero sentinel is additionally empty; typed owners stay real.
+    if (h[0]==(unsigned int)NULL_ITEM) {
+        hand empty(h[3],h[4],(itemType)h[0],h[1],h[2]);
+        return empty.isNull();
+    }
+    return !(h[0]|h[1]|h[2]|h[3]|h[4]);
+}
+bool sameNativeGroupLink(const unsigned int a[5],const unsigned int b[5]) {
+    return !memcmp(a,b,20) || (nativeGroupLinkAbsent(a) && nativeGroupLinkAbsent(b));
+}
+bool sameGroupChild(const NativeEnvironmentGroupChildState& a,const NativeEnvironmentGroupChildState& b) {
+    EnvironmentItemObject x=a.state,y=b.state;
+    // Anchors/id are not local authority. Full genuine owner handles are.
+    memset(&x.parent,0,sizeof(x.parent));memset(&y.parent,0,sizeof(y.parent));
+    memset(&x.properOwner,0,sizeof(x.properOwner));memset(&y.properOwner,0,sizeof(y.properOwner));
+    memset(&x.persistentOwner,0,sizeof(x.persistentOwner));memset(&y.persistentOwner,0,sizeof(y.persistentOwner));
+    return sameNativeGroupLink(a.parent,b.parent) && sameNativeGroupLink(a.owner,b.owner) &&
+        sameNativeGroupLink(a.persistent,b.persistent) && environment::sameNative(x,y);
+}
+bool nativePlayerOwnedObject(GameWorld* world,RootObject* object) {
+    if (!object) return false;
+    __try {
+        if (object->owner && object->owner->isPlayer) return true;
+        if (object->getDataType()==BUILDING)
+            return static_cast<Building*>(object)->isThePlayer();
+        if (object->getDataType()==CHARACTER)
+            return isPlayerSquad(world,static_cast<Character*>(object));
+    } __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
+    return false;
+}
+bool nativePlayerOwnedLink(GameWorld* world,const hand& link) {
+    const unsigned int words[5]={(unsigned int)link.type,link.container,
+        link.containerSerial,link.index,link.serial};
+    if (!words[3] && !words[4]) return false;
+    RootObject* object=resolveObjectByHand(words);
+    unsigned int current[5]={0};
+    return object && readObjectHand(object,current) && !memcmp(current,words,20) &&
+        nativePlayerOwnedObject(world,object);
+}
+bool nativePlayerOwnedChild(GameWorld* world,Item* item) {
+    if (nativePlayerOwnedObject(world,static_cast<RootObject*>(item))) return true;
+    __try {
+        return nativePlayerOwnedLink(world,item->properOwner) ||
+            nativePlayerOwnedLink(world,item->_whosInventoryWeAreIn) ||
+            nativePlayerOwnedLink(world,item->isInsideBuilding);
+    } __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+#ifdef KENSHICOOP_HARNESS
+// Bounded rejection receipts for capture and the exact after-respawn admission.
+// Copy reader-owned values only; formatting must not probe native objects.
+struct NativeGroupReadTrace {
+    NativeEnvironmentGroupSource source;
+    const char* stage;
+    const char* rejected;
+    unsigned int censusHand[5],memberHand[5],room[5],savedRoom[5];
+    unsigned int exception;
+    bool cppException;
+};
+__declspec(thread) NativeGroupReadTrace* nativeGroupReadTrace=0;
+void nativeGroupReadStage(const char* stage) {
+    if (nativeGroupReadTrace) nativeGroupReadTrace->stage=stage;
+}
+GameData* nativeGroupReadRejected() {
+    if (nativeGroupReadTrace && !nativeGroupReadTrace->rejected)
+        nativeGroupReadTrace->rejected=nativeGroupReadTrace->stage;
+    return 0;
+}
+void nativeGroupReadSource(const NativeEnvironmentGroupSource& source) {
+    if (!nativeGroupReadTrace) return;
+    nativeGroupReadTrace->source=source;
+    memset(nativeGroupReadTrace->censusHand,0,20);
+    memset(nativeGroupReadTrace->memberHand,0,20);
+    memset(nativeGroupReadTrace->room,0,20);
+    memset(nativeGroupReadTrace->savedRoom,0,20);
+}
+void nativeGroupReadHand(const unsigned int words[5],bool member) {
+    if (nativeGroupReadTrace)
+        memcpy(member?nativeGroupReadTrace->memberHand:nativeGroupReadTrace->censusHand,words,20);
+}
+void nativeGroupReadRooms(const unsigned int room[5],const unsigned int saved[5]) {
+    if (!nativeGroupReadTrace) return;
+    memcpy(nativeGroupReadTrace->room,room,20);
+    memcpy(nativeGroupReadTrace->savedRoom,saved,20);
+}
+struct NativeGroupReadTraceScope {
+    NativeGroupReadTrace trace;
+    NativeGroupReadTrace* previous;
+    bool complete;
+    const NativeEnvironmentGroupSource* admissionSource;
+    const unsigned int* expected;
+    NativeGroupReadTraceScope(const NativeEnvironmentGroupSource* admission=0,const unsigned int* hand=0)
+        :previous(nativeGroupReadTrace),complete(false),admissionSource(admission),expected(hand) {
+        memset(&trace,0,sizeof(trace));trace.stage="capture.begin";
+        nativeGroupReadTrace=&trace;
+    }
+    ~NativeGroupReadTraceScope() {
+        nativeGroupReadTrace=previous;
+        if (complete) return;
+        if (admissionSource) {
+            // Queued retirements are not rejections. Do not restrict diagnostics
+            // to one saved source: the first rejected slot can differ by world.
+            if (!trace.rejected && !trace.exception && !trace.cppException) return;
+            static volatile LONG admissionRows=0; // Process cap; reconnect never resets it.
+            const LONG ticket=InterlockedCompareExchange(&admissionRows,0,0);
+            if (ticket>=32 || InterlockedCompareExchange(&admissionRows,ticket+1,ticket)!=ticket) return;
+            const NativeEnvironmentGroupSource& s=*admissionSource;
+            const unsigned int empty[5]={0};
+            const unsigned int* h=expected?expected:empty;
+            const unsigned int* member=trace.memberHand;
+            char line[1536];_snprintf(line,sizeof(line)-1,
+                "[environment-native] GROUP-ADMISSION-FAIL observeOnly=1 stage=%s firstRejected=%s exception=%08x cppException=%d event=%ld cap=32 generation=%u groupHand=%u,%u,%u,%u,%u expected=%u,%u,%u,%u,%u member=%u,%u,%u,%u,%u source='%.127s' instance='%.127s' groupSID='%.127s' admission=unchanged ack=0",
+                trace.stage,trace.rejected?trace.rejected:"none",trace.exception,trace.cppException?1:0,ticket+1,s.identityGeneration,
+                s.groupHand[0],s.groupHand[1],s.groupHand[2],s.groupHand[3],s.groupHand[4],
+                h[0],h[1],h[2],h[3],h[4],member[0],member[1],member[2],member[3],member[4],
+                s.sourceName,s.instanceID,s.groupSID);
+            line[sizeof(line)-1]=0;
+            try { logLine(line); } catch (...) {}
+            return;
+        }
+        static volatile LONG observations=0; // Process cap; never reset at reconnect.
+        const LONG ticket=InterlockedCompareExchange(&observations,0,0);
+        if (ticket>=128 || InterlockedCompareExchange(&observations,ticket+1,ticket)!=ticket) return;
+        const NativeEnvironmentGroupSource& s=trace.source;
+        const unsigned int* c=trace.censusHand;
+        const unsigned int* m=trace.memberHand;
+        const unsigned int* r=trace.room;
+        const unsigned int* v=trace.savedRoom;
+        char line[1536];_snprintf(line,sizeof(line),
+            "[environment-native] GROUP-READ-FAIL event=%ld cap=128 observeOnly=1 stage=%s exception=%08x sourceComplete=%d generation=%u groupHand=%u,%u,%u,%u,%u homeHand=%u,%u,%u,%u,%u firstTime=%d source='%.127s' instance='%.127s' groupSID='%.127s' censusHand=%u,%u,%u,%u,%u memberHand=%u,%u,%u,%u,%u room=%u,%u,%u,%u,%u savedRoom=%u,%u,%u,%u,%u admission=unchanged ack=0",
+            ticket+1,trace.rejected?trace.rejected:trace.stage,trace.exception,s.complete?1:0,s.identityGeneration,
+            s.groupHand[0],s.groupHand[1],s.groupHand[2],s.groupHand[3],s.groupHand[4],
+            s.homeHand[0],s.homeHand[1],s.homeHand[2],s.homeHand[3],s.homeHand[4],
+            s.firstTime?1:0,s.sourceName,s.instanceID,s.groupSID,
+            c[0],c[1],c[2],c[3],c[4],m[0],m[1],m[2],m[3],m[4],
+            r[0],r[1],r[2],r[3],r[4],v[0],v[1],v[2],v[3],v[4]);
+        line[sizeof(line)-1]=0;
+        try { logLine(line); } catch (...) {} // Diagnostics cannot alter admission.
+    }
+};
+#define NG_READ_TEST(stage,expression) (nativeGroupReadStage(stage),(expression))
+#define NG_READ_NULL() nativeGroupReadRejected()
+#define NG_READ_FAIL() (nativeGroupReadRejected(),false)
+#define NG_READ_SOURCE(source) nativeGroupReadSource(source)
+#define NG_READ_HAND(words,member) nativeGroupReadHand(words,member)
+#define NG_READ_ROOMS(room,saved) nativeGroupReadRooms(room,saved)
+#else
+#define NG_READ_TEST(stage,expression) (expression)
+#define NG_READ_NULL() static_cast<GameData*>(0)
+#define NG_READ_FAIL() false
+#define NG_READ_SOURCE(source) ((void)0)
+#define NG_READ_HAND(words,member) ((void)0)
+#define NG_READ_ROOMS(room,saved) ((void)0)
+#endif
+bool readNativeGroupRoom(RootObjectBase* group,unsigned int room[5]) {
+    memset(room,0,20);
+    __try {
+        // The registered type-83 factory result is RTTI-proven BuildingItemGroup,
+        // a RootObject subtype. Never cast an arbitrary Item::itemGroup pointer.
+        unsigned int current[5]={0};
+        if (NG_READ_TEST("room.group_missing",!group) ||
+            NG_READ_TEST("room.group_type",group->getDataType()!=ITEM_PLACEMENT_GROUP) ||
+            NG_READ_TEST("room.group_hand_read",!readNativeGroupHand(group,current)) ||
+            NG_READ_TEST("room.group_hand_type",current[0]!=(unsigned int)ITEM_PLACEMENT_GROUP) ||
+            NG_READ_TEST("room.group_hand_resolution",!nativeGroupHandResolves(current,group))) return NG_READ_FAIL();
+        RootObject* root=static_cast<RootObject*>(group);
+        const hand& inside=root->isInsideBuilding;
+        const hand& indoors=NG_READ_TEST("room.isIndoors",root->isIndoors());
+        if (NG_READ_TEST("room.nullness_disagreement",inside.isNull()!=indoors.isNull())) return NG_READ_FAIL();
+        if (inside.isNull()) return true;
+        const unsigned int a[5]={(unsigned int)inside.type,inside.container,inside.containerSerial,inside.index,inside.serial};
+        const unsigned int b[5]={(unsigned int)indoors.type,indoors.container,indoors.containerSerial,indoors.index,indoors.serial};
+        RootObject* home=resolveObjectByHand(a);unsigned int checked[5]={0};
+        if (NG_READ_TEST("room.handle_disagreement",memcmp(a,b,20)) ||
+            NG_READ_TEST("room.home_hand_type",a[0]!=(unsigned int)BUILDING) ||
+            NG_READ_TEST("room.home_missing",!home) ||
+            NG_READ_TEST("room.home_type",home->getDataType()!=BUILDING) ||
+            NG_READ_TEST("room.home_hand_read",!readObjectHand(home,checked)) ||
+            NG_READ_TEST("room.home_hand_changed",memcmp(checked,a,20))) return NG_READ_FAIL();
+        memcpy(room,a,20);return true;
+    } __except(EXCEPTION_EXECUTE_HANDLER) {
+#ifdef KENSHICOOP_HARNESS
+        if (nativeGroupReadTrace) nativeGroupReadTrace->exception=GetExceptionCode();
+#endif
+        memset(room,0,20);return NG_READ_FAIL();
+    }
+}
+bool nativePlayerOwnedGroup(GameWorld* world,RootObjectBase* group,
+        const NativeEnvironmentGroupSource& source,bool* complete=0) {
+    if (complete) *complete=false;
+    __try {
+        unsigned int restored[5]={0};
+        if (!world || !readNativeGroupRoom(group,restored) ||
+            world->getIsInKillList(static_cast<RootObject*>(group))) return true;
+        bool owned=group->owner && group->owner->isPlayer;
+        const unsigned int* homes[2]={source.homeHand,restored};
+        for (unsigned int i=0;i<2;++i) {
+            const unsigned int* homeHand=homes[i];
+            if (!homeHand[3] && !homeHand[4]) continue;
+            RootObject* home=resolveObjectByHand(homeHand);unsigned int current[5]={0};
+            if (!home || homeHand[0]!=(unsigned int)BUILDING || home->getDataType()!=BUILDING ||
+                !readObjectHand(home,current) || memcmp(current,homeHand,20) ||
+                world->getIsInKillList(home)) return true;
+            if ((home->owner && home->owner->isPlayer) || static_cast<Building*>(home)->isThePlayer()) owned=true;
+        }
+        if (complete) *complete=true;
+        return owned;
+    } __except(EXCEPTION_EXECUTE_HANDLER) { return true; } // Unreadable never permits mutation.
+}
+bool readNativeItemGroup(Item* item,const void** out) {
+    *out=0;
+    __try { *out=item->itemGroup;return true; }
+    __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+bool nativeGroupSavedMembership(GameWorld* world,RootObjectBase* group,
+        const NativeEnvironmentGroupSaveWitness& saved,
+        NativeEnvironmentGroupChildState* child,bool* present,
+        const GroundItemRow* censusRows=0,unsigned int censusCount=0) {
+    // ZoneMapContent::items is a coverage registry, not the group's member list.
+    // Only the exact live Item seen by this lexical native save proves membership.
+    *present=false;memset(child,0,sizeof(*child));
+    if (NG_READ_TEST("membership.save_witness_incomplete",!saved.complete) ||
+        NG_READ_TEST("membership.multiple_saved_children",saved.memberCount>1)) return false;
+    if (saved.memberCount) {
+        NG_READ_HAND(saved.hand,true);
+        RootObject* object=NG_READ_TEST("membership.resolve_saved_hand",resolveObjectByHand(saved.hand));
+        if (NG_READ_TEST("membership.saved_leaf_missing",!saved.leaf) ||
+            NG_READ_TEST("membership.saved_object_missing",!object) ||
+            NG_READ_TEST("membership.saved_object_changed",object!=saved.item) ||
+            NG_READ_TEST("membership.saved_object_not_item",!object->typeIsAnItem()) ||
+            NG_READ_TEST("membership.saved_child_type",object->getDataType()!=ITEM) ||
+            NG_READ_TEST("membership.saved_child_excluded",environmentItemExcluded(saved.hand))) return false;
+        Item* item=static_cast<Item*>(object);
+        const void* memberGroup=0;
+        if (NG_READ_TEST("membership.saved_group_unreadable",!readNativeItemGroup(item,&memberGroup)) ||
+            NG_READ_TEST("membership.saved_group_changed",memberGroup!=static_cast<const void*>(group)) ||
+            NG_READ_TEST("membership.saved_child_inventory",item->isInInventory) ||
+            NG_READ_TEST("membership.saved_child_equipped",item->isEquipped) ||
+            NG_READ_TEST("membership.saved_before_hand_changed",memcmp(saved.before.hand,saved.hand,20)) ||
+            NG_READ_TEST("membership.saved_after_hand_changed",memcmp(saved.after.hand,saved.hand,20)) ||
+            NG_READ_TEST("membership.saved_state_changed",!sameGroupChild(saved.before,saved.after)) ||
+            NG_READ_TEST("membership.saved_child_state",!readEnvironmentGroupChildState(item,child)) ||
+            NG_READ_TEST("membership.saved_child_hand_changed",memcmp(child->hand,saved.hand,20)) ||
+            NG_READ_TEST("membership.saved_child_state_changed",!sameGroupChild(*child,saved.after))) return false;
+    } else if (NG_READ_TEST("membership.empty_witness_item",saved.item!=0) ||
+        NG_READ_TEST("membership.empty_witness_leaf",saved.leaf!=0)) return false;
+    // A supplied census is valid only during one read-only full capture.
+    // Retain its completeness/contradiction fences, never treat omission as absence.
+    static GroundItemRow rows[coop::ENVIRONMENT_ITEMS_MAX];
+    GroundItemCensusStatus census={};
+    const unsigned int n=censusRows ? censusCount :
+        NG_READ_TEST("membership.capture_census",
+            captureLoadedEnvironmentItemCandidates(world,rows,coop::ENVIRONMENT_ITEMS_MAX,&census));
+    if (NG_READ_TEST("membership.census_capacity",n>=coop::ENVIRONMENT_ITEMS_MAX) ||
+        (!censusRows && (NG_READ_TEST("membership.census_incomplete",!census.complete) ||
+            NG_READ_TEST("membership.census_overflow",census.overflow) ||
+            NG_READ_TEST("membership.census_unresolved",census.unresolved) ||
+            NG_READ_TEST("membership.census_fault",census.fault) ||
+            NG_READ_TEST("membership.census_unavailable",census.unavailable)))) return false;
+    const GroundItemRow* observed=censusRows?censusRows:rows;
+    unsigned int count=0;
+    for (unsigned int i=0;i<n;++i) {
+        NG_READ_HAND(observed[i].hand,false);
+        RootObject* object=NG_READ_TEST("membership.resolve_census_hand",resolveObjectByHand(observed[i].hand));
+        if (NG_READ_TEST("membership.census_object_missing",!object) ||
+            NG_READ_TEST("membership.census_object_not_item",!object->typeIsAnItem())) return false;
+        Item* item=static_cast<Item*>(object);
+        const void* memberGroup=0;
+        if (NG_READ_TEST("membership.item_group_unreadable",!readNativeItemGroup(item,&memberGroup))) return false;
+        if (memberGroup!=static_cast<const void*>(group)) continue;
+        NG_READ_HAND(observed[i].hand,true);
+        if (NG_READ_TEST("membership.multiple_census_children",++count>1) ||
+            NG_READ_TEST("membership.census_child_not_serialised",saved.memberCount!=1) ||
+            NG_READ_TEST("membership.census_child_changed",memcmp(observed[i].hand,saved.hand,20))) return false;
+    }
+    *present=saved.memberCount==1;
+    return true;
+}
+// Validate every owned serialized reference against the genuine world template
+// registry. No template/reference cached by a loaded Item may point into a capsule.
+bool nativeCapsuleReferences(GameWorld* world,NativeGroupCapsule& capsule) {
+    const auto& all=capsule.source._getAllData();
+    if (NG_READ_TEST("references.no_records",all.empty()) ||
+        NG_READ_TEST("references.record_cap",all.size()>128)) return false;
+    for (auto it=all.begin();it!=all.end();++it) {
+        GameData* data=it->second;
+        if (NG_READ_TEST("references.record_missing",!data) ||
+            NG_READ_TEST("references.record_not_owned",data->getSourceContainer()!=&capsule.source) ||
+            NG_READ_TEST("references.global_id_collision",recordBySid(world,data->stringID.c_str())) ||
+            NG_READ_TEST("references.instance_cap",data->instances.size()>1) ||
+            NG_READ_TEST("references.list_count_cap",data->objectReferences.size()>64)) {
+            coop::logLine("[environment-native] GROUP-CAPSULE failed=owned_record_or_global_id_collision ack=0");return false;
+        }
+        for (auto instance=data->instances.begin();instance!=data->instances.end();++instance) {
+            if (NG_READ_TEST("references.instance_state_cap",instance->second.stateIDs.size()>16)) return false;
+            GameData* referenced=capsule.source.getData(instance->second.refID);
+            // Saved leaves belong to this capsule; immutable templates remain
+            // exclusively in the world's normal data container.
+            if (!referenced) referenced=recordBySid(world,instance->second.refID.c_str());
+            if (NG_READ_TEST("references.instance_ref_missing",!referenced) ||
+                (NG_READ_TEST("references.instance_ref_not_owned",referenced->getSourceContainer()!=&capsule.source) &&
+                NG_READ_TEST("references.instance_ref_not_global",recordBySid(world,referenced->stringID.c_str())!=referenced))) {
+                char line[256];_snprintf(line,sizeof(line),
+                    "[environment-native] GROUP-CAPSULE failed=instance_reference local=%d global=%d ref='%s' ack=0",
+                    referenced?1:0,recordBySid(world,instance->second.refID.c_str())?1:0,instance->second.refID.c_str());
+                logLine(line);return false;
+            }
+            for (unsigned int i=0;i<instance->second.stateIDs.size();++i) {
+                GameData* state=capsule.source.getData(instance->second.stateIDs[i]);
+                if (NG_READ_TEST("references.instance_state_missing",!state) ||
+                    NG_READ_TEST("references.instance_state_not_owned",state->getSourceContainer()!=&capsule.source)) return false;
+            }
+        }
+        for (auto list=data->objectReferences.begin();list!=data->objectReferences.end();++list) {
+            if (NG_READ_TEST("references.list_entry_cap",list->second.size()>64)) return false;
+            for (size_t i=0;i<list->second.size();++i) {
+                GameDataReference& reference=list->second[i];
+                GameData* resolved=NG_READ_TEST("references.resolve_global",reference.getPtr(&world->gamedata));
+                if (NG_READ_TEST("references.global_missing",!resolved) ||
+                    NG_READ_TEST("references.global_sid_mismatch",resolved->stringID!=reference.sid) ||
+                    NG_READ_TEST("references.global_pointer_mismatch",recordBySid(world,reference.sid.c_str())!=resolved)) {
+                    coop::logLine("[environment-native] GROUP-CAPSULE failed=reference_resolution ack=0");
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+GameData* nativeCapsuleGroup(NativeGroupCapsule& capsule) {
+    if (NG_READ_TEST("capsule.save_missing",!capsule.save.get()) ||
+        NG_READ_TEST("capsule.data_source_not_owned",capsule.save->dataSource!=&capsule.source)) return NG_READ_NULL();
+    GameData* state=NG_READ_TEST("capsule.find_group_state",findNativeGroupState(capsule.save.get()));
+    return NG_READ_TEST("capsule.group_state_missing",state) &&
+        NG_READ_TEST("capsule.group_state_type",state->type==ITEM_PLACEMENT_GROUP) &&
+        NG_READ_TEST("capsule.group_state_not_owned",state->getSourceContainer()==&capsule.source) ? state : NG_READ_NULL();
+}
+bool nativeCapsuleClockAndPose(NativeGroupCapsule& capsule,NativeEnvironmentGroupRead* out) {
+    GameData* state=nativeCapsuleGroup(capsule);
+    if (NG_READ_TEST("clock.group_state_missing",!state) ||
+        NG_READ_TEST("clock.instance_missing",!capsule.save->instance)) return false;
+    const auto deadline=state->fdata.find("respawn time");
+    if (NG_READ_TEST("clock.deadline_missing",deadline==state->fdata.end()) ||
+        NG_READ_TEST("clock.deadline_nonfinite",!_finite(deadline->second))) return false;
+    const Ogre::Vector3& p=capsule.save->instance->pos;
+    const Ogre::Quaternion& q=capsule.save->instance->rot;
+    if (NG_READ_TEST("pose.x_nonfinite",!_finite(p.x)) ||
+        NG_READ_TEST("pose.y_nonfinite",!_finite(p.y)) ||
+        NG_READ_TEST("pose.z_nonfinite",!_finite(p.z)) ||
+        NG_READ_TEST("pose.rotation_w_nonfinite",!_finite(q.w)) ||
+        NG_READ_TEST("pose.rotation_x_nonfinite",!_finite(q.x)) ||
+        NG_READ_TEST("pose.rotation_y_nonfinite",!_finite(q.y)) ||
+        NG_READ_TEST("pose.rotation_z_nonfinite",!_finite(q.z))) return false;
+    if (out) {
+        out->x=p.x;out->y=p.y;out->z=p.z;
+        out->rotationW=q.w;out->rotationX=q.x;out->rotationY=q.y;out->rotationZ=q.z;
+        out->respawnTime=deadline->second;
+    }
+    return true;
+}
+bool setNativeCapsuleDeadline(NativeGroupCapsule& capsule,float deadline) {
+    if (!_finite(deadline)) return false;
+    GameData* state=nativeCapsuleGroup(capsule);
+    if (!state) return false;
+    const auto it=state->fdata.find("respawn time");
+    if (it==state->fdata.end() || !_finite(it->second)) return false;
+    it->second=deadline;
+    return true;
+}
+GameData* nativeCapsuleChild(NativeGroupCapsule& capsule) {
+    GameData* state=nativeCapsuleGroup(capsule);
+    if (NG_READ_TEST("child.group_state_missing",!state) ||
+        NG_READ_TEST("child.instance_count",state->instances.size()!=1)) return NG_READ_NULL();
+    GameData* raw=NG_READ_TEST("child.resolve_leaf",capsule.source.getData(state->instances.begin()->second.refID));
+    return NG_READ_TEST("child.leaf_missing",raw) &&
+        NG_READ_TEST("child.leaf_type",raw->type==ITEM) &&
+        NG_READ_TEST("child.leaf_not_owned",raw->getSourceContainer()==&capsule.source) ? raw : NG_READ_NULL();
+}
+void logNativeGroupClock(const char* phase,GameWorld* world,NativeGroupCapsule& capsule) {
+#ifdef KENSHICOOP_HARNESS
+    static unsigned int generation=0,samples=0;
+    const unsigned int current=groundItemIdentityGeneration();
+    if (generation!=current) { generation=current;samples=0; }
+    if (samples>=64) return;
+    ++samples;
+    GameData* state=nativeCapsuleGroup(capsule);
+    if (!state) return;
+    const auto respawn=state->fdata.find("respawn time");
+    double hours=-1;float hourLength=-1;
+    const bool clock=readGameClock(world,&hours,&hourLength);
+    const int editor=world && world->player ? (world->player->levelEditor?1:0) : -1;
+    char line[384];_snprintf(line,sizeof(line),
+        "[environment-native] GROUP-CLOCK phase=%s child=%d field=%d respawn=%.9g clock=%d hours=%.9g hourLength=%.9g editor=%d source='%.127s' ack=0",
+        phase,capsule.hasChild?1:0,respawn!=state->fdata.end()?1:0,
+        respawn!=state->fdata.end()?respawn->second:0.0f,clock?1:0,hours,hourLength,editor,
+        capsule.save->instanceID.c_str());
+    line[sizeof(line)-1]=0;logLine(line);
+#else
+    (void)phase;(void)world;(void)capsule;
+#endif
+}
+bool nativeCapsuleEnvelopeOwned(NativeGroupCapsule& capsule,const NativeEnvironmentGroupSource& source) {
+    if (NG_READ_TEST("envelope.source_identity_invalid",!nativeGroupSourceIdentityValid(source)) ||
+        NG_READ_TEST("envelope.placement_invalid",!environment::groupPlacementValid(capsule.placement)) ||
+        NG_READ_TEST("envelope.placement_mismatch",environment::compareGroupPlacement(capsule.placement,source.placement)) ||
+        NG_READ_TEST("envelope.instance_missing",!capsule.save->instance) ||
+        NG_READ_TEST("envelope.instance_id_empty",capsule.save->instanceID.empty()) ||
+        NG_READ_TEST("envelope.state_cap",capsule.save->states.size()>16)) return false;
+    for (auto state=capsule.save->states.begin();state!=capsule.save->states.end();++state)
+        if (NG_READ_TEST("envelope.state_missing",!state->second) ||
+            NG_READ_TEST("envelope.state_not_owned",state->second->getSourceContainer()!=&capsule.source) ||
+            NG_READ_TEST("envelope.state_pointer_mismatch",capsule.source.getData(state->second->stringID)!=state->second)) return false;
+    const auto& all=capsule.source._getAllData();
+    for (auto it=all.begin();it!=all.end();++it) {
+        GameData* data=it->second;
+        if (!data || data->type!=INSTANCE_COLLECTION || data->instances.size()!=1) continue;
+        const auto instance=data->instances.begin();
+        if (&instance->second==capsule.save->instance)
+            return NG_READ_TEST("envelope.instance_id_mismatch",instance->first==capsule.save->instanceID) &&
+                NG_READ_TEST("envelope.instance_ref_mismatch",instance->second.refID==source.groupSID);
+    }
+    return NG_READ_TEST("envelope.instance_not_in_owned_collection",false);
+}
+#ifdef KENSHICOOP_HARNESS
+void nativeCapsuleTraceText(char out[257],const std::string& text) {
+    static const char hex[]="0123456789abcdef";
+    const size_t n=text.size()<128?text.size():128;
+    for (size_t i=0;i<n;++i) {
+        const unsigned char c=(unsigned char)text[i];
+        out[i*2]=hex[c>>4];out[i*2+1]=hex[c&15];
+    }
+    out[n*2]=0;
+}
+#endif
+bool validateNativeCapsule(GameWorld* world,const NativeEnvironmentGroupSource& source,
+        NativeGroupCapsule& capsule,bool present) {
+    capsule.source.clearAllReferencePtrs(); // Re-resolve copied native leaves, never trust borrowed caches.
+    GameData* group=nativeCapsuleGroup(capsule);
+    if (NG_READ_TEST("validate.group_state_missing",!group) ||
+        NG_READ_TEST("validate.serialized_membership_count",group->instances.size()!=(present?1u:0u)) ||
+        NG_READ_TEST("validate.source_name_mismatch",capsule.source.name!=source.sourceName) ||
+        NG_READ_TEST("validate.base_missing",!capsule.save->baseData) ||
+        NG_READ_TEST("validate.base_mismatch",capsule.save->baseData!=recordBySid(world,source.groupSID))) {
+#ifdef KENSHICOOP_HARNESS
+        static volatile LONG observationCount=0; // Process cap: no reset on reconnect or identity changes.
+        const LONG ticket=InterlockedCompareExchange(&observationCount,0,0);
+        if (group && !present && group->instances.size()==1 && ticket<8 &&
+            InterlockedCompareExchange(&observationCount,ticket+1,ticket)==ticket) {
+            const unsigned int observation=(unsigned int)ticket+1;
+            const auto instance=group->instances.begin();
+            GameData* base=recordBySid(world,source.groupSID);
+            GameData* leaf=capsule.source.getData(instance->second.refID);
+            char detail[1024];_snprintf(detail,sizeof(detail),
+                "[environment-native] GROUP-CAPSULE-DIAG savedKey='%.127s' savedRef='%.127s' stateIDs=%u leafOwned=%d baseInstances=%u savedInstanceMatches=%d ack=0",
+                instance->first.c_str(),instance->second.refID.c_str(),
+                (unsigned)instance->second.stateIDs.size(),
+                leaf && leaf->getSourceContainer()==&capsule.source?1:0,
+                base?(unsigned)base->instances.size():0,
+                capsule.save->instance==&instance->second?1:0);
+            detail[sizeof(detail)-1]=0;logLine(detail);
+            _snprintf(detail,sizeof(detail),
+                "[environment-native] GROUP-CAPSULE-SOURCE event=%u observeOnly=1 gen=%u groupHand=%u.%u.%u.%u.%u homeHand=%u.%u.%u.%u.%u firstTime=%d groupSID='%.127s' source='%.127s' instance='%.127s' ack=0",
+                observation,source.identityGeneration,
+                source.groupHand[0],source.groupHand[1],source.groupHand[2],source.groupHand[3],source.groupHand[4],
+                source.homeHand[0],source.homeHand[1],source.homeHand[2],source.homeHand[3],source.homeHand[4],
+                source.firstTime?1:0,source.groupSID,source.sourceName,source.instanceID);
+            detail[sizeof(detail)-1]=0;logLine(detail);
+            char keyHex[257],valueHex[257],typed[1024];
+            nativeCapsuleTraceText(keyHex,capsule.source.name);
+            _snprintf(typed,sizeof(typed),
+                "[environment-native] GROUP-CAPSULE-CONTAINER event=%u nameHex=%s nameLen=%I64u savedFirstTime=%d eventCap=8 rowCap=16 textByteCap=128 ack=0",
+                observation,keyHex,(unsigned long long)capsule.source.name.size(),capsule.save->firstTime?1:0);
+            typed[sizeof(typed)-1]=0;logLine(typed);
+            nativeCapsuleTraceText(keyHex,group->stringID);
+            nativeCapsuleTraceText(valueHex,capsule.save->instanceID);
+            _snprintf(typed,sizeof(typed),
+                "[environment-native] GROUP-CAPSULE-OUTER event=%u stateSIDhex=%s stateSIDlen=%I64u savedInstanceHex=%s savedInstanceLen=%I64u groupOwned=%d dataSourceOwned=%d leafInstanceCreated=%d leafInstanceModified=%d itemHandProof=unavailable ack=0",
+                observation,keyHex,(unsigned long long)group->stringID.size(),
+                valueHex,(unsigned long long)capsule.save->instanceID.size(),
+                group->sourceContainer==&capsule.source?1:0,capsule.save->dataSource==&capsule.source?1:0,
+                (int)instance->second.created,(int)instance->second.modified);
+            typed[sizeof(typed)-1]=0;logLine(typed);
+            if (leaf && leaf->sourceContainer==&capsule.source) {
+                nativeCapsuleTraceText(keyHex,leaf->stringID);
+                nativeCapsuleTraceText(valueHex,instance->second.refID);
+                _snprintf(typed,sizeof(typed),
+                    "[environment-native] GROUP-CAPSULE-LEAF event=%u sidHex=%s sidLen=%I64u refHex=%s refLen=%I64u type=%d refMatchesSID=%d sdata=%u idata=%u fdata=%u bdata=%u instances=%u refLists=%u rowCap=16 textByteCap=128 itemHandProof=unavailable ack=0",
+                    observation,keyHex,(unsigned long long)leaf->stringID.size(),
+                    valueHex,(unsigned long long)instance->second.refID.size(),(int)leaf->type,
+                    instance->second.refID==leaf->stringID?1:0,(unsigned)leaf->sdata.size(),
+                    (unsigned)leaf->idata.size(),(unsigned)leaf->fdata.size(),(unsigned)leaf->bdata.size(),
+                    (unsigned)leaf->instances.size(),(unsigned)leaf->objectReferences.size());
+                typed[sizeof(typed)-1]=0;logLine(typed);
+                unsigned int rows=0;
+                for (auto field=leaf->sdata.begin();field!=leaf->sdata.end() && rows<16;++field) {
+                    nativeCapsuleTraceText(keyHex,field->first);nativeCapsuleTraceText(valueHex,field->second);
+                    _snprintf(typed,sizeof(typed),
+                        "[environment-native] GROUP-CAPSULE-FIELD event=%u map=sdata row=%u keyHex=%s keyLen=%I64u valueHex=%s valueLen=%I64u baseRecipe=%d ack=0",
+                        observation,++rows,keyHex,(unsigned long long)field->first.size(),
+                        valueHex,(unsigned long long)field->second.size(),field->first=="base data sid"?1:0);
+                    typed[sizeof(typed)-1]=0;logLine(typed);
+                }
+                rows=0;
+                for (auto field=leaf->idata.begin();field!=leaf->idata.end() && rows<16;++field) {
+                    nativeCapsuleTraceText(keyHex,field->first);
+                    _snprintf(typed,sizeof(typed),
+                        "[environment-native] GROUP-CAPSULE-FIELD event=%u map=idata row=%u keyHex=%s keyLen=%I64u value=%d bits=%08x ack=0",
+                        observation,++rows,keyHex,(unsigned long long)field->first.size(),
+                        field->second,(unsigned int)field->second);
+                    typed[sizeof(typed)-1]=0;logLine(typed);
+                }
+                rows=0;
+                for (auto field=leaf->fdata.begin();field!=leaf->fdata.end() && rows<16;++field) {
+                    nativeCapsuleTraceText(keyHex,field->first);
+                    _snprintf(typed,sizeof(typed),
+                        "[environment-native] GROUP-CAPSULE-FIELD event=%u map=fdata row=%u keyHex=%s keyLen=%I64u value=%.9g finite=%d ack=0",
+                        observation,++rows,keyHex,(unsigned long long)field->first.size(),field->second,
+                        _finite(field->second)?1:0);
+                    typed[sizeof(typed)-1]=0;logLine(typed);
+                }
+                rows=0;
+                for (auto field=leaf->bdata.begin();field!=leaf->bdata.end() && rows<16;++field) {
+                    nativeCapsuleTraceText(keyHex,field->first);
+                    _snprintf(typed,sizeof(typed),
+                        "[environment-native] GROUP-CAPSULE-FIELD event=%u map=bdata row=%u keyHex=%s keyLen=%I64u value=%d ack=0",
+                        observation,++rows,keyHex,(unsigned long long)field->first.size(),field->second?1:0);
+                    typed[sizeof(typed)-1]=0;logLine(typed);
+                }
+            }
+        }
+#endif
+        char line[256];_snprintf(line,sizeof(line),
+            "[environment-native] GROUP-CAPSULE failed=state_envelope group=%d instances=%u present=%d sourceMatches=%d baseMatches=%d ack=0",
+            group?1:0,group?(unsigned)group->instances.size():0,present?1:0,
+            capsule.source.name==source.sourceName?1:0,capsule.save->baseData==recordBySid(world,source.groupSID)?1:0);
+        logLine(line);return false;
+    }
+    if (!nativeCapsuleReferences(world,capsule) || !nativeCapsuleClockAndPose(capsule,0)) return false;
+    if (!nativeCapsuleEnvelopeOwned(capsule,source)) {
+        coop::logLine("[environment-native] GROUP-CAPSULE failed=owned_envelope ack=0");return false;
+    }
+    if (!present) return true; // Empty groups still require a real native type83 state.
+    GameData* raw=nativeCapsuleChild(capsule);
+    if (NG_READ_TEST("validate.child_leaf_missing",!raw) ||
+        NG_READ_TEST("validate.child_not_present",!capsule.hasChild) ||
+        NG_READ_TEST("validate.child_type",capsule.child.state.item.itemType!=(unsigned int)ITEM)) {
+        const auto& child=group->instances.begin()->second;
+        char line[384];_snprintf(line,sizeof(line),
+            "[environment-native] GROUP-CAPSULE failed=child_state raw=%d present=%d type=%u ref='%.127s' states=%u ack=0",
+            raw?1:0,capsule.hasChild?1:0,capsule.child.state.item.itemType,child.refID.c_str(),child.stateIDs.size());
+        line[sizeof(line)-1]=0;logLine(line);
+        for (unsigned i=0;i<child.stateIDs.size();++i) {
+            GameData* state=capsule.source.getData(child.stateIDs[i]);
+            _snprintf(line,sizeof(line),"[environment-native] GROUP-CAPSULE childState='%.127s' type=%d owned=%d ack=0",
+                child.stateIDs[i].c_str(),state?(int)state->type:-1,state && state->getSourceContainer()==&capsule.source?1:0);
+            line[sizeof(line)-1]=0;logLine(line);
+        }
+        return false;
+    }
+    GameData* recipe=recordBySid(world,capsule.child.state.item.stringID);
+    if (NG_READ_TEST("validate.recipe_missing",!recipe) ||
+        NG_READ_TEST("validate.recipe_type",recipe->type!=ITEM)) return false;
+    // Native Item::_serialise stores the template SID as a scalar string,
+    // not an objectReferences entry. The generated leaf SID identifies state.
+    const auto savedRecipe=raw->sdata.find("base data sid");
+    const bool foundRecipe=NG_READ_TEST("validate.saved_recipe_missing",savedRecipe!=raw->sdata.end()) &&
+        NG_READ_TEST("validate.saved_recipe_sid_mismatch",savedRecipe->second==recipe->stringID) &&
+        NG_READ_TEST("validate.saved_recipe_pointer_mismatch",recordBySid(world,savedRecipe->second.c_str())==recipe);
+    if (!foundRecipe) {
+        char line[256];_snprintf(line,sizeof(line),
+            "[environment-native] GROUP-CAPSULE failed=child_recipe field=%d rawType=%d refLists=%u ack=0",
+            savedRecipe!=raw->sdata.end()?1:0,(int)raw->type,(unsigned)raw->objectReferences.size());
+        line[sizeof(line)-1]=0;logLine(line);
+    }
+    return foundRecipe;
+}
+#ifdef KENSHICOOP_HARNESS
+void observeMissingNativeGroupMember(GameWorld* world,const NativeEnvironmentGroupSource& source,
+        RootObjectBase* group,NativeGroupCapsule& capsule) {
+    // Bound work per exact source, not one hardcoded save instance. An unknown
+    // first census gets one further observation; exhausted coverage is explicit.
+    static NativeEnvironmentGroupSource seen[32];
+    static unsigned int attempts[32]={0},sources=0;
+    static bool saturated=false;
+    unsigned int slot=0;
+    while (slot<sources && !sameNativeSource(seen[slot],source)) ++slot;
+    if (slot==sources) {
+        if (sources==32) {
+            if (!saturated) {
+                saturated=true;
+                logLine("[environment-native] GROUP-GLOBAL-MEMBER observeOnly=1 suppressed=source_capacity sourceCap=32 coverage=unknown admission=unchanged ack=0");
+            }
+            return;
+        }
+        seen[sources++]=source;
+    }
+    if (attempts[slot]>=2) return;
+    ++attempts[slot];
+    static GroundItemRow rows[coop::ENVIRONMENT_ITEMS_MAX];
+    GlobalWorldItemCensusStatus status={};
+    const unsigned n=captureGlobalEnvironmentItemCandidates(world,rows,coop::ENVIRONMENT_ITEMS_MAX,&status,group);
+    const bool absent=status.complete && status.exactClosure && !status.unavailable && !status.sentinelSlots &&
+        !status.groupMatches && !status.closingGroupMatches;
+    const char* verdict=status.groupMatches?"positive-exact-backref":absent?"absent-live-backref":"unknown";
+    GameData* state=capsule.save.get()?findNativeGroupState(capsule.save.get()):0;
+    const char *savedKey="",*savedRef="",*savedRecipe="";
+    bool recipePresent=false;
+    if (state && state->instances.size()==1) {
+        const auto instance=state->instances.begin();
+        savedKey=instance->first.c_str();savedRef=instance->second.refID.c_str();
+        GameData* leaf=capsule.source.getData(instance->second.refID);
+        if (leaf && leaf->getSourceContainer()==&capsule.source) {
+            const auto recipe=leaf->sdata.find("base data sid");
+            if (recipe!=leaf->sdata.end()) { recipePresent=true;savedRecipe=recipe->second.c_str(); }
+        }
+    }
+    char line[1536];_snprintf(line,sizeof(line)-1,
+        "[environment-native] GROUP-GLOBAL-MEMBER observeOnly=1 source='%.127s' instance='%.127s' group=%p matches=%u closingMatches=%u verdict=%s attempt=%u attemptCap=2 sourceCap=32 memberRows=%u memberCap=8 globalRows=%u items=%u inventory=%u equipped=%u nonphysical=%u physical=%u sentinel=%u exactClosure=%d complete=%d reason=%s savedKey='%.127s' savedRef='%.127s' recipePresent=%d savedRecipe='%.127s' serializedItemHandProof=unavailable admission=unchanged ack=0",
+        source.sourceName,source.instanceID,group,status.groupMatches,status.closingGroupMatches,verdict,
+        attempts[slot],status.groupMemberRows,n,status.itemSlots,status.inventoryItems,status.equippedItems,
+        status.nonphysicalItems,status.physicalWorldItems,status.sentinelSlots,status.exactClosure?1:0,
+        status.complete?1:0,status.reason?status.reason:"unknown",savedKey,savedRef,recipePresent?1:0,savedRecipe);
+    line[sizeof(line)-1]=0;logLine(line);
+    for (unsigned i=0;i<status.groupMemberRows;++i) {
+        const GlobalWorldItemGroupMember& member=status.groupMembers[i];
+        const unsigned int* h=member.hand;
+        _snprintf(line,sizeof(line)-1,
+            "[environment-native] GROUP-GLOBAL-MEMBER-ITEM observeOnly=1 source='%.127s' instance='%.127s' row=%u hand=%u,%u,%u,%u,%u sid='%.127s' exactBackref=1 inventory=%d equipped=%d physical=%d creatingPhysical=%d shouldPhysical=%d savedRecipeMatches=%d recipeIsNotHandIdentity=1 admission=unchanged ack=0",
+            source.sourceName,source.instanceID,i,h[0],h[1],h[2],h[3],h[4],member.sid,
+            member.inventory?1:0,member.equipped?1:0,member.physical?1:0,member.creatingPhysical?1:0,
+            member.shouldPhysical?1:0,recipePresent && !strcmp(savedRecipe,member.sid)?1:0);
+        line[sizeof(line)-1]=0;logLine(line);
+    }
+}
+#endif
+bool captureNativeCapsule(GameWorld* world,const NativeEnvironmentGroupSource& source,
+        RootObjectBase* group,NativeGroupCapsule& capsule,
+        const GroundItemRow* censusRows=0,unsigned int censusCount=0) {
+    if (NG_READ_TEST("capsule.world_missing",!world) ||
+        NG_READ_TEST("capsule.group_missing",!group) ||
+        NG_READ_TEST("capsule.source_changed_before_serialisation",observedNativeGroup(source,0)!=group)) return false;
+    capsule.placement=source.placement;
+    NG_READ_TEST("capsule.set_source_name",capsule.source.setName(source.sourceName));
+    GameData* collection=NG_READ_TEST("capsule.create_collection",
+        capsule.source.createNewData(INSTANCE_COLLECTION,"0-buildinglist",""));
+    GameSaveState* saved=0;
+    NativeEnvironmentGroupSaveWitness witness={};
+    if (NG_READ_TEST("capsule.collection_missing",!collection) ||
+        NG_READ_TEST("capsule.native_serialisation",!serialiseNativeEnvironmentGroup(group,&capsule.source,collection,&saved,&witness))) {
+        coop::logLine("[environment-native] GROUP-CAPSULE failed=guarded_native_serialisation ack=0");return false;
+    }
+    capsule.save.reset(saved);
+    NativeEnvironmentGroupChildState after;bool present=false;
+    if (NG_READ_TEST("capsule.source_changed_after_serialisation",observedNativeGroup(source,0)!=group)) {
+        logLine("[environment-native] GROUP-CAPSULE failed=source_changed_during_serialise ack=0");return false;
+    }
+    if (!nativeGroupSavedMembership(world,group,witness,&capsule.child,&capsule.hasChild,censusRows,censusCount)) {
+        logLine("[environment-native] GROUP-CAPSULE failed=saved_native_membership ack=0");return false;
+    }
+    if (!validateNativeCapsule(world,source,capsule,capsule.hasChild)) {
+#ifdef KENSHICOOP_HARNESS
+        if (!capsule.hasChild) observeMissingNativeGroupMember(world,source,group,capsule);
+#endif
+        return false;
+    }
+    if (capsule.hasChild && NG_READ_TEST("capsule.saved_leaf_mismatch",nativeCapsuleChild(capsule)!=witness.leaf)) return false;
+    if (!nativeGroupSavedMembership(world,group,witness,&after,&present,censusRows,censusCount) ||
+        NG_READ_TEST("capsule.presence_changed_after_serialisation",present!=capsule.hasChild)) {
+        logLine("[environment-native] GROUP-CAPSULE failed=membership_changed_during_serialise ack=0");return false;
+    }
+    if (present && (NG_READ_TEST("capsule.child_hand_changed_after_serialisation",memcmp(after.hand,capsule.child.hand,20)) ||
+        NG_READ_TEST("capsule.child_state_changed_after_serialisation",!sameGroupChild(after,capsule.child)))) {
+        char line[256];_snprintf(line,sizeof(line),
+            "[environment-native] GROUP-CAPSULE failed=child_changed_during_serialise beforeFlags=%u afterFlags=%u beforeQty=%u afterQty=%u ack=0",
+            (unsigned)capsule.child.state.flags,(unsigned)after.state.flags,
+            capsule.child.state.item.quantity,after.state.item.quantity);
+        line[sizeof(line)-1]=0;logLine(line);return false;
+    }
+    return true;
+}
+bool nativeGroupMembership(GameWorld* world,const NativeEnvironmentGroupSource& source,
+        RootObjectBase* group,NativeEnvironmentGroupChildState* child,bool* present) {
+    *present=false;memset(child,0,sizeof(*child));
+    // Transaction/retirement checks need fresh positive membership too; no
+    // long-lived pointer cache may turn a missing zone row into an empty slot.
+    NativeGroupCapsule proof;
+    if (!captureNativeCapsule(world,source,group,proof)) return false;
+    *child=proof.child;*present=proof.hasChild;
+    return true;
+}
+bool childTemplatesAreGlobal(GameWorld* world,Item* item,const NativeEnvironmentGroupChildState& wanted) {
+    return item && item->getDataType()==ITEM &&
+        item->getGameData()==recordBySid(world,wanted.state.item.stringID) &&
+        (!item->manufacturerData || item->manufacturerData==recordBySid(world,item->manufacturerData->stringID.c_str())) &&
+        (!item->materialData || item->materialData==recordBySid(world,item->materialData->stringID.c_str())) &&
+        (!item->coloriseData || item->coloriseData==recordBySid(world,item->coloriseData->stringID.c_str()));
+}
+bool retainedNativeOwnersCurrent(GameWorld* world,const NativeEnvironmentGroupChildState& child) {
+    const unsigned int* links[3]={child.parent,child.owner,child.persistent};
+    for (unsigned int i=0;i<3;++i) {
+        if (nativeGroupLinkAbsent(links[i])) continue;
+        RootObject* object=NG_READ_TEST("owners.resolve_link",resolveObjectByHand(links[i]));
+        unsigned int current[5]={0};
+        if (NG_READ_TEST("owners.link_missing",!object) ||
+            NG_READ_TEST("owners.link_hand_unreadable",!readObjectHand(object,current)) ||
+            NG_READ_TEST("owners.link_hand_changed",memcmp(current,links[i],20)) ||
+            NG_READ_TEST("owners.link_retiring",world->getIsInKillList(object)) ||
+            NG_READ_TEST("owners.link_player_owner",object->owner && object->owner->isPlayer)) return NG_READ_FAIL();
+        if (object->getDataType()==BUILDING) {
+            if (NG_READ_TEST("owners.player_building",static_cast<Building*>(object)->isThePlayer())) return NG_READ_FAIL();
+        } else if (object->getDataType()==CHARACTER) {
+            if (NG_READ_TEST("owners.player_character",isPlayerSquad(world,static_cast<Character*>(object)))) return NG_READ_FAIL();
+        } else { NG_READ_TEST("owners.unsupported_link_type",true);return NG_READ_FAIL(); }
+    }
+    return true;
+}
+void logNativeFirstBootstrap(const char* phase,const NativeEnvironmentGroupSource& source,
+        const NativeEnvironmentGroupChildState& wanted) {
+#ifdef KENSHICOOP_HARNESS
+    static volatile LONG observations=0; // Process bound; reconnects do not reset it.
+    const LONG ticket=InterlockedCompareExchange(&observations,0,0);
+    if (ticket>=32 || InterlockedCompareExchange(&observations,ticket+1,ticket)!=ticket) return;
+    char line[1024];_snprintf(line,sizeof(line)-1,
+        "[environment-native] GROUP-FIRST-BOOTSTRAP phase=%s event=%ld cap=32 source='%.127s' instance='%.127s' recipe='%.127s' type=%u registration=not_requested activation=not_requested nativeLoad=not_attempted ack=0",
+        phase,ticket+1,source.sourceName,source.instanceID,wanted.state.item.stringID,wanted.state.item.itemType);
+    line[sizeof(line)-1]=0;logLine(line);
+#else
+    (void)phase;(void)source;(void)wanted;
+#endif
+}
+// Process lifetime: never reset on reconnect or by an unwinding destructor.
+volatile LONG nativeDetachedContractUnresolved=0;
+GameData* serialiseDetachedNativeGroupChildImpl(GameWorld* world,
+        const NativeEnvironmentGroupSource& source,const NativeEnvironmentGroupChildState& wanted,
+        NativeGroupCapsule& desired,bool& uncertain) {
+    if (!world || !world->theFactory || !g_createItemFn || !g_handCtorFn ||
+        wanted.state.item.itemType!=(unsigned int)ITEM) {
+        logNativeFirstBootstrap("factory_unavailable",source,wanted);return 0;
+    }
+    if (!retainedNativeOwnersCurrent(world,wanted)) {
+        logNativeFirstBootstrap("owners_rejected",source,wanted);return 0;
+    }
+    GameData* recipe=recordBySid(world,wanted.state.item.stringID);
+    GameData* manufacturer=recordBySid(world,wanted.state.item.manufacturer);
+    GameData* material=recordBySid(world,wanted.state.item.material);
+    if (!recipe || recipe->type!=ITEM ||
+        (wanted.state.item.manufacturer[0] && !manufacturer) ||
+        (wanted.state.item.material[0] && !material) ||
+        (manufacturer && manufacturer->type==RESEARCH)) {
+        logNativeFirstBootstrap("unsupported_recipe",source,wanted);return 0;
+    }
+    // Same detached empty-hand contract as registerFabricatedItem, but never
+    // call copyItem: only the later native group load may register a live child.
+    char buffer[sizeof(hand)+16];memset(buffer,0,sizeof(buffer));
+    hand* empty=reinterpret_cast<hand*>(buffer);
+    g_handCtorFn(empty,0,0,ITEM,0,0);
+    Item* created=g_createItemFn(world->theFactory,recipe,empty,0,0,-1,0);
+    if (!created) { logNativeFirstBootstrap("factory_null",source,wanted);return 0; }
+    unsigned int h[5]={0};
+    if (!readObjectHand(created,h) || h[0]!=(unsigned int)ITEM ||
+        h[1] || h[2] || h[3] || h[4] || resolveObjectByHand(h)==created ||
+        created->itemGroup || created->isInInventory || created->isEquipped ||
+        created->getInventory() || !created->getInventoryWeAreIn().isNull() ||
+        created->isPhysical() || created->physicalShouldExist || created->creatingPhysical ||
+        created->physical || created->physicalEntity || created->loadingEntity) {
+        // An unexpected native live result is not ours to delete.
+        uncertain=true; // One uncertain result; never allocate another on retries.
+        logNativeFirstBootstrap("factory_not_detached",source,wanted);return 0;
+    }
+    std::auto_ptr<Item> prototype(created);
+    if (!created->typeIsAnItem() || created->getDataType()!=ITEM || created->getClassType()!=ITEM ||
+        created->isGear() || created->isWeapon() || created->isArmour() ||
+        created->isCrossbow() || created->isLockedArmour()) {
+        logNativeFirstBootstrap("unsupported_class",source,wanted);return 0;
+    }
+    // Ordinary trade goods use these exact global provenance fields, just as
+    // fabricateItem does. RESEARCH/gear construction is deliberately unsupported.
+    created->manufacturerData=manufacturer;created->materialData=material;
+    if (!childTemplatesAreGlobal(world,created,wanted) || gradeLevelOf(created)!=wanted.state.item.level) {
+        logNativeFirstBootstrap("prototype_state_rejected",source,wanted);return 0;
+    }
+    // This helper can turn a native fault into false; a rejection cannot certify
+    // that its setters returned normally, even when detached cleanup succeeds.
+    uncertain=true;
+    if (!applyEnvironmentGroupChildState(created,wanted,false)) {
+        logNativeFirstBootstrap("prototype_state_rejected",source,wanted);return 0;
+    }
+    uncertain=false;
+    const hand* links[3]={&created->isInsideBuilding,&created->properOwner,&created->persistant};
+    const unsigned int* expected[3]={wanted.parent,wanted.owner,wanted.persistent};
+    for (unsigned i=0;i<3;++i) {
+        const unsigned int actual[5]={(unsigned int)links[i]->type,links[i]->container,
+            links[i]->containerSerial,links[i]->index,links[i]->serial};
+        if (!sameNativeGroupLink(actual,expected[i])) {
+            logNativeFirstBootstrap("prototype_owner_mismatch",source,wanted);return 0;
+        }
+    }
+    if (created->quantity!=wanted.state.item.quantity || created->quality!=wanted.state.condition ||
+        created->chargesLeft!=wanted.state.charges || created->originalFullChargeAmount!=wanted.state.fullCharge ||
+        created->floorNum!=wanted.state.floor ||
+        created->isPersistant()!=((wanted.state.flags&ENV_PERSISTENT)!=0) ||
+        created->isUnique!=((wanted.state.flags&ENV_UNIQUE)!=0) ||
+        created->isTradeItem!=((wanted.state.flags&ENV_TRADE)!=0) ||
+        created->deathItem!=((wanted.state.flags&ENV_DEATH)!=0)) {
+        logNativeFirstBootstrap("prototype_scalar_mismatch",source,wanted);return 0;
+    }
+    GameData* raw=created->_serialise(&desired.source,ITEM);
+    if (!raw || raw->type!=ITEM || raw->getSourceContainer()!=&desired.source) {
+        logNativeFirstBootstrap("serialise_rejected",source,wanted);return 0;
+    }
+    logNativeFirstBootstrap("prototype_serialized",source,wanted);
+    return raw;
+}
+GameData* serialiseDetachedNativeGroupChild(GameWorld* world,
+        const NativeEnvironmentGroupSource& source,const NativeEnvironmentGroupChildState& wanted,
+        NativeGroupCapsule& desired) {
+    if (InterlockedCompareExchange(&nativeDetachedContractUnresolved,1,0)!=0) {
+        logNativeFirstBootstrap("detached_contract_blocked",source,wanted);return 0;
+    }
+    // Arm before every unowned native call/inspection. Escapes from construction,
+    // setters, serialization or prototype destruction must leave the latch set.
+    bool uncertain=false;
+    GameData* raw=serialiseDetachedNativeGroupChildImpl(world,source,wanted,desired,uncertain);
+    // The impl's auto_ptr and its native destructor have both returned normally.
+    if (!uncertain) InterlockedExchange(&nativeDetachedContractUnresolved,0);
+    return raw;
+}
+bool prepareNativeDesired(GameWorld* world,const NativeEnvironmentGroupSource& source,
+        RootObjectBase* group,const NativeEnvironmentGroupChildState* wanted,
+        const float* deadline,NativeGroupCapsule& original,NativeGroupCapsule& desired) {
+    const bool firstBootstrap=wanted && !original.hasChild;
+    if (!NG_READ_TEST("prepare.capture",captureNativeCapsule(world,source,group,desired))) {
+        if (firstBootstrap) logNativeFirstBootstrap("capture_rejected",source,*wanted);
+        return NG_READ_FAIL();
+    }
+    GameData* state=nativeCapsuleGroup(desired);
+    logNativeGroupClock("prepare",world,desired);
+    if (deadline && NG_READ_TEST("prepare.deadline",!setNativeCapsuleDeadline(desired,*deadline))) {
+        if (firstBootstrap) logNativeFirstBootstrap("deadline_rejected",source,*wanted);
+        return NG_READ_FAIL();
+    }
+    if (!wanted) {
+        state->clearInstances();desired.hasChild=false;
+        memset(&desired.child,0,sizeof(desired.child));
+        return validateNativeCapsule(world,source,desired,false);
+    }
+    EnvironmentItemObject scalar=wanted->state;
+    if (NG_READ_TEST("prepare.scalar_group_descriptor",scalar.group.present)) {
+        if (firstBootstrap) logNativeFirstBootstrap("scalar_group_rejected",source,*wanted);
+        return NG_READ_FAIL(); // The local child scalar has no wire group descriptor.
+    }
+    scalar.id=1;
+    memset(&scalar.parent,0,sizeof(scalar.parent));
+    memset(&scalar.properOwner,0,sizeof(scalar.properOwner));
+    memset(&scalar.persistentOwner,0,sizeof(scalar.persistentOwner));
+    if (NG_READ_TEST("prepare.scalar_invalid",!environment::valid(scalar)) ||
+        NG_READ_TEST("prepare.scalar_not_item",scalar.item.itemType!=(unsigned int)ITEM)) {
+        if (firstBootstrap) logNativeFirstBootstrap("scalar_rejected",source,*wanted);
+        return NG_READ_FAIL();
+    }
+    // A captured member is current local state, not the HOST's desired owner
+    // mapping or recipe. Retained capsules certify lifetime/rollback only.
+    if (NG_READ_TEST("prepare.source_changed",observedNativeGroup(source,0)!=group) ||
+        NG_READ_TEST("prepare.capture_presence_changed",desired.hasChild!=original.hasChild) ||
+        (original.hasChild &&
+        (NG_READ_TEST("prepare.capture_hand_changed",memcmp(desired.child.hand,original.child.hand,20)) ||
+         NG_READ_TEST("prepare.capture_state_changed",!sameGroupChild(desired.child,original.child)) ||
+         NG_READ_TEST("prepare.current_owners",!retainedNativeOwnersCurrent(world,original.child)))) ||
+        NG_READ_TEST("prepare.wanted_owners",!retainedNativeOwnersCurrent(world,*wanted))) return NG_READ_FAIL();
+    // Equivalent absent-link representations may cross this boundary, never
+    // an unrelated owner. Full genuine non-null handles must remain identical.
+    if (original.hasChild &&
+        (NG_READ_TEST("prepare.shape_parent_mismatch",!sameNativeGroupLink(wanted->parent,original.child.parent)) ||
+         NG_READ_TEST("prepare.shape_owner_mismatch",!sameNativeGroupLink(wanted->owner,original.child.owner)) ||
+         NG_READ_TEST("prepare.shape_persistent_mismatch",!sameNativeGroupLink(wanted->persistent,original.child.persistent)))) {
+#ifdef KENSHICOOP_HARNESS
+        static LONG failures=0;const LONG row=InterlockedIncrement(&failures);
+        if (row<=16) {
+            const unsigned int* parent=wanted->parent;const unsigned int* oldParent=original.child.parent;
+            const unsigned int* owner=wanted->owner;const unsigned int* oldOwner=original.child.owner;
+            const unsigned int* p=wanted->persistent;const unsigned int* actual=original.child.persistent;
+            char line[1536];_snprintf(line,sizeof(line)-1,
+                "[environment-native] GROUP-SHAPE-LINK-REJECT observeOnly=1 authority=none row=%ld cap=16 group=%u,%u,%u,%u,%u child=%u,%u,%u,%u,%u wantedParent=%u,%u,%u,%u,%u currentParent=%u,%u,%u,%u,%u wantedOwner=%u,%u,%u,%u,%u currentOwner=%u,%u,%u,%u,%u wantedPersistent=%u,%u,%u,%u,%u currentPersistent=%u,%u,%u,%u,%u admission=unchanged",
+                row,source.groupHand[0],source.groupHand[1],source.groupHand[2],source.groupHand[3],source.groupHand[4],
+                original.child.hand[0],original.child.hand[1],original.child.hand[2],original.child.hand[3],original.child.hand[4],
+                parent[0],parent[1],parent[2],parent[3],parent[4],oldParent[0],oldParent[1],oldParent[2],oldParent[3],oldParent[4],
+                owner[0],owner[1],owner[2],owner[3],owner[4],oldOwner[0],oldOwner[1],oldOwner[2],oldOwner[3],oldOwner[4],
+                p[0],p[1],p[2],p[3],p[4],actual[0],actual[1],actual[2],actual[3],actual[4]);
+            line[sizeof(line)-1]=0;coop::logLine(line);
+        }
+#endif
+        return NG_READ_FAIL();
+    }
+    // Serialize the actual detached desired native state. Copying an old leaf
+    // or changing a donor's recipe SID preserves unrelated links/scalars.
+    GameData* raw=serialiseDetachedNativeGroupChild(world,source,*wanted,desired);
+    if (NG_READ_TEST("prepare.leaf_missing",!raw) ||
+        NG_READ_TEST("prepare.leaf_type",raw->type!=ITEM) ||
+        NG_READ_TEST("prepare.leaf_container",raw->getSourceContainer()!=&desired.source)) return NG_READ_FAIL();
+    GameData::ObjectInstance instance;
+    if (original.hasChild) instance=state->instances.begin()->second;
+    if (NG_READ_TEST("prepare.shape_has_states",instance.stateIDs.size())) return NG_READ_FAIL();
+    instance.refID=raw->stringID;
+    instance.pos=Ogre::Vector3(wanted->state.x,wanted->state.y,wanted->state.z);
+    instance.rot=Ogre::Quaternion(wanted->state.rotationW,wanted->state.rotationX,wanted->state.rotationY,wanted->state.rotationZ);
+    state->clearInstances();
+    if (NG_READ_TEST("prepare.native_add_instance",!state->addANewInstancedObject(&instance))) {
+        if (firstBootstrap) logNativeFirstBootstrap("native_add_instance_rejected",source,*wanted);
+        return NG_READ_FAIL();
+    }
+    desired.child=*wanted;desired.hasChild=true;
+    const bool valid=validateNativeCapsule(world,source,desired,true);
+    if (firstBootstrap) logNativeFirstBootstrap(valid?"desired_validated":"desired_rejected",source,*wanted);
+    return valid ? true : NG_READ_FAIL();
+}
+void logNativeGroupRetirement(const char* phase,const unsigned int h[5],int queued,const char* reason) {
+    char line[320];_snprintf(line,sizeof(line),
+        "[environment-native] GROUP-RETIRE phase=%s old=%u.%u.%u.%u.%u queued=%d reason=%s backupRetained=1 ack=0",
+        phase,h[0],h[1],h[2],h[3],h[4],queued,reason);
+    line[sizeof(line)-1]=0;logLine(line);
+}
+bool beginNativeGroupRetirement(GameWorld* world,const NativeEnvironmentGroupSource& source,
+        NativeGroupRecovery& recovery) {
+    const unsigned int* h=recovery.original->child.hand;
+    __try {
+        if (!environmentObservedGroupChildSafe(world,source,h)) return false;
+        RootObject* object=resolveObjectByHand(h);
+        unsigned int current[5]={0};
+        if (!object || !object->typeIsAnItem() || object->getDataType()!=ITEM ||
+            !readObjectHand(object,current) || memcmp(current,h,20)) return false;
+        recovery.retiring=object;
+        memcpy(recovery.retiringHand,h,20);
+#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
+        const char* previousOrigin=beginNativeWorldItemWorkOrigin("native_environment_group_child_retire");
+        __try {
+#endif
+        if (!world->destroy(object,false,"Native environment group child contract") ||
+            !world->getIsInKillList(object)) return false;
+#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
+        } __finally { endNativeWorldItemWorkOrigin(previousOrigin); }
+#endif
+        recovery.retirementPending=true; // A positive queue observation survives later queue removal.
+        logNativeGroupRetirement("begin",h,1,"normal_native_queue");
+        return true;
+    } __except(GetExceptionCode()==0xe06d7363 ? EXCEPTION_CONTINUE_SEARCH : EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+enum NativeGroupRetirementPoll { GROUP_RETIRE_BLOCKED,GROUP_RETIRE_QUEUED,GROUP_RETIRE_COMPLETE };
+NativeGroupRetirementPoll pollNativeGroupRetirement(GameWorld* world,
+        const NativeEnvironmentGroupSource& source,NativeGroupRecovery& recovery,const char** reason) {
+    __try {
+        if (world!=recovery.world || !sameNativeSource(source,recovery.source) ||
+            observedNativeGroup(source,0)!=recovery.group || !recovery.retiring ||
+            !recovery.original || !recovery.desired || !recovery.original->hasChild ||
+            memcmp(recovery.retiringHand,recovery.original->child.hand,20)) {
+            *reason="source_or_world_changed";return GROUP_RETIRE_BLOCKED;
+        }
+        if (world->getIsInKillList(recovery.retiring)) return GROUP_RETIRE_QUEUED;
+        NativeEnvironmentGroupChildState child;bool present=false;
+        if (!nativeGroupMembership(world,source,recovery.group,&child,&present)) {
+            *reason="membership_fault";return GROUP_RETIRE_BLOCKED;
+        }
+        if (present && (memcmp(child.hand,recovery.retiringHand,20) ||
+            !sameGroupChild(child,recovery.original->child))) {
+            *reason="unexpected_current_child";return GROUP_RETIRE_BLOCKED;
+        }
+        if (resolveObjectByHand(recovery.retiringHand) || present) {
+            *reason="old_hand_or_group_not_quiescent";return GROUP_RETIRE_BLOCKED;
+        }
+        const unsigned int empty[5]={0};
+        if (!environmentObservedGroupChildSafe(world,source,empty) ||
+            (recovery.wantedPresent && !retainedNativeOwnersCurrent(world,recovery.desired->child))) {
+            *reason="current_safety_or_owner_failed";return GROUP_RETIRE_BLOCKED;
+        }
+        return GROUP_RETIRE_COMPLETE;
+    } __except(GetExceptionCode()==0xe06d7363 ? EXCEPTION_CONTINUE_SEARCH : EXCEPTION_EXECUTE_HANDLER) {
+        *reason="native_fault";return GROUP_RETIRE_BLOCKED;
+    }
+}
+bool loadNativeCapsule(GameWorld* world,const NativeEnvironmentGroupSource& source,
+        RootObjectBase* group,NativeGroupCapsule& capsule,unsigned int out[5],
+        const NativeGroupRecovery* retirement=0) {
+    if (observedNativeGroup(source,0)!=group || !validateNativeCapsule(world,source,capsule,capsule.hasChild)) return false;
+    const unsigned int empty[5]={0};
+    if (!environmentObservedGroupChildSafe(world,source,empty)) return false;
+    NativeGroupCapsule emptyProof;
+    if (!captureNativeCapsule(world,source,group,emptyProof) || emptyProof.hasChild) return false;
+    logNativeGroupClock("before-load",world,emptyProof);
+    if (retirement) {
+        GameData* state=nativeCapsuleGroup(capsule);
+        if (!state) return false;
+        const auto deadline=state->fdata.find("respawn time");
+        double hours=-1;
+        // destroy(false) already unlinks the old hand, but its native object
+        // remains queued. Only this exact retained authoritative empty contract
+        // may consume the zero-instance loader before that object's destructor.
+        if (world!=retirement->world || group!=retirement->group ||
+            !sameNativeSource(source,retirement->source) ||
+            !retirement->failed || !retirement->retirementPending ||
+            !retirement->authoritative || retirement->wantedPresent ||
+            !retirement->retiring || !retirement->original ||
+            !retirement->original->hasChild || retirement->desired!=&capsule ||
+            capsule.hasChild || capsule.loadAttempted ||
+            memcmp(retirement->expected,retirement->retiringHand,20) ||
+            memcmp(retirement->retiringHand,retirement->original->child.hand,20) ||
+            deadline==state->fdata.end() || !_finite(deadline->second) ||
+            deadline->second!=retirement->respawnTime ||
+            !readGameClock(world,&hours,0) || !_finite(hours) || hours<0 ||
+            deadline->second<=static_cast<float>(hours) ||
+            resolveObjectByHand(retirement->retiringHand) ||
+            !world->getIsInKillList(retirement->retiring) ||
+            !retainedNativeOwnersCurrent(world,retirement->original->child)) return false;
+    }
+    // Close native empty membership above with the original source and mutation
+    // guards immediately before invoking the supported native consumer.
+    if (observedNativeGroup(source,0)!=group ||
+        !environmentObservedGroupChildSafe(world,source,empty)) return false;
+    NativeGroupLoadSpan loaded={0};
+    loaded.previous=nativeGroupLoadSpan;loaded.source=&capsule.source;
+    loaded.raw=capsule.hasChild?nativeCapsuleChild(capsule):0;
+    loaded.outHand=capsule.loadedHand;
+    loaded.outChild=&capsule.loadedObject;
+    memset(capsule.loadedHand,0,sizeof(capsule.loadedHand));
+    capsule.loadedObject=0;
+    capsule.loadAttempted=true;
+    invokeNativeGroupLoad(group,capsule.save.get(),&loaded);
+    NativeEnvironmentGroupChildState actual;
+    const bool present=loaded.callbacks==1 && loaded.completed==1 && loaded.child &&
+        resolveObjectByHand(loaded.hand)==loaded.child &&
+        static_cast<const void*>(loaded.child->itemGroup)==static_cast<const void*>(group) &&
+        readEnvironmentGroupChildState(loaded.child,&actual);
+    if (present!=capsule.hasChild || loaded.callbacks!=(capsule.hasChild?1u:0u) ||
+        (!capsule.hasChild && (loaded.completed || loaded.child || capsule.loadedObject))) return false;
+    if (!present) {
+        std::auto_ptr<NativeGroupCapsule> proof(new NativeGroupCapsule);
+        const bool captured=captureNativeCapsule(world,source,group,*proof);
+        if (captured) logNativeGroupClock("loaded-empty",world,*proof);
+        return captured && !proof->hasChild;
+    }
+    RootObject* object=resolveObjectByHand(actual.hand);
+    if (!object || !object->typeIsAnItem()) return false;
+    Item* item=static_cast<Item*>(object);
+    if (!childTemplatesAreGlobal(world,item,capsule.child) ||
+        !sameGroupRecipe(actual.state.item,capsule.child.state.item) ||
+        !applyEnvironmentGroupChildState(item,capsule.child,false)) return false;
+    if (!applyEnvironmentGroupChildState(item,capsule.child,true)) return false;
+    capsule.activationIssued=true;
+    std::auto_ptr<NativeGroupCapsule> proof(new NativeGroupCapsule);
+    if (!captureNativeCapsule(world,source,group,*proof) || !proof->hasChild ||
+        memcmp(proof->child.hand,actual.hand,20) ||
+        !sameGroupChild(proof->child,capsule.child) ||
+        !environmentObservedGroupChildSafe(world,source,proof->child.hand)) return false;
+    memcpy(out,proof->child.hand,20);
+    return true;
+}
+bool loadNativeCapsuleSeh(GameWorld* world,const NativeEnvironmentGroupSource& source,
+        RootObjectBase* group,NativeGroupCapsule* capsule,unsigned int out[5],
+        const NativeGroupRecovery* retirement=0) {
+    __try { return loadNativeCapsule(world,source,group,*capsule,out,retirement); }
+    __except(GetExceptionCode()==0xe06d7363 ? EXCEPTION_CONTINUE_SEARCH : EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+bool readNativeGroupChildImpl(GameWorld* world,const NativeEnvironmentGroupSource& source,
+        NativeEnvironmentGroupChildState* out,bool* hasChild) {
+    RootObjectBase* group=observedNativeGroup(source,0);
+    const unsigned int empty[5]={0};
+    if (!group || !environmentObservedGroupChildReadSafe(world,source,empty)) {
+        coop::logLine("[environment-native] GROUP-READ failed=source_or_group_safety ack=0");return false;
+    }
+    NativeGroupCapsule capsule;
+    if (!captureNativeCapsule(world,source,group,capsule)) {
+        coop::logLine("[environment-native] GROUP-READ failed=native_owned_capsule ack=0");return false;
+    }
+    if (capsule.hasChild && !environmentObservedGroupChildReadSafe(world,source,capsule.child.hand)) {
+        coop::logLine("[environment-native] GROUP-READ failed=native_child_safety ack=0");return false;
+    }
+    *out=capsule.child;*hasChild=capsule.hasChild;
+    return true;
+}
+bool readNativeGroupReadImpl(GameWorld* world,const NativeEnvironmentGroupSource& source,
+        NativeEnvironmentGroupRead* out,const GroundItemRow* censusRows=0,unsigned int censusCount=0) {
+    NG_READ_SOURCE(source);
+    RootObjectBase* group=NG_READ_TEST("read.resolve_observed_group",observedNativeGroup(source,0));
+    const unsigned int empty[5]={0};unsigned int room[5]={0},closingRoom[5]={0};
+    if (NG_READ_TEST("read.observed_group_missing",!group) ||
+        NG_READ_TEST("read.group_safety",!environmentObservedGroupChildReadSafe(world,source,empty)) ||
+        !readNativeGroupRoom(group,room)) return false;
+    NG_READ_ROOMS(room,empty);
+    NativeGroupCapsule capsule;
+    if (!captureNativeCapsule(world,source,group,capsule,censusRows,censusCount) ||
+        !nativeCapsuleClockAndPose(capsule,out) ||
+        !readNativeGroupRoom(group,closingRoom) ||
+        NG_READ_TEST("read.room_changed_during_serialisation",memcmp(room,closingRoom,20))) return false;
+    GameData* state=nativeCapsuleGroup(capsule);hand savedRoom;
+    static const std::string insideField("isInsideBuilding");
+    const bool hasSavedRoom=state && NG_READ_TEST("read.saved_room_handle",state->getHandle(savedRoom,insideField));
+    unsigned int savedWords[5]={0};
+    if (hasSavedRoom && !savedRoom.isNull()) {
+        savedWords[0]=(unsigned int)savedRoom.type;savedWords[1]=savedRoom.container;
+        savedWords[2]=savedRoom.containerSerial;savedWords[3]=savedRoom.index;savedWords[4]=savedRoom.serial;
+    }
+    NG_READ_ROOMS(room,savedWords);
+    if (NG_READ_TEST("read.serialized_room_mismatch",memcmp(room,savedWords,20))) return false;
+    memcpy(out->insideBuilding,room,20);
+    if (capsule.hasChild && NG_READ_TEST("read.child_safety",
+        !environmentObservedGroupChildReadSafe(world,source,capsule.child.hand))) return false;
+    if (NG_READ_TEST("read.child_has_group_descriptor",capsule.child.state.group.present)) return false;
+    out->source=source;out->child=capsule.child;out->hasChild=capsule.hasChild;
+    return NG_READ_TEST("read.source_changed_at_close",observedNativeGroup(source,0)==group);
+}
+bool readNativeGroupReadSeh(GameWorld* world,const NativeEnvironmentGroupSource& source,
+        NativeEnvironmentGroupRead* out,const GroundItemRow* censusRows=0,unsigned int censusCount=0) {
+    __try { return readNativeGroupReadImpl(world,source,out,censusRows,censusCount); }
+    __except(GetExceptionCode()==0xe06d7363 ? EXCEPTION_CONTINUE_SEARCH : EXCEPTION_EXECUTE_HANDLER) {
+#ifdef KENSHICOOP_HARNESS
+        if (nativeGroupReadTrace) nativeGroupReadTrace->exception=GetExceptionCode();
+#endif
+        return false;
+    }
+}
+bool readNativeGroupChildSeh(GameWorld* world,const NativeEnvironmentGroupSource& source,
+        NativeEnvironmentGroupChildState* out,bool* hasChild) {
+    __try { return readNativeGroupChildImpl(world,source,out,hasChild); }
+    __except(GetExceptionCode()==0xe06d7363 ? EXCEPTION_CONTINUE_SEARCH : EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+bool observedLoadedNativeChild(RootObjectBase* group,const NativeGroupCapsule& capsule) {
+    RootObject* object=resolveObjectByHand(capsule.loadedHand);
+    if (!object || !object->typeIsAnItem()) return false;
+    unsigned int current[5]={0};
+    return readObjectHand(object,current) && !memcmp(current,capsule.loadedHand,20) &&
+        static_cast<const void*>(static_cast<Item*>(object)->itemGroup)==static_cast<const void*>(group);
+}
+bool finishPendingNativeGroup(GameWorld* world,const NativeEnvironmentGroupSource& source,
+        NativeGroupRecovery& recovery,const unsigned int expected[5],
+        const NativeEnvironmentGroupChildState* wanted,const float* deadline,unsigned int out[5]) {
+    if (world!=recovery.world || !sameNativeSource(source,recovery.source) ||
+        observedNativeGroup(source,0)!=recovery.group ||
+        memcmp(expected,recovery.expected,20) || !wanted || !recovery.wantedPresent ||
+        !recovery.desired || !recovery.desired->activationIssued ||
+        memcmp(wanted,&recovery.wanted,sizeof(*wanted)) ||
+        (deadline!=0)!=recovery.authoritative ||
+        (deadline && *deadline!=recovery.respawnTime)) {
+        recovery.pending=false; // A mismatched retry cannot keep mutation authority.
+        return false;
+    }
+    NativeEnvironmentGroupRead read={};
+    if (deadline && (!readNativeGroupReadSeh(world,source,&read) ||
+        read.respawnTime!=*deadline)) return false;
+    NativeEnvironmentGroupChildState actual;bool present=false;
+    if (!readNativeGroupChildSeh(world,source,&actual,&present) || !present ||
+        memcmp(actual.hand,recovery.desired->loadedHand,20) || !sameGroupChild(actual,*wanted)) return false;
+    NativeEnvironmentGroupChildState after;
+    if (!readNativeGroupChildSeh(world,source,&after,&present) || !present ||
+        memcmp(actual.hand,after.hand,20) || !sameGroupChild(after,*wanted)) {
+        recovery.pending=false; // Unknown post-load state is blocked, not a creation retry.
+        return false;
+    }
+    // Logical readback may precede the native physical callback. Keep the same
+    // pending load and its borrowed capsule until the actual child is safe.
+    if (!environmentObservedGroupChildSafe(world,source,after.hand)) return false;
+    // The loaded child may still borrow from its exact input envelope.
+    NativeGroupCapsule* retiredLive=recovery.live;
+    recovery.live=recovery.desired;recovery.desired=0;recovery.pending=false;
+    if (recovery.prior) { delete recovery.original;recovery.original=recovery.prior; }
+    recovery.prior=0;recovery.failed=false;
+    retainNativeBorrowed(retiredLive,recovery.group,source);
+    memcpy(out,after.hand,20);
+    return true;
+}
+bool reconcileNativeGroupChildImpl(GameWorld* world,const NativeEnvironmentGroupSource& source,
+        const unsigned int expected[5],const NativeEnvironmentGroupChildState* wanted,
+        const float* deadline,unsigned int out[5]) {
+    unsigned int index=0;
+    const unsigned int empty[5]={0};
+    NG_READ_SOURCE(source);
+    RootObjectBase* group=NG_READ_TEST("admit.resolve_observed_group",observedNativeGroup(source,&index));
+    if (NG_READ_TEST("admit.group_missing",!group) ||
+        NG_READ_TEST("admit.expected_missing",!expected) ||
+        NG_READ_TEST("admit.observation_unready",!nativeGroupObservationReady()) ||
+        (deadline && NG_READ_TEST("admit.deadline_nonfinite",!_finite(*deadline))) ||
+        NG_READ_TEST("admit.borrowed_capacity",!nativeBorrowedCapacityForLoad())) return NG_READ_FAIL();
+    NativeGroupRecovery& recovery=nativeGroupRecovery[index];
+    bool retirementComplete=false;
+    if (recovery.retirementPending) {
+        if (world!=recovery.world || group!=recovery.group ||
+            !sameNativeSource(source,recovery.source) ||
+            memcmp(expected,recovery.expected,20) ||
+            (wanted!=0)!=recovery.wantedPresent ||
+            (wanted && memcmp(wanted,&recovery.wanted,sizeof(*wanted))) ||
+            (deadline!=0)!=recovery.authoritative ||
+            (deadline && *deadline!=recovery.respawnTime)) {
+            recovery.retirementPending=false;
+            logNativeGroupRetirement("blocked",recovery.retiringHand,-1,"retry_mismatch");
+            return false;
+        }
+        const char* reason="unknown";
+        NativeGroupRetirementPoll status=GROUP_RETIRE_BLOCKED;
+        try { status=pollNativeGroupRetirement(world,source,recovery,&reason); }
+        catch (...) { reason="native_exception"; }
+        if (status==GROUP_RETIRE_QUEUED) return false;
+        recovery.retirementPending=false;
+        if (status!=GROUP_RETIRE_COMPLETE) {
+            logNativeGroupRetirement("blocked",recovery.retiringHand,0,reason);
+            return false;
+        }
+        logNativeGroupRetirement("complete",recovery.retiringHand,0,"hand_absent_census_empty_safe");
+        retirementComplete=true;
+    } else {
+        if (NG_READ_TEST("admit.group_safety",!environmentObservedGroupChildSafe(world,source,empty))) return NG_READ_FAIL();
+        if (recovery.pending) return finishPendingNativeGroup(world,source,recovery,expected,wanted,deadline,out);
+    }
+    if (NG_READ_TEST("admit.unresolved_effects",recovery.failed && !retirementComplete)) return NG_READ_FAIL(); // Never clear the latch.
+    if (!retirementComplete) {
+        if (recovery.live && (NG_READ_TEST("admit.live_world_changed",world!=recovery.world) ||
+            NG_READ_TEST("admit.live_group_changed",group!=recovery.group) ||
+            NG_READ_TEST("admit.live_source_changed",!sameNativeSource(source,recovery.source)))) return NG_READ_FAIL();
+        std::auto_ptr<NativeGroupCapsule> original(new NativeGroupCapsule);
+        if (!NG_READ_TEST("admit.capture_original",captureNativeCapsule(world,source,group,*original))) return NG_READ_FAIL();
+        // live retains borrowed native save data, not permanent authority over
+        // the slot's old child. Normal native respawn may have replaced it.
+        // Only the freshly captured member matching expected below may change;
+        // pending/failed operations and source identity remain separate guards.
+        if (original->hasChild && NG_READ_TEST("admit.current_child_safety",
+            !environmentObservedGroupChildSafe(world,source,original->child.hand))) return NG_READ_FAIL();
+        // A completed null-wanted retry may succeed only for the still-empty
+        // same source. Never treat its old hand as authority over a new child.
+        if (!deadline && !wanted && !recovery.failed && !recovery.retirementPending &&
+            !recovery.pending && !recovery.wantedPresent && !recovery.live &&
+            recovery.world==world && recovery.group==group &&
+            sameNativeSource(source,recovery.source) &&
+            (recovery.retiringHand[3] || recovery.retiringHand[4]) &&
+            !memcmp(expected,recovery.expected,20) &&
+            !memcmp(expected,recovery.retiringHand,20)) {
+            NativeEnvironmentGroupChildState after;bool present=false;
+            return !original->hasChild && !resolveObjectByHand(expected) &&
+                environmentObservedGroupChildSafe(world,source,empty) &&
+                readNativeGroupChildSeh(world,source,&after,&present) && !present;
+        }
+        NativeEnvironmentGroupRead beforeRead={};
+        if (deadline && !NG_READ_TEST("admit.original_clock",nativeCapsuleClockAndPose(*original,&beforeRead))) return NG_READ_FAIL();
+        if (!recovery.failed && !recovery.pending && !recovery.retirementPending &&
+            recovery.world==world && recovery.group==group &&
+            sameNativeSource(source,recovery.source) &&
+            !memcmp(expected,recovery.expected,20) &&
+            (wanted!=0)==recovery.wantedPresent &&
+            (!wanted || !memcmp(wanted,&recovery.wanted,sizeof(*wanted))) &&
+            (deadline!=0)==recovery.authoritative &&
+            (!deadline || (recovery.respawnTime==*deadline && beforeRead.respawnTime==*deadline)) &&
+            ((!expected[3] && !expected[4]) || !resolveObjectByHand(expected)) &&
+            original->hasChild==(wanted!=0) &&
+            (!wanted || (recovery.live &&
+                !memcmp(original->child.hand,recovery.live->loadedHand,20) &&
+                sameGroupChild(original->child,*wanted)))) {
+            if (wanted) memcpy(out,original->child.hand,20);
+            return true;
+        }
+        if (NG_READ_TEST("admit.expected_child_mismatch",memcmp(expected,original->hasChild?original->child.hand:empty,20)) ||
+            NG_READ_TEST("admit.expected_child_safety",
+                !environmentObservedGroupChildSafe(world,source,original->hasChild?original->child.hand:empty))) return NG_READ_FAIL();
+        if (original->hasChild && wanted && sameGroupChild(original->child,*wanted) &&
+            (!deadline || beforeRead.respawnTime==*deadline)) {
+            memcpy(out,original->child.hand,20);return true;
+        }
+        if (!original->hasChild && !wanted &&
+            (!deadline || beforeRead.respawnTime==*deadline)) return true;
+        // Room visibility can change for many slots at once. Do not retire a
+        // live child just to toggle it, or fall through to replacement on error.
+        if (deadline && beforeRead.respawnTime==*deadline && original->hasChild && wanted &&
+            environment::groupChildVisibilityOnly(original->child.state,wanted->state)) {
+            NativeEnvironmentGroupChildState adjusted=original->child;
+            adjusted.state.flags=wanted->state.flags;
+            if (sameGroupChild(adjusted,*wanted)) {
+                if (!retainedNativeOwnersCurrent(world,*wanted) || observedNativeGroup(source,0)!=group ||
+                    !environmentObservedGroupChildSafe(world,source,expected)) return false;
+                RootObject* root=resolveObjectByHand(expected);
+                if (!root || root->getDataType()!=ITEM || !root->typeIsAnItem()) return false;
+                static_cast<Item*>(root)->setVisible((wanted->state.flags&ENV_VISIBLE)!=0);
+                NativeEnvironmentGroupRead after={};
+                if (!readNativeGroupReadSeh(world,source,&after) || after.respawnTime!=*deadline ||
+                    !after.hasChild || memcmp(after.child.hand,expected,20) ||
+                    !sameGroupChild(after.child,*wanted) || !environment::same(after.child.state,wanted->state) ||
+                    observedNativeGroup(source,0)!=group || resolveObjectByHand(expected)!=root ||
+                    !environmentObservedGroupChildSafe(world,source,expected)) return false;
+                memcpy(out,expected,20);return true;
+            }
+        }
+        std::auto_ptr<NativeGroupCapsule> desired(new NativeGroupCapsule);
+        if (!NG_READ_TEST("admit.prepare_desired",prepareNativeDesired(world,source,group,wanted,deadline,*original,*desired)) ||
+            NG_READ_TEST("admit.post_prepare_child_safety",
+                !environmentObservedGroupChildSafe(world,source,original->hasChild?original->child.hand:empty)) ||
+            NG_READ_TEST("admit.post_prepare_source_changed",observedNativeGroup(source,0)!=group)) return NG_READ_FAIL();
+        NativeEnvironmentGroupChildState unchanged;bool stillPresent=false;
+        if (!NG_READ_TEST("admit.final_membership",nativeGroupMembership(world,source,group,&unchanged,&stillPresent)) ||
+            NG_READ_TEST("admit.final_presence_changed",stillPresent!=original->hasChild) || (stillPresent &&
+            (NG_READ_TEST("admit.final_hand_changed",memcmp(unchanged.hand,original->child.hand,20)) ||
+             NG_READ_TEST("admit.final_state_changed",!sameGroupChild(unchanged,original->child)))) ||
+            (wanted && !NG_READ_TEST("admit.wanted_owners",retainedNativeOwnersCurrent(world,*wanted)))) return NG_READ_FAIL();
+#ifdef KENSHICOOP_HARNESS
+        recovery.emptyComplete=false; // A new admitted operation invalidates old evidence.
+#endif
+        // Own both validated native envelopes before the first destructive call.
+        if (!NG_READ_TEST("admit.retain_previous_desired",retainNativeBorrowed(recovery.desired,recovery.group,recovery.source))) return NG_READ_FAIL();
+        recovery.desired=desired.release();
+        recovery.prior=recovery.original;
+        recovery.original=original.release();
+#ifdef KENSHICOOP_HARNESS
+        if (deadline && !wanted && recovery.original->hasChild) {
+            recovery.emptyCompleteChild=recovery.original->child;
+            recovery.emptyCompleteOriginalRespawn=beforeRead.respawnTime;
+        } else memset(&recovery.emptyCompleteChild,0,sizeof(recovery.emptyCompleteChild));
+#endif
+        recovery.world=world;recovery.group=group;recovery.source=source;
+        memcpy(recovery.expected,expected,20);
+        recovery.wantedPresent=wanted!=0;
+        recovery.authoritative=deadline!=0;
+        recovery.respawnTime=deadline?*deadline:0;
+        if (wanted) memcpy(&recovery.wanted,wanted,sizeof(*wanted));
+        else memset(&recovery.wanted,0,sizeof(recovery.wanted));
+        recovery.retiring=0;memset(recovery.retiringHand,0,20);
+        recovery.emptyHandoffLoaded=false;
+        recovery.failed=true; // Any escaping native fault retains all three capsules.
+        if (recovery.original->hasChild) {
+            if (!beginNativeGroupRetirement(world,source,recovery)) {
+                logNativeGroupRetirement("blocked",recovery.original->child.hand,-1,"destroy_or_queue_unproved");
+            } else if (deadline && !wanted) {
+                // Native serialise can see EMPTY as soon as destroy unlinks the
+                // child, before group update initializes its empty clock. The
+                // genuine zero-instance loader consumes the owned HOST deadline
+                // now, without a child factory call or a native update/queue pump.
+                try {
+                    const bool loaded=loadNativeCapsuleSeh(world,source,group,recovery.desired,out,&recovery);
+                    NativeEnvironmentGroupRead read={};
+                    recovery.emptyHandoffLoaded=loaded &&
+                        readNativeGroupReadSeh(world,source,&read) && !read.hasChild &&
+                        read.respawnTime==*deadline && observedNativeGroup(source,0)==group &&
+                        !resolveObjectByHand(recovery.retiringHand) &&
+                        world->getIsInKillList(recovery.retiring) &&
+                        retainedNativeOwnersCurrent(world,recovery.original->child) &&
+                        environmentObservedGroupChildSafe(world,source,empty);
+                } catch (...) { recovery.emptyHandoffLoaded=false; }
+            }
+            return false; // Keep every capsule and await real native queue completion; no early ACK.
+        }
+    }
+    if (retirementComplete && !wanted && !deadline) {
+        // Native update owns the post-retirement respawn deadline. Reloading
+        // the earlier empty capsule would restore its stale type83 clock.
+        std::auto_ptr<NativeGroupCapsule> emptyProof(new NativeGroupCapsule);
+        NativeEnvironmentGroupChildState after;bool present=false;
+        bool preserved=false;
+        try {
+            preserved=observedNativeGroup(source,0)==group &&
+                !resolveObjectByHand(recovery.retiringHand) &&
+                environmentObservedGroupChildSafe(world,source,empty) &&
+                retainedNativeOwnersCurrent(world,recovery.original->child) &&
+                captureNativeCapsule(world,source,group,*emptyProof) && !emptyProof->hasChild;
+            if (preserved) {
+                preserved=readNativeGroupChildSeh(world,source,&after,&present) && !present &&
+                    !resolveObjectByHand(recovery.retiringHand) &&
+                    environmentObservedGroupChildSafe(world,source,empty);
+                if (preserved) logNativeGroupClock("retired-empty",world,*emptyProof);
+            }
+        } catch (...) { preserved=false; }
+        if (!preserved) {
+            coop::logLine("[environment-native] GROUP-RECONCILE failed=empty_retirement_readback backupRetained=1 blocked=1 ack=0");
+            return false;
+        }
+        NativeGroupCapsule* retiredLive=recovery.live;
+        recovery.live=0;
+        delete recovery.desired;recovery.desired=0; // This pre-retirement capsule was never loaded.
+        if (recovery.prior) { delete recovery.original;recovery.original=recovery.prior; }
+        recovery.prior=0;recovery.failed=false;
+        retainNativeBorrowed(retiredLive,group,source);
+        return true;
+    }
+    bool applied=false;
+    try {
+        if (retirementComplete && recovery.desired->loadAttempted) {
+            // An early empty load is consumed once. A fault/uncertain readback
+            // cannot become permission to reload it or complete the operation.
+            applied=!wanted && deadline && recovery.emptyHandoffLoaded &&
+                retainedNativeOwnersCurrent(world,recovery.original->child) &&
+                environmentObservedGroupChildSafe(world,source,empty);
+        } else applied=loadNativeCapsuleSeh(world,source,group,recovery.desired,out);
+    } catch (...) { applied=false; }
+    if (!applied && recovery.desired && observedLoadedNativeChild(group,*recovery.desired)) {
+        NativeEnvironmentGroupChildState deferred;
+        RootObject* registered=resolveObjectByHand(recovery.desired->loadedHand);
+        recovery.pending=recovery.desired->activationIssued && registered &&
+            readEnvironmentGroupChildState(static_cast<Item*>(registered),&deferred) &&
+            sameGroupChild(deferred,recovery.desired->child) &&
+            childTemplatesAreGlobal(world,static_cast<Item*>(registered),recovery.desired->child);
+        coop::logLine(recovery.pending ?
+            "[environment-native] GROUP-RECONCILE pending=1 backupRetained=1 ack=0" :
+            "[environment-native] GROUP-RECONCILE failed=1 childRegistered=1 backupRetained=1 blocked=1 ack=0");
+        return false; // Never recreate over a registered/deferred native child.
+    }
+    if (applied) {
+        NativeEnvironmentGroupChildState after;bool present=false;
+        try {
+            applied=readNativeGroupChildSeh(world,source,&after,&present) && present==(wanted!=0) &&
+                (!wanted || (sameGroupChild(after,*wanted) && !memcmp(after.hand,out,20)));
+            NativeEnvironmentGroupRead read={};
+            if (applied && deadline)
+                applied=readNativeGroupReadSeh(world,source,&read) && read.respawnTime==*deadline;
+        } catch (...) { applied=false; }
+    }
+    if (applied) {
+#ifdef KENSHICOOP_HARNESS
+        // Only the real successful retirement/load/readback branch can close
+        // this receipt. No extra native read or call changes completion semantics.
+        recovery.emptyComplete=retirementComplete && deadline && !wanted &&
+            recovery.original && recovery.original->hasChild && recovery.desired &&
+            !memcmp(recovery.expected,recovery.retiringHand,20) &&
+            !memcmp(recovery.expected,recovery.original->child.hand,20) &&
+            !memcmp(recovery.expected,recovery.emptyCompleteChild.hand,20);
+#endif
+        NativeGroupCapsule* retiredLive=recovery.live;
+        recovery.live=recovery.desired;recovery.desired=0;
+        if (recovery.prior) {
+            delete recovery.original;recovery.original=recovery.prior;
+        }
+        recovery.prior=0;recovery.failed=false;
+        retainNativeBorrowed(retiredLive,group,source);
+        return true;
+    }
+    // Native loading may have registered a child before failing. Retain all
+    // source envelopes; an automatic destroy/reload would start another queue.
+    recovery.failed=true;
+    coop::logLine("[environment-native] GROUP-RECONCILE failed=1 backupRetained=1 blocked=1 ack=0");
+    memset(out,0,20);return false;
+}
+bool reconcileNativeGroupChildSeh(GameWorld* world,const NativeEnvironmentGroupSource& source,
+        const unsigned int expected[5],const NativeEnvironmentGroupChildState* wanted,
+        const float* deadline,unsigned int out[5]) {
+    __try { return reconcileNativeGroupChildImpl(world,source,expected,wanted,deadline,out); }
+    __except(GetExceptionCode()==0xe06d7363 ? EXCEPTION_CONTINUE_SEARCH : EXCEPTION_EXECUTE_HANDLER) {
+#ifdef KENSHICOOP_HARNESS
+        if (nativeGroupReadTrace) nativeGroupReadTrace->exception=GetExceptionCode();
+#endif
+        return false;
+    }
+}
+bool nativeGroupMutationUnresolvedSeh(GameWorld* world,const NativeEnvironmentGroupSource& source) {
+    __try {
+        if (InterlockedCompareExchange(&nativeDetachedContractUnresolved,0,0)!=0 ||
+            !world || !world->theFactory || !source.complete || !nativeGroupEpochArmed ||
+            !savedFactoryProcessInstalled || !nativeGroupObservationReady() ||
+            nativeGroupSourceOverflow || nativeBorrowedOverflow ||
+            nativeGroupSourceCount>coop::ENVIRONMENT_ITEMS_MAX ||
+            nativeBorrowedCount>coop::ENVIRONMENT_ITEMS_MAX ||
+            source.identityGeneration!=groundItemIdentityGeneration() ||
+            source.groupHand[0]!=(unsigned int)ITEM_PLACEMENT_GROUP ||
+            !nativeGroupSourceIdentityValid(source)) return true;
+        unsigned int index=0,matches=0;
+        RootObjectBase* group=0;
+        // Do not call observedNativeGroup: it reaps records and mutates authority.
+        for (unsigned int i=0;i<nativeGroupSourceCount;++i) {
+            const NativeEnvironmentGroupRecord& row=nativeGroupSources[i];
+            if (!row.object) continue;
+            if (!nativeGroupSourceIdentityValid(row.source)) return true;
+            const bool sameHand=!memcmp(row.source.groupHand,source.groupHand,20);
+            const bool sameIdentity=sameNativeGroupIdentity(row.source,source);
+            if (!sameHand && !sameIdentity) continue;
+            if (++matches!=1 || !sameNativeSource(row.source,source) ||
+                row.factory!=world->theFactory || !nativeGroupSourceMatches(row.object,row.source)) return true;
+            index=i;group=row.object;
+        }
+        if (matches!=1 || !group) return true;
+        const NativeGroupRecovery& recovery=nativeGroupRecovery[index];
+        if (recovery.failed || recovery.pending || recovery.retirementPending ||
+            recovery.desired || recovery.prior) return true;
+        if ((recovery.world || recovery.group || recovery.original || recovery.live) &&
+            (recovery.world!=world || recovery.group!=group ||
+             !sameNativeSource(recovery.source,source))) return true;
+        for (unsigned int i=0;i<nativeBorrowedCount;++i) {
+            const NativeBorrowedEnvelope& row=nativeBorrowed[i];
+            if (row.uncertainChild &&
+                (row.group==group || !memcmp(row.groupHand,source.groupHand,20))) return true;
+        }
+        // A completed live capsule retains borrowed data, not unresolved effects.
+        return InterlockedCompareExchange(&nativeDetachedContractUnresolved,0,0)!=0 ||
+            source.identityGeneration!=groundItemIdentityGeneration();
+    } __except(GetExceptionCode()==0xe06d7363 ? EXCEPTION_CONTINUE_SEARCH : EXCEPTION_EXECUTE_HANDLER) { return true; }
+}
+void clearNativeGroupSavedAliases() {
+    memset(&nativeGroupSavedAliases,0,sizeof(nativeGroupSavedAliases));
+    for (unsigned int i=0;i<nativeGroupSourceCount;++i)
+        memset(&nativeGroupSources[i].savedIdentity,0,sizeof(nativeGroupSources[i].savedIdentity));
+}
+bool nativeGroupSavedAliasTextValid(const char* text) {
+    return text && text[0] && memchr(text,0,128)!=0;
+}
+bool nativeGroupSavedAliasLeafValid(const char* text) {
+    return nativeGroupSavedAliasTextValid(text) && !strpbrk(text,"/\\:") &&
+        strcmp(text,".") && strcmp(text,"..");
+}
+bool nativeGroupSavedAliasScopeMatches() {
+    return nativeGroupSavedAliases.active && !nativeGroupSavedAliases.rejected &&
+        nativeGroupSavedAliases.world && nativeGroupSavedAliases.factory &&
+        nativeGroupSavedAliases.world->theFactory==nativeGroupSavedAliases.factory &&
+        nativeGroupSavedAliases.generation &&
+        nativeGroupSavedAliases.generation==groundItemIdentityGeneration() &&
+        nativeGroupSavedAliases.revision==nativeEnvironmentGroupSourceRevision() &&
+        nativeGroupSavedAliases.count==nativeGroupSourceCount &&
+        nativeGroupSourceCount<=coop::ENVIRONMENT_ITEMS_MAX &&
+        !nativeGroupSourceOverflow && !nativeBorrowedOverflow && nativeGroupEpochArmed &&
+        savedFactoryProcessInstalled && nativeGroupObservationReady() &&
+        nativeGroupSavedIdentityObserversReady();
+}
+bool nativeGroupSavedAliasSetMatches(bool requireSaved) {
+    __try {
+        if (!nativeGroupSavedAliasScopeMatches() ||
+            !nativeGroupSavedAliases.factory->todoList.empty() ||
+            !nativeGroupSavedAliases.world->sysMessageList.empty()) return false;
+        for (unsigned int i=0;i<nativeGroupSourceCount;++i) {
+            const NativeEnvironmentGroupRecord& row=nativeGroupSources[i];
+            if (!row.object) continue;
+            if (!row.producerComplete || row.factory!=nativeGroupSavedAliases.factory ||
+                row.source.identityGeneration!=nativeGroupSavedAliases.generation ||
+                !nativeGroupSavedAliasTextValid(row.source.groupSID) ||
+                !nativeGroupSavedAliasTextValid(row.source.sourceName) ||
+                !nativeGroupSavedAliasTextValid(row.source.instanceID) ||
+                !nativeGroupSourceMatches(row.object,row.source)) return false;
+            const NativeEnvironmentGroupSavedIdentity& saved=row.savedIdentity;
+            if (requireSaved && (!saved.staged || !saved.confirmed || !saved.container ||
+                !nativeGroupSavedAliasLeafValid(saved.sourceName) ||
+                !nativeGroupSavedAliasTextValid(saved.instanceID))) return false;
+            // ponytail: bounded 1024-row transaction; no heap index to maintain.
+            for (unsigned int j=0;j<i;++j) {
+                const NativeEnvironmentGroupRecord& other=nativeGroupSources[j];
+                if (!other.object) continue;
+                if (other.object==row.object ||
+                    !memcmp(other.source.groupHand,row.source.groupHand,sizeof(row.source.groupHand)))
+                    return false;
+                if (requireSaved && !strcmp(other.savedIdentity.sourceName,saved.sourceName) &&
+                    !strcmp(other.savedIdentity.instanceID,saved.instanceID) &&
+                    !strcmp(other.source.groupSID,row.source.groupSID)) return false;
+            }
+        }
+        return nativeGroupSavedAliasScopeMatches();
+    } __except(GetExceptionCode()==0xe06d7363 ? EXCEPTION_CONTINUE_SEARCH : EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+bool beginNativeGroupSavedAliasesSeh(GameWorld* world) {
+    __try {
+        if (!world || !world->theFactory) return false;
+        nativeGroupSavedAliases.world=world;nativeGroupSavedAliases.factory=world->theFactory;
+        nativeGroupSavedAliases.generation=groundItemIdentityGeneration();
+        nativeGroupSavedAliases.revision=nativeEnvironmentGroupSourceRevision();
+        nativeGroupSavedAliases.count=nativeGroupSourceCount;
+        nativeGroupSavedAliases.active=true;
+        return nativeGroupSavedAliasSetMatches(false);
+    } __except(GetExceptionCode()==0xe06d7363 ? EXCEPTION_CONTINUE_SEARCH : EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+bool stageNativeGroupSavedIdentitySeh(const void* object,const unsigned int groupHand[5],
+        unsigned int identityGeneration,const void* container,const char* groupSID,
+        const char* instanceID,bool complete) {
+    __try {
+        if (!complete || !nativeGroupSavedAliasScopeMatches() || !object || !groupHand ||
+            !container || identityGeneration!=nativeGroupSavedAliases.generation ||
+            !nativeGroupSavedAliasTextValid(groupSID) ||
+            !nativeGroupSavedAliasTextValid(instanceID)) return false;
+        NativeEnvironmentGroupRecord* match=0;
+        for (unsigned int i=0;i<nativeGroupSourceCount;++i) {
+            NativeEnvironmentGroupRecord& row=nativeGroupSources[i];
+            if (!row.object) continue;
+            const bool sameObject=row.object==object;
+            const bool sameHand=!memcmp(row.source.groupHand,groupHand,sizeof(row.source.groupHand));
+            if (!sameObject && !sameHand) continue;
+            if (match || !sameObject || !sameHand) return false;
+            match=&row;
+        }
+        if (!match || !match->producerComplete || match->savedIdentity.staged ||
+            match->factory!=nativeGroupSavedAliases.factory ||
+            match->source.identityGeneration!=identityGeneration ||
+            strcmp(match->source.groupSID,groupSID) ||
+            !nativeGroupSourceMatches(match->object,match->source)) return false;
+        NativeEnvironmentGroupSavedIdentity& saved=match->savedIdentity;
+        memcpy(saved.instanceID,instanceID,strlen(instanceID)+1);
+        saved.container=container;saved.staged=true;
+        return nativeGroupSavedAliasScopeMatches();
+    } __except(GetExceptionCode()==0xe06d7363 ? EXCEPTION_CONTINUE_SEARCH : EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+bool confirmNativeGroupSavedContainerSeh(const void* container,const char* savedFileLeaf,
+        bool saveSucceeded) {
+    __try {
+        if (!nativeGroupSavedAliasScopeMatches() || !container) return false;
+        bool found=false;
+        for (unsigned int i=0;i<nativeGroupSourceCount;++i) {
+            const NativeEnvironmentGroupSavedIdentity& saved=nativeGroupSources[i].savedIdentity;
+            if (!saved.staged || saved.container!=container) continue;
+            if (saved.confirmed) return false;
+            found=true;
+        }
+        // Other native containers are irrelevant unless they overwrite a witnessed namespace.
+        if (!saveSucceeded || !nativeGroupSavedAliasLeafValid(savedFileLeaf)) return false;
+        for (unsigned int i=0;i<nativeGroupSourceCount;++i) {
+            const NativeEnvironmentGroupSavedIdentity& saved=nativeGroupSources[i].savedIdentity;
+            if (saved.confirmed && saved.container!=container &&
+                !strcmp(saved.sourceName,savedFileLeaf)) return false;
+        }
+        if (!found) return true;
+        const size_t leafBytes=strlen(savedFileLeaf)+1;
+        for (unsigned int i=0;i<nativeGroupSourceCount;++i) {
+            NativeEnvironmentGroupSavedIdentity& saved=nativeGroupSources[i].savedIdentity;
+            if (!saved.staged || saved.container!=container) continue;
+            memcpy(saved.sourceName,savedFileLeaf,leafBytes);
+            saved.confirmed=true;
+        }
+        return nativeGroupSavedAliasScopeMatches();
+    } __except(GetExceptionCode()==0xe06d7363 ? EXCEPTION_CONTINUE_SEARCH : EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+}
+u64 nativeEnvironmentGroupSourceRevision() {
+    const LONG64 revision=InterlockedCompareExchange64(&nativeGroupSourceRevision,0,0);
+    return revision>0?(u64)revision:0;
+}
+bool beginNativeEnvironmentGroupSavedAliases(GameWorld* world) {
+    if (!savedGroundLockReady) return false;
+    SavedGroundLockGuard guard;
+    if (nativeGroupSavedAliases.active) {
+        nativeGroupSavedAliases.rejected=true;return false;
+    }
+    clearNativeGroupSavedAliases();
+    bool begun=false;
+    try {
+        reapNativeGroupSources();
+        begun=beginNativeGroupSavedAliasesSeh(world);
+    } catch (...) {}
+    if (!begun) clearNativeGroupSavedAliases();
+    return begun;
+}
+void abortNativeEnvironmentGroupSavedAliases() {
+    if (!savedGroundLockReady) return;
+    SavedGroundLockGuard guard;
+    if (nativeGroupSavedAliases.active) clearNativeGroupSavedAliases();
+}
+bool nativeEnvironmentGroupSavedAliasesActive() {
+    if (!savedGroundLockReady) return false;
+    SavedGroundLockGuard guard;
+    return nativeGroupSavedAliases.active;
+}
+void rejectNativeEnvironmentGroupSavedAliases() {
+    if (!savedGroundLockReady) return;
+    SavedGroundLockGuard guard;
+    if (nativeGroupSavedAliases.active) nativeGroupSavedAliases.rejected=true;
+}
+void stageNativeEnvironmentGroupSavedIdentity(const void* object,const unsigned int groupHand[5],
+        unsigned int identityGeneration,const void* container,const char* groupSID,
+        const char* instanceID,bool complete) {
+    if (!savedGroundLockReady) return;
+    SavedGroundLockGuard guard;
+    if (!nativeGroupSavedAliases.active || nativeGroupSavedAliases.rejected) return;
+    bool staged=false;
+    try {
+        staged=stageNativeGroupSavedIdentitySeh(object,groupHand,identityGeneration,
+            container,groupSID,instanceID,complete);
+    } catch (...) {}
+    if (!staged) nativeGroupSavedAliases.rejected=true;
+}
+void confirmNativeEnvironmentGroupSavedContainer(const void* container,const char* savedFileLeaf,
+        bool saveSucceeded) {
+    if (!savedGroundLockReady) return;
+    SavedGroundLockGuard guard;
+    if (!nativeGroupSavedAliases.active || nativeGroupSavedAliases.rejected) return;
+    bool confirmed=false;
+    try { confirmed=confirmNativeGroupSavedContainerSeh(container,savedFileLeaf,saveSucceeded); }
+    catch (...) {}
+    if (!confirmed) nativeGroupSavedAliases.rejected=true;
+}
+bool sealNativeEnvironmentGroupSavedAliases(GameWorld* world) {
+    if (!savedGroundLockReady) return false;
+    SavedGroundLockGuard guard;
+    bool complete=false;
+    try {
+        complete=world==nativeGroupSavedAliases.world && nativeGroupSavedAliasSetMatches(true);
+    } catch (...) {}
+    if (!complete) {
+        if (nativeGroupSavedAliases.active) nativeGroupSavedAliases.rejected=true;
+        return false;
+    }
+    // Every fallible/native read and the entire uniqueness pass precede promotion.
+    // The lock excludes registry edits; firstTime, hands, SID and factory stay provenance.
+    for (unsigned int i=0;i<nativeGroupSourceCount;++i) {
+        NativeEnvironmentGroupRecord& row=nativeGroupSources[i];
+        if (!row.object) continue;
+        memcpy(row.source.sourceName,row.savedIdentity.sourceName,sizeof(row.source.sourceName));
+        memcpy(row.source.instanceID,row.savedIdentity.instanceID,sizeof(row.source.instanceID));
+        memset(&row.source.placement,0,sizeof(row.source.placement));
+        row.source.complete=true;
+    }
+    // Reset invalidates the epoch before taking this lock. Old-scoped records
+    // cannot certify that new epoch, even if reset crossed the allocation-free copy.
+    if (nativeGroupSavedAliases.generation!=groundItemIdentityGeneration() ||
+        nativeGroupSavedAliases.revision!=nativeEnvironmentGroupSourceRevision() ||
+        nativeGroupSavedAliases.count!=nativeGroupSourceCount) {
+        nativeGroupSavedAliases.rejected=true;return false;
+    }
+    publishNativeGroupSourceChange();
+    clearNativeGroupSavedAliases();
+    return true;
+}
+bool readNativeEnvironmentGroupChild(GameWorld* world,const NativeEnvironmentGroupSource& source,
+        NativeEnvironmentGroupChildState* out,bool* hasChild) {
+    if (out) memset(out,0,sizeof(*out));
+    if (hasChild) *hasChild=false;
+    if (!out || !hasChild) return false;
+    bool read=false;
+    try { read=readNativeGroupChildSeh(world,source,out,hasChild); } catch (...) {}
+    if (!read) { memset(out,0,sizeof(*out));*hasChild=false; }
+    return read;
+}
+bool captureNativeEnvironmentGroups(GameWorld* world,std::vector<NativeEnvironmentGroupRead>& out) {
+#ifdef KENSHICOOP_HARNESS
+    NativeGroupReadTraceScope trace;
+#endif
+    out.clear();
+    if (NG_READ_TEST("capture.world_missing",!world) ||
+        NG_READ_TEST("capture.saved_lock_unready",!savedGroundLockReady) ||
+        NG_READ_TEST("capture.factory_hook_unready",!savedFactoryProcessInstalled) ||
+        NG_READ_TEST("capture.epoch_unarmed",!nativeGroupEpochArmed) ||
+        NG_READ_TEST("capture.observation_unready",!nativeGroupObservationReady()) ||
+        NG_READ_TEST("capture.factory_missing",!world->theFactory) ||
+        NG_READ_TEST("capture.borrowed_capacity",!reapNativeBorrowed())) return false;
+    static GroundItemRow rows[coop::ENVIRONMENT_ITEMS_MAX];
+    GroundItemCensusStatus census;
+    const unsigned int n=NG_READ_TEST("capture.initial_census",
+        captureLoadedEnvironmentItemCandidates(world,rows,coop::ENVIRONMENT_ITEMS_MAX,&census));
+    if (NG_READ_TEST("capture.census_incomplete",!census.complete) ||
+        NG_READ_TEST("capture.census_overflow",census.overflow) ||
+        NG_READ_TEST("capture.census_unresolved",census.unresolved) ||
+        NG_READ_TEST("capture.census_fault",census.fault) ||
+        NG_READ_TEST("capture.census_unavailable",census.unavailable) ||
+        NG_READ_TEST("capture.census_capacity",n>=coop::ENVIRONMENT_ITEMS_MAX)) return false;
+    std::vector<NativeEnvironmentGroupSource> sources;
+    std::vector<RootObjectBase*> excluded;
+    unsigned int generation=0,count=0;
+    u64 revision=0;
+    {
+        SavedGroundLockGuard guard;
+        reapNativeGroupSources();
+        if (NG_READ_TEST("capture.source_overflow",nativeGroupSourceOverflow) ||
+            NG_READ_TEST("capture.borrowed_overflow",nativeBorrowedOverflow) ||
+            NG_READ_TEST("capture.borrowed_count_cap",nativeBorrowedCount>=coop::ENVIRONMENT_ITEMS_MAX)) return false;
+        generation=groundItemIdentityGeneration();count=nativeGroupSourceCount;
+        if (NG_READ_TEST("capture.source_count_cap",count>coop::ENVIRONMENT_ITEMS_MAX)) return false;
+        sources.reserve(count);
+        excluded.reserve(count);
+        // Resolve each census child once, not once for every observed group.
+        // This index lives only for this capture; the closing census and live
+        // ownership/membership checks below still certify the complete result.
+        static const void* playerOwnedChildGroups[coop::ENVIRONMENT_ITEMS_MAX];
+        unsigned int playerOwnedChildGroupCount=0;
+        for (unsigned int j=0;j<n;++j) {
+            NG_READ_HAND(rows[j].hand,false);
+            RootObject* object=NG_READ_TEST("capture.ownership_resolve_child",resolveObjectByHand(rows[j].hand));
+            if (NG_READ_TEST("capture.ownership_child_missing",!object) ||
+                NG_READ_TEST("capture.ownership_child_not_item",!object->typeIsAnItem())) return false;
+            Item* item=static_cast<Item*>(object);
+            const void* memberGroup=0;
+            if (NG_READ_TEST("capture.ownership_item_group_read",!readNativeItemGroup(item,&memberGroup))) return false;
+            if (memberGroup && NG_READ_TEST("capture.child_ownership",nativePlayerOwnedChild(world,item)))
+                playerOwnedChildGroups[playerOwnedChildGroupCount++]=memberGroup;
+        }
+        std::sort(playerOwnedChildGroups,playerOwnedChildGroups+playerOwnedChildGroupCount,
+            std::less<const void*>());
+        for (unsigned int i=0;i<count;++i) {
+            const NativeEnvironmentGroupRecord& row=nativeGroupSources[i];
+            if (!row.object) continue;
+            NG_READ_SOURCE(row.source);
+            if (NG_READ_TEST("capture.source_hand_resolution",!nativeGroupHandResolves(row.source.groupHand,row.object))) return false;
+            bool ownershipComplete=false;
+            bool playerOwned=NG_READ_TEST("capture.group_ownership",
+                nativePlayerOwnedGroup(world,row.object,row.source,&ownershipComplete));
+            if (NG_READ_TEST("capture.group_ownership_incomplete",!ownershipComplete)) return false;
+            if (!playerOwned)
+                playerOwned=std::binary_search(playerOwnedChildGroups,
+                    playerOwnedChildGroups+playerOwnedChildGroupCount,
+                    static_cast<const void*>(row.object),std::less<const void*>());
+            if (playerOwned) { excluded.push_back(row.object);continue; }
+            if (NG_READ_TEST("capture.source_incomplete",!row.source.complete) ||
+                NG_READ_TEST("capture.source_identity_invalid",!nativeGroupSourceIdentityValid(row.source)) ||
+                NG_READ_TEST("capture.source_generation_changed",row.source.identityGeneration!=generation)) return false;
+            sources.push_back(row.source);
+        }
+        revision=nativeEnvironmentGroupSourceRevision();
+    }
+    try {
+        std::vector<NativeEnvironmentGroupRead> reads;
+        reads.reserve(sources.size());
+        for (size_t i=0;i<sources.size();++i) {
+            NativeEnvironmentGroupRead read={};
+            // Reuse only this invocation's complete bounded census. Each native
+            // read still checks live handles, member state and capsule ownership.
+            if (!readNativeGroupReadSeh(world,sources[i],&read,rows,n)) return false;
+            for (size_t j=0;j<reads.size();++j)
+                if (NG_READ_TEST("capture.duplicate_saved_identity",
+                    sameNativeGroupIdentity(read.source,reads[j].source))) return false;
+            reads.push_back(read);
+        }
+        static GroundItemRow confirmed[coop::ENVIRONMENT_ITEMS_MAX];
+        GroundItemCensusStatus finalCensus;
+        const unsigned int finalCount=NG_READ_TEST("capture.final_census",
+            captureLoadedEnvironmentItemCandidates(world,confirmed,coop::ENVIRONMENT_ITEMS_MAX,&finalCensus));
+        if (NG_READ_TEST("closure.census_incomplete",!finalCensus.complete) ||
+            NG_READ_TEST("closure.census_overflow",finalCensus.overflow) ||
+            NG_READ_TEST("closure.census_unresolved",finalCensus.unresolved) ||
+            NG_READ_TEST("closure.census_fault",finalCensus.fault) ||
+            NG_READ_TEST("closure.census_unavailable",finalCensus.unavailable) ||
+            NG_READ_TEST("closure.census_count_changed",finalCount!=n) ||
+            NG_READ_TEST("closure.active_zones_changed",finalCensus.activeZones!=census.activeZones) ||
+            NG_READ_TEST("closure.loaded_zones_changed",finalCensus.loadedZones!=census.loadedZones) ||
+            NG_READ_TEST("closure.loading_zones_changed",finalCensus.loadingZones!=census.loadingZones) ||
+            NG_READ_TEST("closure.no_content_zones_changed",finalCensus.noContentZones!=census.noContentZones) ||
+            NG_READ_TEST("closure.registry_items_changed",finalCensus.registryItems!=census.registryItems) ||
+            NG_READ_TEST("closure.ground_items_changed",finalCensus.groundItems!=census.groundItems) ||
+            NG_READ_TEST("closure.not_ground_changed",finalCensus.notGround!=census.notGround) ||
+            NG_READ_TEST("closure.inventory_items_changed",finalCensus.inventoryItems!=census.inventoryItems) ||
+            NG_READ_TEST("closure.equipped_items_changed",finalCensus.equippedItems!=census.equippedItems)) return false;
+        for (unsigned int i=0;i<n;++i) {
+            const GroundItemRow& before=rows[i];
+            const GroundItemRow& after=confirmed[i];
+            NG_READ_HAND(before.hand,false);
+            if (NG_READ_TEST("closure.census_hand_changed",memcmp(before.hand,after.hand,20)) ||
+                NG_READ_TEST("closure.census_zone_x_changed",before.zoneX!=after.zoneX) ||
+                NG_READ_TEST("closure.census_zone_y_changed",before.zoneY!=after.zoneY) ||
+                NG_READ_TEST("closure.census_floor_changed",before.floor!=after.floor) ||
+                NG_READ_TEST("closure.census_x_changed",before.x!=after.x) ||
+                NG_READ_TEST("closure.census_y_changed",before.y!=after.y) ||
+                NG_READ_TEST("closure.census_z_changed",before.z!=after.z) ||
+                NG_READ_TEST("closure.census_on_ground_changed",before.nativeOnGround!=after.nativeOnGround)) return false;
+        }
+        const unsigned int empty[5]={0};
+        for (size_t i=0;i<reads.size();++i) {
+            NG_READ_SOURCE(sources[i]);
+            RootObjectBase* group=NG_READ_TEST("closure.resolve_group",observedNativeGroup(sources[i],0));
+            const unsigned int* childHand=reads[i].hasChild?reads[i].child.hand:empty;
+            unsigned int room[5]={0};
+            NG_READ_HAND(childHand,true);
+            if (NG_READ_TEST("closure.group_missing",!group) ||
+                NG_READ_TEST("closure.group_player_owned_or_unreadable",nativePlayerOwnedGroup(world,group,sources[i])) ||
+                !readNativeGroupRoom(group,room)) return false;
+            NG_READ_ROOMS(room,reads[i].insideBuilding);
+            if (NG_READ_TEST("closure.group_room_changed",memcmp(room,reads[i].insideBuilding,20)) ||
+                NG_READ_TEST("closure.child_safety",!environmentObservedGroupChildReadSafe(world,sources[i],childHand))) return false;
+            if (!reads[i].hasChild) continue;
+            RootObject* current=resolveObjectByHand(childHand);
+            NativeEnvironmentGroupChildState actual;
+            if (NG_READ_TEST("closure.child_missing",!current) ||
+                NG_READ_TEST("closure.child_type",current->getDataType()!=ITEM) ||
+                NG_READ_TEST("closure.child_not_item",!current->typeIsAnItem()) ||
+                NG_READ_TEST("closure.child_state",!readEnvironmentGroupChildState(static_cast<Item*>(current),&actual)) ||
+                NG_READ_TEST("closure.child_state_changed",!sameGroupChild(actual,reads[i].child))) return false;
+        }
+        // Every current group child in the complete loaded item census must
+        // correspond to one of these exact factory results.
+        for (unsigned int i=0;i<n;++i) {
+#ifdef KENSHICOOP_HARNESS
+            NativeEnvironmentGroupSource unknown={};
+            NG_READ_SOURCE(unknown);
+#endif
+            NG_READ_HAND(confirmed[i].hand,false);
+            RootObject* object=NG_READ_TEST("closure.coverage_resolve_child",resolveObjectByHand(confirmed[i].hand));
+            if (NG_READ_TEST("closure.coverage_child_missing",!object) ||
+                NG_READ_TEST("closure.coverage_child_not_item",!object->typeIsAnItem())) return false;
+            Item* item=static_cast<Item*>(object);
+            const void* memberGroup=0;
+            if (NG_READ_TEST("closure.coverage_item_group_read",!readNativeItemGroup(item,&memberGroup))) return false;
+            if (!memberGroup) continue;
+            if (nativePlayerOwnedChild(world,item)) continue;
+            bool playerGroup=false;
+            for (size_t j=0;j<excluded.size();++j)
+                if (memberGroup==static_cast<const void*>(excluded[j])) {
+                    playerGroup=true;break;
+                }
+            if (playerGroup) continue;
+            NativeEnvironmentGroupSource source={};
+            if (NG_READ_TEST("closure.coverage_source_read",!readNativeEnvironmentGroupSource(memberGroup,&source))) return false;
+            NG_READ_SOURCE(source);
+            NG_READ_HAND(confirmed[i].hand,true);
+            bool matched=false;
+            for (size_t j=0;j<reads.size();++j)
+                if (sameNativeSource(source,reads[j].source) && reads[j].hasChild &&
+                    !memcmp(confirmed[i].hand,reads[j].child.hand,20)) { matched=true;break; }
+            if (NG_READ_TEST("closure.group_child_not_covered",!matched)) return false;
+        }
+        if (NG_READ_TEST("closure.identity_generation_changed",groundItemIdentityGeneration()!=generation) ||
+            NG_READ_TEST("closure.source_count_changed",nativeGroupSourceCount!=count) ||
+            NG_READ_TEST("closure.source_revision_changed",nativeEnvironmentGroupSourceRevision()!=revision) ||
+            NG_READ_TEST("closure.source_overflow",nativeGroupSourceOverflow) ||
+            NG_READ_TEST("closure.factory_work_pending",!world->theFactory->todoList.empty()) ||
+            NG_READ_TEST("closure.system_messages_pending",!world->sysMessageList.empty())) return false;
+        out.swap(reads);
+#ifdef KENSHICOOP_HARNESS
+        trace.complete=true;
+#endif
+        return true;
+    } catch (...) { out.clear();return false; }
+}
+#undef NG_READ_TEST
+#undef NG_READ_NULL
+#undef NG_READ_FAIL
+#undef NG_READ_SOURCE
+#undef NG_READ_HAND
+#undef NG_READ_ROOMS
+bool readNativeEnvironmentGroupByIdentity(GameWorld* world,const char* sourceName,
+        const char* instanceID,const char* groupSID,const EnvironmentGroupPlacement& placement,
+        NativeEnvironmentGroupRead* out) {
+    if (out) memset(out,0,sizeof(*out));
+    if (!world || !out || !sourceName || !instanceID || !groupSID || !sourceName[0] ||
+        !instanceID[0] || !groupSID[0] || !memchr(sourceName,0,128) ||
+        !memchr(instanceID,0,128) || !memchr(groupSID,0,128) ||
+        !environment::groupPlacementValid(placement) ||
+        !savedGroundLockReady || !savedFactoryProcessInstalled ||
+        !nativeGroupEpochArmed || !nativeGroupObservationReady() ||
+        !world->theFactory || !world->theFactory->todoList.empty() ||
+        !world->sysMessageList.empty() || !reapNativeBorrowed()) return false;
+    NativeEnvironmentGroupSource selected={};
+    RootObjectBase* object=0;
+    unsigned int count=0,generation=0,matches=0,index=0;
+    u64 revision=0;
+    {
+        SavedGroundLockGuard guard;
+        reapNativeGroupSources();
+        if (nativeGroupSourceOverflow || nativeBorrowedOverflow) return false;
+        generation=groundItemIdentityGeneration();
+        count=nativeGroupSourceCount;
+        revision=nativeEnvironmentGroupSourceRevision();
+        for (unsigned int i=0;i<count;++i) {
+            const NativeEnvironmentGroupRecord& row=nativeGroupSources[i];
+            if (!row.object) continue;
+            if (!nativeGroupSourceIdentityValid(row.source)) return false;
+            if (strcmp(row.source.sourceName,sourceName) ||
+                strcmp(row.source.instanceID,instanceID) ||
+                strcmp(row.source.groupSID,groupSID) ||
+                environment::compareGroupPlacement(row.source.placement,placement)) continue;
+            if (++matches!=1 || !row.source.complete ||
+                row.source.identityGeneration!=generation ||
+                !nativeGroupHandResolves(row.source.groupHand,row.object) ||
+                !nativeGroupSourceMatches(row.object,row.source) ||
+                nativePlayerOwnedGroup(world,row.object,row.source)) return false;
+            selected=row.source;object=row.object;index=i;
+        }
+    }
+    bool read=false;
+    try { read=matches==1 && readNativeGroupReadSeh(world,selected,out); }
+    catch (...) { read=false; }
+    if (!read) {
+        memset(out,0,sizeof(*out));return false;
+    }
+    {
+        unsigned int room[5]={0};
+        if (!readNativeGroupRoom(object,room) || memcmp(room,out->insideBuilding,20)) {
+            memset(out,0,sizeof(*out));return false;
+        }
+        SavedGroundLockGuard guard;
+        if (groundItemIdentityGeneration()!=generation ||
+            nativeGroupSourceCount!=count || nativeEnvironmentGroupSourceRevision()!=revision ||
+            nativeGroupSourceOverflow || nativeBorrowedOverflow ||
+            index>=nativeGroupSourceCount || nativeGroupSources[index].object!=object ||
+            !sameNativeSource(nativeGroupSources[index].source,selected) ||
+            !nativeGroupSourceMatches(object,selected) ||
+            nativePlayerOwnedGroup(world,object,selected) ||
+            !world->theFactory->todoList.empty() || !world->sysMessageList.empty()) {
+            memset(out,0,sizeof(*out));return false;
+        }
+    }
+    return true;
+}
+bool reconcileNativeEnvironmentGroupChild(GameWorld* world,const NativeEnvironmentGroupSource& source,
+        const unsigned int expected[5],const NativeEnvironmentGroupChildState* wanted,unsigned int out[5]) {
+    if (!out) return false;
+    memset(out,0,20);
+    bool reconciled=false;
+    try { reconciled=reconcileNativeGroupChildSeh(world,source,expected,wanted,0,out); } catch (...) {}
+    if (!reconciled) {
+        memset(out,0,20);
+        coop::logLine("[environment-native] GROUP-RECONCILE result=failed ack=0");
+    }
+    return reconciled;
+}
+bool reconcileAuthoritativeNativeEnvironmentGroup(GameWorld* world,
+        const NativeEnvironmentGroupSource& source,const unsigned int expected[5],
+        const NativeEnvironmentGroupChildState* wanted,float respawnTime,unsigned int out[5]) {
+#ifdef KENSHICOOP_HARNESS
+    NativeGroupReadTraceScope trace(&source,expected);
+#endif
+    if (!out) return false;
+    memset(out,0,20);
+    if (!_finite(respawnTime) || (wanted && wanted->state.group.present)) {
+#ifdef KENSHICOOP_HARNESS
+        nativeGroupReadStage(!_finite(respawnTime)?"adapter.deadline_nonfinite":"adapter.child_group_descriptor");
+        nativeGroupReadRejected();
+#endif
+        return false;
+    }
+    bool reconciled=false;
+    try { reconciled=reconcileNativeGroupChildSeh(world,source,expected,wanted,&respawnTime,out); }
+    catch (...) {
+#ifdef KENSHICOOP_HARNESS
+        trace.trace.cppException=true;
+#endif
+    }
+    if (!reconciled) memset(out,0,20);
+#ifdef KENSHICOOP_HARNESS
+    trace.complete=reconciled;
+#endif
+    return reconciled;
+}
+bool nativeEnvironmentGroupChildPending(const NativeEnvironmentGroupSource& source) {
+    __try {
+        unsigned int index=0;
+        RootObjectBase* group=observedNativeGroup(source,&index);
+        if (!group || (group->owner && group->owner->isPlayer)) return false;
+        const NativeGroupRecovery& recovery=nativeGroupRecovery[index];
+        if (recovery.retirementPending)
+            return recovery.failed && recovery.world && recovery.group==group &&
+                sameNativeSource(source,recovery.source) && recovery.retiring &&
+                recovery.original && recovery.desired && recovery.original->hasChild &&
+                !memcmp(recovery.retiringHand,recovery.original->child.hand,20);
+        if (!recovery.pending || !recovery.original || !recovery.desired ||
+            recovery.group!=group || !sameNativeSource(source,recovery.source) ||
+            !recovery.desired->activationIssued || !observedLoadedNativeChild(group,*recovery.desired)) return false;
+        RootObject* object=resolveObjectByHand(recovery.desired->loadedHand);
+        NativeEnvironmentGroupChildState actual;
+        return object && !(object->owner && object->owner->isPlayer) &&
+            readEnvironmentGroupChildState(static_cast<Item*>(object),&actual) &&
+            sameGroupChild(actual,recovery.desired->child);
+    } __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+#ifdef KENSHICOOP_HARNESS
+static bool observeNativeEnvironmentGroupEmptyPendingImpl(GameWorld* world,const NativeEnvironmentGroupSource& source,
+        const unsigned int expected[5],const EnvironmentItemObject& desired) {
+        unsigned int index=0;
+        RootObjectBase* group=observedNativeGroup(source,&index);
+        if (!world || !expected || !(expected[3]|expected[4]) || !group ||
+            !nativeEnvironmentGroupChildPending(source)) return false;
+        const NativeGroupRecovery& recovery=nativeGroupRecovery[index];
+        if (!recovery.retirementPending || !recovery.failed || recovery.world!=world ||
+            recovery.group!=group || !sameNativeSource(source,recovery.source) ||
+            !recovery.authoritative || recovery.wantedPresent || !recovery.retiring ||
+            !recovery.original || !recovery.original->hasChild || !recovery.desired ||
+            recovery.desired->hasChild ||
+            (recovery.desired->loadAttempted && !recovery.emptyHandoffLoaded) ||
+            memcmp(expected,recovery.expected,20) || memcmp(expected,recovery.retiringHand,20) ||
+            memcmp(expected,recovery.original->child.hand,20) ||
+            !desired.group.present || desired.group.occupied ||
+            strcmp(desired.group.source,source.sourceName) || strcmp(desired.group.instance,source.instanceID) ||
+            strcmp(desired.group.sid,source.groupSID) ||
+            !environment::groupPlacementValid(desired.group.placement) ||
+            environment::compareGroupPlacement(desired.group.placement,source.placement) ||
+            recovery.respawnTime!=desired.group.respawnTime) return false;
+        // Pending describes the retained adapter operation, not just the native
+        // kill queue. After native disposal but before normal finalization, a
+        // loaded capsule still needs fresh full membership/pose/clock proof.
+        NativeGroupCapsule& capsule=*recovery.desired;
+        const bool queued=world->getIsInKillList(recovery.retiring);
+        if (!queued && !capsule.loadAttempted) return false;
+        if (!capsule.save.get() || capsule.save->dataSource!=&capsule.source || !capsule.save->instance ||
+            capsule.source.name!=source.sourceName) return false;
+        GameData* state=findNativeGroupState(capsule.save.get());
+        if (!state || state->type!=ITEM_PLACEMENT_GROUP ||
+            state->getSourceContainer()!=&capsule.source || !state->instances.empty()) return false;
+        if (capsule.loadAttempted) {
+            const unsigned int empty[5]={0};
+            NativeEnvironmentGroupRead actual={};
+            if (!nativeCapsuleEnvelopeOwned(capsule,source) ||
+                capsule.activationIssued || capsule.loadedObject || memcmp(capsule.loadedHand,empty,20) ||
+                resolveObjectByHand(expected) ||
+                !readNativeGroupReadSeh(world,source,&actual) || actual.hasChild ||
+                actual.respawnTime!=desired.group.respawnTime ||
+                actual.x!=desired.group.x || actual.y!=desired.group.y || actual.z!=desired.group.z ||
+                actual.rotationW!=desired.group.rotationW || actual.rotationX!=desired.group.rotationX ||
+                actual.rotationY!=desired.group.rotationY || actual.rotationZ!=desired.group.rotationZ ||
+                observedNativeGroup(source,0)!=group || resolveObjectByHand(expected) ||
+                world->getIsInKillList(recovery.retiring)!=queued ||
+                !retainedNativeOwnersCurrent(world,recovery.original->child) ||
+                !environmentObservedGroupChildReadSafe(world,source,empty) ||
+                (!queued && !environmentObservedGroupChildSafe(world,source,empty))) return false;
+        }
+        const auto deadline=state->fdata.find("respawn time");
+        const Ogre::Vector3& p=capsule.save->instance->pos;
+        const Ogre::Quaternion& q=capsule.save->instance->rot;
+        const bool closed=deadline!=state->fdata.end() && _finite(deadline->second) &&
+            deadline->second==desired.group.respawnTime &&
+            p.x==desired.group.x && p.y==desired.group.y && p.z==desired.group.z &&
+            q.w==desired.group.rotationW && q.x==desired.group.rotationX &&
+            q.y==desired.group.rotationY && q.z==desired.group.rotationZ;
+        if (closed && !queued) {
+            static unsigned int witnessed=0;
+            if (witnessed<8) {
+                ++witnessed;
+                logNativeGroupRetirement("adapter_pending_native_closed",expected,0,
+                    "loaded_empty_capsule_fresh_membership_pose_clock_safe");
+            }
+        }
+        return closed;
+}
+static bool observeNativeEnvironmentGroupEmptyPendingSeh(GameWorld* world,const NativeEnvironmentGroupSource& source,
+        const unsigned int expected[5],const EnvironmentItemObject& desired) {
+    __try { return observeNativeEnvironmentGroupEmptyPendingImpl(world,source,expected,desired); }
+    __except(GetExceptionCode()==0xe06d7363 ? EXCEPTION_CONTINUE_SEARCH : EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+bool observeNativeEnvironmentGroupEmptyPending(GameWorld* world,const NativeEnvironmentGroupSource& source,
+        const unsigned int expected[5],const EnvironmentItemObject& desired) {
+    try { return observeNativeEnvironmentGroupEmptyPendingSeh(world,source,expected,desired); }
+    catch (...) { return false; }
+}
+static bool observeNativeEnvironmentGroupEmptyCompleteImpl(GameWorld* world,const EnvironmentItemObject& original,
+        const unsigned int expected[5],const EnvironmentItemObject& desired) {
+    if (!world || !world->theFactory || !expected || !(expected[3]|expected[4]) ||
+        !savedGroundLockReady || !nativeGroupEpochArmed || !savedFactoryProcessInstalled ||
+        !nativeGroupObservationReady() || nativeGroupSourceOverflow || nativeBorrowedOverflow ||
+        nativeGroupSourceCount>coop::ENVIRONMENT_ITEMS_MAX ||
+        !world->theFactory->todoList.empty() || !world->sysMessageList.empty() ||
+        !environment::pickupSourceValid(original) || !original.group.present || !original.group.occupied ||
+        !environment::valid(desired) || !desired.group.present || desired.group.occupied ||
+        !environment::sameGroupKey(original.group,desired.group)) return false;
+    const unsigned int generation=groundItemIdentityGeneration();
+    const unsigned int count=nativeGroupSourceCount;
+    const u64 revision=nativeEnvironmentGroupSourceRevision();
+    const u64 origin=environmentOriginRevision();
+    unsigned int index=0,matches=0;
+    // Inspection must neither reap a recovery/capsule nor invalidate a source.
+    // Locate the exact still-registered original binding; ambiguity fails closed.
+    for (unsigned int i=0;i<count;++i) {
+        const NativeEnvironmentGroupRecord& row=nativeGroupSources[i];
+        if (!row.object) continue;
+        if (!nativeGroupSourceIdentityValid(row.source)) return false;
+        if (strcmp(row.source.sourceName,original.group.source) ||
+            strcmp(row.source.instanceID,original.group.instance) ||
+            strcmp(row.source.groupSID,original.group.sid) ||
+            environment::compareGroupPlacement(row.source.placement,original.group.placement)) continue;
+        if (++matches!=1 || !row.source.complete || row.source.identityGeneration!=generation ||
+            row.factory!=world->theFactory || !nativeGroupSourceMatches(row.object,row.source)) return false;
+        index=i;
+    }
+    if (matches!=1) return false;
+    const NativeEnvironmentGroupRecord& record=nativeGroupSources[index];
+    const NativeEnvironmentGroupSource source=record.source;
+    RootObjectBase* const group=record.object;
+    const NativeGroupRecovery& recovery=nativeGroupRecovery[index];
+    if (nativeGroupMutationUnresolvedSeh(world,source) || !recovery.emptyComplete ||
+        recovery.world!=world || recovery.group!=group || !sameNativeSource(recovery.source,source) ||
+        !recovery.authoritative || recovery.wantedPresent || !recovery.retiring ||
+        !recovery.live || recovery.live->hasChild || !recovery.live->loadAttempted ||
+        recovery.live->activationIssued || recovery.live->loadedObject ||
+        recovery.respawnTime!=desired.group.respawnTime ||
+        recovery.emptyCompleteOriginalRespawn!=original.group.respawnTime ||
+        memcmp(expected,recovery.expected,20) || memcmp(expected,recovery.retiringHand,20) ||
+        memcmp(expected,recovery.emptyCompleteChild.hand,20)) return false;
+    const unsigned int empty[5]={0};
+    if (memcmp(recovery.live->loadedHand,empty,20) || resolveObjectByHand(expected) ||
+        world->getIsInKillList(recovery.retiring) ||
+        !retainedNativeOwnersCurrent(world,recovery.emptyCompleteChild)) return false;
+    // The genuine consumed child's scalars survive prior rollback-base restoration.
+    // Parent/owner anchors are cross-peer descriptors, not native handle authority.
+    EnvironmentItemObject before=original,consumed=recovery.emptyCompleteChild.state;
+    before.id=consumed.id=0;
+    memset(&before.group,0,sizeof(before.group));
+    memset(&before.parent,0,sizeof(before.parent));memset(&consumed.parent,0,sizeof(consumed.parent));
+    memset(&before.properOwner,0,sizeof(before.properOwner));memset(&consumed.properOwner,0,sizeof(consumed.properOwner));
+    memset(&before.persistentOwner,0,sizeof(before.persistentOwner));memset(&consumed.persistentOwner,0,sizeof(consumed.persistentOwner));
+    if (!environment::sameNative(before,consumed)) return false;
+    NativeGroupCapsule& live=*recovery.live;
+    NativeEnvironmentGroupRead loaded={};
+    if (!live.save.get() || live.save->dataSource!=&live.source ||
+        live.source.name!=source.sourceName || !nativeCapsuleEnvelopeOwned(live,source) ||
+        !nativeCapsuleClockAndPose(live,&loaded)) return false;
+    GameData* liveState=nativeCapsuleGroup(live);
+    if (!liveState || !liveState->instances.empty()) return false;
+    // A fresh genuine native save + complete current membership census closes the
+    // retained receipt. Never reuse its empty bytes as the live native read.
+    unsigned int room[5]={0},closingRoom[5]={0};
+    bool ownershipComplete=false;
+    if (!readNativeGroupRoom(group,room) || !sameNativeGroupLink(room,recovery.emptyCompleteChild.parent) ||
+        nativePlayerOwnedGroup(world,group,source,&ownershipComplete) || !ownershipComplete) return false;
+    NativeGroupCapsule fresh;fresh.source.setName(source.sourceName);
+    fresh.placement=source.placement;
+    GameData* collection=fresh.source.createNewData(INSTANCE_COLLECTION,"0-buildinglist","");
+    GameSaveState* saved=0;NativeEnvironmentGroupSaveWitness witness={};
+    if (!collection || !serialiseNativeEnvironmentGroup(group,&fresh.source,collection,&saved,&witness)) return false;
+    fresh.save.reset(saved);
+    bool present=false;NativeEnvironmentGroupChildState child={};
+    NativeEnvironmentGroupRead actual={};
+    if (!fresh.save.get() || fresh.save->dataSource!=&fresh.source ||
+        fresh.save->baseData!=recordBySid(world,source.groupSID) ||
+        !nativeCapsuleEnvelopeOwned(fresh,source) ||
+        !nativeGroupSavedMembership(world,group,witness,&child,&present) || present ||
+        !nativeCapsuleClockAndPose(fresh,&actual)) return false;
+    GameData* state=nativeCapsuleGroup(fresh);
+    hand savedRoom;
+    static const std::string insideField("isInsideBuilding");
+    if (!state || !state->instances.empty()) return false;
+    unsigned int savedWords[5]={0};
+    if (state->getHandle(savedRoom,insideField) && !savedRoom.isNull()) {
+        savedWords[0]=(unsigned int)savedRoom.type;savedWords[1]=savedRoom.container;
+        savedWords[2]=savedRoom.containerSerial;savedWords[3]=savedRoom.index;savedWords[4]=savedRoom.serial;
+    }
+    double hours=0;
+    if (memcmp(room,savedWords,20) || !readGameClock(world,&hours,0) || !_finite(hours) ||
+        !(desired.group.respawnTime>hours) ||
+        loaded.respawnTime!=desired.group.respawnTime || actual.respawnTime!=desired.group.respawnTime ||
+        loaded.x!=desired.group.x || actual.x!=desired.group.x ||
+        loaded.y!=desired.group.y || actual.y!=desired.group.y ||
+        loaded.z!=desired.group.z || actual.z!=desired.group.z ||
+        loaded.rotationW!=desired.group.rotationW || actual.rotationW!=desired.group.rotationW ||
+        loaded.rotationX!=desired.group.rotationX || actual.rotationX!=desired.group.rotationX ||
+        loaded.rotationY!=desired.group.rotationY || actual.rotationY!=desired.group.rotationY ||
+        loaded.rotationZ!=desired.group.rotationZ || actual.rotationZ!=desired.group.rotationZ) return false;
+    return generation==groundItemIdentityGeneration() && origin==environmentOriginRevision() &&
+        count==nativeGroupSourceCount && revision==nativeEnvironmentGroupSourceRevision() &&
+        record.object==group && sameNativeSource(record.source,source) &&
+        nativeGroupSourceMatches(group,source) && !nativeGroupMutationUnresolvedSeh(world,source) &&
+        recovery.emptyComplete && recovery.live==&live &&
+        !resolveObjectByHand(expected) && !world->getIsInKillList(recovery.retiring) &&
+        readNativeGroupRoom(group,closingRoom) && !memcmp(room,closingRoom,20) &&
+        world->theFactory->todoList.empty() && world->sysMessageList.empty();
+}
+static bool observeNativeEnvironmentGroupEmptyCompleteSeh(GameWorld* world,const EnvironmentItemObject& original,
+        const unsigned int expected[5],const EnvironmentItemObject& desired) {
+    __try { return observeNativeEnvironmentGroupEmptyCompleteImpl(world,original,expected,desired); }
+    __except(GetExceptionCode()==0xe06d7363 ? EXCEPTION_CONTINUE_SEARCH : EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+bool observeNativeEnvironmentGroupEmptyComplete(GameWorld* world,const EnvironmentItemObject& original,
+        const unsigned int expected[5],const EnvironmentItemObject& desired) {
+    if (!savedGroundLockReady) return false;
+    try {
+        SavedGroundLockGuard guard;
+        return observeNativeEnvironmentGroupEmptyCompleteSeh(world,original,expected,desired);
+    } catch (...) { return false; }
+}
+#endif
+bool nativeEnvironmentGroupMutationUnresolved(GameWorld* world,const NativeEnvironmentGroupSource& source) {
+    if (!savedGroundLockReady) return true;
+    try {
+        SavedGroundLockGuard guard;
+        // Native faults return through the inner SEH frame so this lock is released.
+        return nativeGroupMutationUnresolvedSeh(world,source);
+    } catch (...) { return true; }
+}
+bool readNativeEnvironmentGroupSource(const void* opaqueGroup,NativeEnvironmentGroupSource* out) {
+    if (!out) return false;
+    memset(out,0,sizeof(*out));
+    if (!opaqueGroup || !savedGroundLockReady) return false;
+    SavedGroundLockGuard guard;
+    // As in observedNativeGroup, validate this source without a global sweep;
+    // the capture/registration boundaries own registry retirement.
+    if (nativeGroupSourceOverflow) return false;
+    for (unsigned int i=0;i<nativeGroupSourceCount;++i) {
+        NativeEnvironmentGroupRecord& record=nativeGroupSources[i];
+        if (!record.object) continue;
+        if (opaqueGroup!=record.object) continue; // Comparison only, never a cast.
+        if (!record.source.complete ||
+            record.source.identityGeneration!=groundItemIdentityGeneration()) return false;
+        if (!nativeGroupSourceMatches(record.object,record.source)) {
+            record.source.complete=false; // Unregister/rekey/reuse cannot revive it.
+            record.producerComplete=false;
+            publishNativeGroupSourceChange();
+            return false;
+        }
+        if (record.source.identityGeneration!=groundItemIdentityGeneration()) return false;
+        *out=record.source;
+        return true;
+    }
+    return false;
+}
+
+// Called by the one existing raw Item-load detour, never a competing detour.
+// A token identifies this exact nested native invocation, not an Item lifetime.
+unsigned int beginRawLoadedGroundItemInput(Item* item,GameDataContainer* source,GameData* state) {
+    observeNativeGroupLoadBegin(item,source,state);
+    if (!item || !savedGroundLockReady || !environmentItemHooksReady()) return 0;
+    RawLoadedGroundInput input={0};
+    input.object=item;
+    input.generation=groundItemIdentityGeneration();
+    input.stateType=-1;
+    RootObject* object=static_cast<RootObject*>(item);
+    input.inputRegistered=readObjectHand(object,input.inputHand) &&
+        resolveObjectByHand(input.inputHand)==object;
+    const bool captured=snapshotRawLoadedGroundInput(item,source,state,&input);
+    SavedGroundLockGuard guard;
+    if (input.generation!=groundItemIdentityGeneration()) return 0;
+    if (input.inputRegistered) {
+        SavedGroundKey key;memcpy(key.hand,input.inputHand,sizeof(key.hand));
+        std::map<SavedGroundKey,RawLoadedGroundInput>::iterator previous=rawLoadedGroundInputs.find(key);
+        if (previous!=rawLoadedGroundInputs.end() && previous->second.object==item &&
+            previous->second.generation==input.generation) rawLoadedGroundInputs.erase(previous);
+    } else {
+        // An unreadable current hand cannot justify retaining an older input
+        // for this physical address. Discard only; never transfer identity.
+        std::map<SavedGroundKey,RawLoadedGroundInput>::iterator previous=rawLoadedGroundInputs.begin();
+        while (previous!=rawLoadedGroundInputs.end()) {
+            if (previous->second.object==item) rawLoadedGroundInputs.erase(previous++);
+            else ++previous;
+        }
+    }
+    // A new native load invalidates the old observation even if this input is
+    // unreadable or exceeds a bound. Never fall back to the old input's identity.
+    if (!captured) {
+        logRawLoadedGroundInput("RESULT","input-template-unavailable",input,input.inputHand);
+        return 0;
+    }
+    for (unsigned int i=0;i<RAW_LOADED_PENDING_MAX;++i) {
+        if (rawLoadedPending[i].token) continue;
+        // Low bits identify the slot, so wrapping cannot alias another live slot.
+        rawLoadedToken+=RAW_LOADED_PENDING_MAX;
+        input.token=rawLoadedToken|i;
+        if (!input.token) {
+            rawLoadedToken+=RAW_LOADED_PENDING_MAX;
+            input.token=rawLoadedToken;
+        }
+        rawLoadedPending[i]=input;
+        return input.token;
+    }
+    if (!rawLoadedPendingOverflow)
+        logRawLoadedGroundInput("RESULT","pending-cap",input,input.inputHand,true);
+    rawLoadedPendingOverflow=true;
+    return 0;
+}
+
+void finishRawLoadedGroundItemInput(Item* item,unsigned int token) {
+    observeNativeGroupLoadEnd(item);
+    if (!token || !savedGroundLockReady) return;
+    RawLoadedGroundInput input={0};
+    {
+        SavedGroundLockGuard guard;
+        RawLoadedGroundInput& pending=rawLoadedPending[token&(RAW_LOADED_PENDING_MAX-1)];
+        if (pending.token!=token) return;
+        input=pending;
+        pending.token=0;
+    }
+    if (input.object!=item) return;
+    InvItemEntry metadata;
+    SavedGroundKey key={0};
+    const bool registered=readPhysicalItemMetadata(item,&metadata,key.hand) &&
+        resolveObjectByHand(key.hand)==static_cast<RootObject*>(item);
+    SavedGroundLockGuard guard;
+    if (input.generation!=groundItemIdentityGeneration()) {
+        logRawLoadedGroundInput("RESULT","epoch-changed",input,key.hand);
+        return;
+    }
+    if (!input.inputRegistered) {
+        logRawLoadedGroundInput("RESULT","input-unregistered",input,key.hand);
+        return;
+    }
+    if (!registered) {
+        // Never retain a bare pointer for a future tick or join by a template SID.
+        logRawLoadedGroundInput("RESULT","unregistered",input,key.hand);
+        return;
+    }
+    if (input.objectType!=metadata.itemType || strcmp(input.baseSID,metadata.stringID)) {
+        logRawLoadedGroundInput("RESULT","template-changed",input,key.hand);
+        return;
+    }
+    if (memcmp(input.inputHand,key.hand,sizeof(key.hand))) {
+        // No established native destruction/version invalidation seam exists.
+        // A recycled address or an unproven rekey cannot inherit raw provenance.
+        logRawLoadedGroundInput("RESULT","hand-version-changed",input,key.hand);
+        return;
+    }
+    if (rawLoadedGroundInputs.size()>=coop::ENVIRONMENT_ITEMS_MAX &&
+        rawLoadedGroundInputs.find(key)==rawLoadedGroundInputs.end()) {
+        if (!rawLoadedRegistryOverflow)
+            logRawLoadedGroundInput("RESULT","registry-cap",input,key.hand,true);
+        rawLoadedRegistryOverflow=true;
+        return;
+    }
+    // Exact native handle/version from both sides of this one load only.
+    // Late registration/rekey requires a separately proven lifetime seam.
+    rawLoadedGroundInputs[key]=input;
+    logRawLoadedGroundInput("RESULT","retained",input,key.hand);
+}
+
 bool installGroundItemIdentityHooks() {
     if (!savedGroundLockReady) {
         InitializeCriticalSection(&savedGroundLock);
@@ -4622,6 +8671,20 @@ bool installGroundItemIdentityHooks() {
         if (address)
             savedContainerLoadInstalled=KenshiLib::AddHook(address,(void*)&savedContainerLoadHook,
                 (void**)&savedContainerLoadOriginal)==KenshiLib::SUCCESS;
+    }
+    if (!nativeGroupConstructInstalled) {
+        const intptr_t process=KenshiLib::GetRealAddress(&RootObjectFactory::process);
+        const intptr_t address=nativeGroupConstructorAddress(process);
+        nativeGroupConstructInstalled=address &&
+            KenshiLib::AddHook(address,(void*)&nativeGroupConstructHook,
+                (void**)&nativeGroupConstructOriginal)==KenshiLib::SUCCESS;
+        char line[256];_snprintf(line,sizeof(line)-1,
+            "[environment-native] GROUP-CONSTRUCTOR-HOOK supported=%d installed=%d native=%Ix parentCaller=%Ix worldCaller=%Ix firstTimeUnknownFailsClosed=1 savedAliasesUnchanged=1",
+            address?1:0,nativeGroupConstructInstalled?1:0,
+            address?address-(intptr_t)GetModuleHandleW(0):0,
+            nativeGroupConstructParentCaller?(intptr_t)nativeGroupConstructParentCaller-(intptr_t)GetModuleHandleW(0):0,
+            nativeGroupConstructWorldCaller?(intptr_t)nativeGroupConstructWorldCaller-(intptr_t)GetModuleHandleW(0):0);
+        line[sizeof(line)-1]=0;coop::logLine(line);
     }
     if (!savedFactoryProcessInstalled) {
         intptr_t address=KenshiLib::GetRealAddress(&RootObjectFactory::process);
@@ -4641,9 +8704,31 @@ bool installGroundItemIdentityHooks() {
 void clearGroundItemIdentityRecords() {
     scenarioPickupCursor=0;
     InterlockedIncrement(&savedGroundGeneration);
+    resetNativeWorldItemLifetimeRecords();
     if (!savedGroundLockReady) return;
     SavedGroundLockGuard guard;
+#ifdef KENSHICOOP_HARNESS
+    if (environmentItemHooksReady()) {
+        char line[256];_snprintf(line,sizeof(line)-1,
+            "[environment-native] IDENTITY-RESET observeOnly=1 generation=%u savedInputs=%Iu rawLoadedInputs=%Iu rawOverflow=%d phase=before-clear",
+            groundItemIdentityGeneration(),savedGroundInputs.size(),rawLoadedGroundInputs.size(),
+            (rawLoadedPendingOverflow || rawLoadedRegistryOverflow)?1:0);
+        line[sizeof(line)-1]=0;coop::logLine(line);
+    }
+#endif
+    clearNativeGroupRecovery();
+    memset(&nativeGroupSavedAliases,0,sizeof(nativeGroupSavedAliases));
+    memset(nativeGroupSources,0,sizeof(nativeGroupSources));
+    nativeGroupSourceCount=0;
+    publishNativeGroupSourceChange();
+    nativeGroupSourceOverflow=nativeBorrowedOverflow;
+    nativeGroupEpochArmed=savedFactoryProcessInstalled &&
+        nativeGroupObservationReady();
     savedGroundInputs.clear();
+    rawLoadedGroundInputs.clear();
+    memset(rawLoadedPending,0,sizeof(rawLoadedPending));
+    rawLoadedTraceRows=rawLoadedReadbackRows=0;
+    rawLoadedPendingOverflow=rawLoadedRegistryOverflow=false;
 }
 
 unsigned int groundItemIdentityGeneration() {
@@ -4653,11 +8738,32 @@ unsigned int groundItemIdentityGeneration() {
 bool readGroundItemIdentity(const unsigned int hand[5],GroundItemIdentityRow* out) {
     if (!hand || !out) return false;
     memset(out,0,sizeof(*out));
+    out->rawStateType=-1;
     if (!readGroundItemPhysicalIdentity(hand,out)) return false;
     if (!savedGroundLockReady) return true;
     SavedGroundKey key;
     memcpy(key.hand,hand,sizeof(key.hand));
     SavedGroundLockGuard guard;
+    out->rawInputOverflow=rawLoadedPendingOverflow || rawLoadedRegistryOverflow;
+    std::map<SavedGroundKey,RawLoadedGroundInput>::iterator rawIt=rawLoadedGroundInputs.find(key);
+    if (rawIt!=rawLoadedGroundInputs.end()) {
+        RawLoadedGroundInput& raw=rawIt->second;
+        if (raw.generation==groundItemIdentityGeneration() &&
+            raw.inputRegistered && !memcmp(raw.inputHand,hand,sizeof(raw.inputHand)) &&
+            resolveObjectByHand(hand)==static_cast<RootObject*>(raw.object) &&
+            raw.objectType==out->item.itemType && !strcmp(raw.baseSID,out->item.stringID)) {
+            out->rawLoadedInput=raw.inputReadable && !raw.inputTruncated && !raw.inputFault;
+            out->rawInputTruncated=raw.inputTruncated;
+            out->rawInputFault=raw.inputFault;
+            out->rawStateType=raw.stateType;
+            memcpy(out->rawSourceName,raw.sourceName,sizeof(out->rawSourceName));
+            memcpy(out->rawStateID,raw.stateID,sizeof(out->rawStateID));
+            if (!raw.readbackLogged) {
+                raw.readbackLogged=true;
+                logRawLoadedGroundInput("LOOKUP","exact-live-identity",raw,hand);
+            }
+        }
+    }
     std::map<SavedGroundKey,SavedGroundInput>::const_iterator it=savedGroundInputs.find(key);
     if (it==savedGroundInputs.end()) return true;
     const SavedGroundInput& input=it->second;

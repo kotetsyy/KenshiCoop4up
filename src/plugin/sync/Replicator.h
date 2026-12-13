@@ -24,6 +24,7 @@
 #include <vector>
 #include "Interp.h"
 #include "../../netproto/Wire.h"
+#include "../../netproto/EnvironmentItems.h"
 #include "../core/Inbound.h"
 #include "../net/NetLink.h"
 #include "SyncContext.h" // Phase 6: per-tick channel call environment
@@ -31,6 +32,8 @@
 #include "SpeedAdmission.h"
 #include "NpcCensusLedger.h"
 #include "../core/InventorySnapshotRevision.h"
+#include "../core/InventoryTransactionRules.h"
+#include "../game/EngineEnvironmentItems.h"
 
 class GameWorld;
 class Character;
@@ -40,6 +43,7 @@ class Item;
 namespace coop {
 namespace engine { struct ItemDropEdge; struct ScenarioItemWitness; }
 class ProceduralWorldSync;
+class EnvironmentItemsSync;
 
 class Replicator {
 public:
@@ -49,6 +53,21 @@ public:
                                   engine::ScenarioItemWitness* out) const;
     // Native witness: round-tripped root; JOIN also proves the complete applied HOST contents.
     bool queryScenarioInventoryRoot(GameWorld* gw,const unsigned int local[5],unsigned int canonical[5]) const;
+#ifdef KENSHICOOP_HARNESS
+    // Current authenticated inventory identity only, not stock checkpoint readiness.
+    // Caller must separately admit the live world/load; never reads or opens stock.
+    bool queryScenarioBodyBinding(GameWorld* gw,const unsigned int local[5],unsigned int canonical[5]) const;
+    // Read-only retained HOST operation + fresh native source/actor conservation;
+    // returns the genuine admitted request, never READY or a catalogue forecast.
+    bool queryScenarioEnvironmentHostNativePickup(GameWorld*,const InvXferPacket& expected,
+        const unsigned int oldChildHand[5],InvXferPacket& admitted) const;
+    // Harness-only scalar snapshot; Plugin admits the exact live world/load.
+    bool queryScenarioSpeedConsensus(float* consensus,bool* paused) const {
+        if (!consensus || !paused) return false;
+        *consensus=speedEffMult_;*paused=speedEffPaused_;
+        return true;
+    }
+#endif
 
     // Stage 1/2 stream only the squad leader; later stages stream the whole squad.
     void setLeaderOnly(bool v) { leaderOnly_ = v; }
@@ -219,7 +238,7 @@ public:
     void clearOwnedContainers() { ownedContainers_.clear(); }
 
     // BEFORE engine: drain received entities into their interpolation buffers.
-    void ingest(Inbound& in);
+    void ingest(GameWorld* gw, Inbound& in);
 
     // BEFORE engine: drain received container-contents snapshots (Phase 4a) into the
     // per-container latest-snapshot cache (marks them dirty for applyInventories).
@@ -302,7 +321,7 @@ public:
     // fabricate-into-dst if our src copy is missing). Idempotent by
     // (ownerId, xferId); skips intents we authored. Runs BEFORE applyInventories
     // so the relocation beats the reconcile.
-    void applyTransfers(GameWorld* gw, Inbound& in, NetLink& net, u32 localId);
+    void applyTransfers(GameWorld* gw, Inbound& in, NetLink& net, u32 localId,bool legacy);
 
     // AFTER applyTransfers: settle verdicts ingested atomically with their preceding
     // canonical snapshots. Return rejected units before unpinning the inventories.
@@ -615,8 +634,16 @@ public:
     void retireInventoryPeer(GameWorld*,u32 ownerId);
     void resyncInventoryPeer(GameWorld*,NetLink&,u32 ownerId);
     bool encodeEnvironmentActor(const unsigned int local[5],u32* owner,unsigned int wire[5]) const;
+    bool encodeEnvironmentActorAnchor(const unsigned int local[5],u32* owner,unsigned int wire[5]) const;
     bool resolveEnvironmentActor(u32 owner,const unsigned int wire[5],unsigned int local[5]) const;
+    void setEnvironmentActorScope(GameWorld*,u64 world,u32 load,bool host,bool live);
+    void beginEnvironmentActorBindings();
+    bool resolveEnvironmentActorAnchor(const EnvironmentAnchor&,unsigned int localHand[5]);
     bool queryClaimedActor(const unsigned int local[5],u32* owner,unsigned int canonical[5]) const;
+    void bindEnvironmentPickups(EnvironmentItemsSync*);
+    // Narrow ENV dependency; does not publish ordinary inventory/transfer channels.
+    void updateEnvironmentPickups(GameWorld*,NetLink&,bool ordinaryInventorySync);
+    void publishInventoryCheckpointAcks(NetLink&,u32 owner);
 
     // AFTER publishOwned (protocol 20, HOST only - the world-detection
     // authority): for every DRIVEN copy currently in stealth mode, read its
@@ -1024,7 +1051,7 @@ private:
     // isSquad: player-squad members are NEVER town-AI-detached (the detach
     // re-containers the body OUT of its squad tab - a new hand - which breaks
     // every hand-keyed protocol on a squad member; observed on bed_pose).
-    void applyRest(Character* c, Driven& d, const EntityState& out,
+    void applyRest(GameWorld* gw, Character* c, Driven& d, const EntityState& out,
                    bool haveActual, float ax, float ay, float az, unsigned long now,
                    bool isSquad);
 
@@ -1041,6 +1068,15 @@ private:
     void ageOutStaleTargets(unsigned long now);
 
     std::map<Key, Driven> targets_;
+    // Drain consumers refresh admitted domains from the ingress snapshot;
+    // neither an old local deque nor a cached row may revive a retired source.
+    SourceCapture actorSources_[MAX_PLAYERS];
+    void refreshActorSources(Inbound& in);
+    bool currentActorSource(const SourceCapture& source) const;
+    void retireActorSource(u32 owner, bool all);
+    bool actorPositionSource(GameWorld* gw, const Key& k,
+                             const SourceCapture& source, float x, float z) const;
+    bool commitActorPosition(const Key& k, const SourceCapture& source);
     // Host side: last bodyState we published per owned entity (+ when it was last
     // captured, so long-gone entities age out), so we can emit a reliable event on
     // the rising/falling edge (KO/death/revive) exactly once.
@@ -1120,6 +1156,32 @@ private:
     // (r=1 forever - the fight only renders on the attacker's client).
     // Refilled every drive tick; pruned alongside drivenSeen_.
     std::map<Character*, Key> canonicalOf_;
+    struct EnvironmentActorBinding {
+        EnvironmentAnchor anchor;
+        Key local;
+        u32 epoch;
+        bool ambiguous;
+    };
+    std::map<Key,EnvironmentActorBinding> environmentActorBindings_;
+    struct EnvironmentPickupActorBinding {
+        EnvironmentAnchor anchor;
+        Key local;
+        unsigned generation;
+    };
+    std::map<Key,EnvironmentPickupActorBinding> environmentPickupActorBindings_;
+    struct EnvironmentActorCheckpointImage {
+        u32 revision;
+        unsigned generation;
+        std::vector<InvItemEntry> items;
+        inventory_transaction::EnvironmentCheckpointPrecedence precedence;
+        EnvironmentActorCheckpointImage():revision(0),generation(0) {}
+    };
+    std::map<Key,EnvironmentActorCheckpointImage> environmentActorCheckpointImages_;
+    u32 environmentActorEpoch_;
+    GameWorld* environmentActorWorld_;
+    u64 environmentActorWorldToken_;
+    u32 environmentActorLoad_;
+    bool environmentActorHost_;
     // Last LOCAL hand reported for each wire key, so the [rekey] translation
     // line is emitted on change rather than every drive tick.
     std::map<Key, Key>        rekeyLogged_;
@@ -1218,7 +1280,7 @@ private:
     // far apart - the join saw a pack somewhere the host's copy wasn't.
     // enforceHostAuthority parks a local copy that diverged past
     // censusParkDist_ back onto the host's spot (0 disables).
-    struct CensusPos { float x, y, z; };
+    struct CensusPos { float x, y, z; SourceCapture source; };
     std::map<Key, CensusPos>  censusPos_;     // join: host pos per census row
     std::map<Key, CensusPos>  proxyDriftPrev_; // join: census pos at the last [proxy]
                                               //   drift sweep (owner-motion estimate)
@@ -1479,9 +1541,9 @@ private:
         u32 ownerId, revision;
         Key wireKey; // authenticated snapshot identity, independent of NPC movement ownership
         std::vector<InvItemEntry> items;
-        bool dirty, truncated, transaction, checkpoint;
+        bool dirty, truncated, transaction, checkpoint, environment, environmentReplay;
         InvRecv() : ownerId(MAX_PLAYERS), revision(0), wireKey(), dirty(false),
-                    truncated(false), transaction(false), checkpoint(false) {}
+                    truncated(false), transaction(false), checkpoint(false), environment(false), environmentReplay(false) {}
     };
     std::set<Key>          ownedContainers_;
     std::map<Key, InvPub>  invPub_;
@@ -1608,6 +1670,16 @@ private:
         unsigned int  sourceHand[5]; // actual DROP character wire owner
     };
     std::map<std::string, std::deque<GroundWeapon> > groundedWeapons_;
+    // Independent of the live pointer census. Only locally authored, unconsumed
+    // drops can rebuild a missing track, and only within this session.
+    struct DropReceipt {
+        std::string sid;
+        u32 type;
+        unsigned int hand[5], sourceHand[5];
+    };
+    typedef std::map<std::pair<u32,u32>, DropReceipt> DropReceipts;
+    DropReceipts authoredDrops_;
+    bool recoverGroundTrack(const std::string& sid, u32 type, u32 owner, u32 id);
     u32                               nextPickupId_;
     std::set<std::pair<u32, u32> >    appliedPickups_;
 
@@ -1644,16 +1716,84 @@ private:
     struct XferLatch { int delta; };
     std::map<Key, std::map<XKey, XferLatch> > xferLatch_;
     u32                                       nextXferId_;
-    std::map<std::pair<u32, u32>, InboundInvXferAck> appliedXfers_;
-    std::map<std::pair<u32, u32>, InboundInvXfer> pendingXfers_;
-    std::map<std::pair<u32,u32>,InvXferPacket> transactionIntents_;
+    typedef inventory_transaction::OperationId TransferId;
+    std::map<TransferId, InboundInvXferAck> appliedXfers_;
+    std::map<TransferId, InboundInvXfer> pendingXfers_;
+    std::map<TransferId,InvXferPacket> transactionIntents_;
+    struct WorldPickup {
+        InvXferPacket request;
+        engine::EnvironmentNativeRow source;
+        unsigned int actor[5],generation;
+        u32 checkpoint,sourceEpoch,sourceDigest,checkpointPeers;
+        u32 lastProbe;
+        bool sent,submitted,proven,verdict,rejected,retired,preimageReady,checkpointApplying;
+        bool preimageApplying,preimageInstalled,checkpointPublished;
+        std::vector<InvItemEntry> before;
+        environment::PickupObserverScopes observers;
+        WorldPickup():generation(0),checkpoint(0),sourceEpoch(0),sourceDigest(0),checkpointPeers(0),lastProbe(0),sent(false),submitted(false),
+            proven(false),verdict(false),rejected(false),retired(false),preimageReady(false),checkpointApplying(false),
+            preimageApplying(false),preimageInstalled(false),checkpointPublished(false) {
+            memset(&request,0,sizeof(request));memset(&source,0,sizeof(source));memset(actor,0,sizeof(actor));
+        }
+    };
+    EnvironmentItemsSync* environmentPickupAuthority_;
+    std::map<TransferId,WorldPickup> worldPickups_;
+    // Proven source authority outlives connected observers and actor freezes.
+    // Bounded admission retains live obligations rather than evicting them.
+    std::map<TransferId,WorldPickup> worldPickupHistory_;
+    // HOST commit identities are recipient-scoped actor checkpoints, not JOIN
+    // request IDs. Keep their replay journal separate from transactionIntents_.
+    struct WorldPickupReplica {
+        InvXferPacket command;
+        engine::EnvironmentNativeRow source;
+        unsigned int actor[5],generation;
+        bool admitted,beforeReady,sourceReady,ownsReservation,sharesRequestReservation,checkpointApplying,completed,retired;
+        environment::PickupNativeConservation native;
+        WorldPickupReplica():generation(0),admitted(false),beforeReady(false),sourceReady(false),ownsReservation(false),
+            sharesRequestReservation(false),checkpointApplying(false),completed(false),retired(false) {
+            memset(&command,0,sizeof(command));memset(&source,0,sizeof(source));memset(actor,0,sizeof(actor));
+        }
+    };
+    typedef std::pair<Key,std::pair<TransferId,u32> > WorldPickupReplicaId;
+    std::map<WorldPickupReplicaId,WorldPickupReplica> worldPickupReplicas_;
+    struct WorldPickupReplicaBefore {
+        u32 digest;bool valid;
+        WorldPickupReplicaBefore():digest(0),valid(false) {}
+    };
+    std::map<std::pair<Key,u32>,WorldPickupReplicaBefore> worldPickupReplicaBefores_;
+    void admitEnvironmentPickupReplica(const InvXferPacket&);
+    void updateEnvironmentPickupReplicas(GameWorld*);
+    void publishEnvironmentPickupReplicas(NetLink&,WorldPickup&);
+    static bool publishEnvironmentPickupRecovery(void*,NetLink&,i32,i32,u32,u32,u32);
+    bool resolveEnvironmentPickupActor(const Key&,u32 minimumCheckpoint,unsigned int local[5],u32* owner=0);
+    bool environmentCheckpointHeld(const Key&);
+    void finishEnvironmentCheckpoint(const Key&,u32 revision);
+    bool publishEnvironmentActorCheckpoint(NetLink&,const unsigned int actor[5],const u32 canonical[5],
+        u32 checkpoint,u32 recipient=0,const InvXferPacket* preferred=0,const std::vector<InvItemEntry>* image=0);
+    u32 currentEnvironmentActorCheckpoint(const unsigned int actor[5],const u32 canonical[5],const std::vector<InvItemEntry>& image);
+    bool publishEnvironmentPickupRecovery(NetLink&,i32,i32,u32,u32,u32);
+    void retainEnvironmentPickup(WorldPickup&);
+    // Only unresolved, positively established actor truth; never a starter proxy.
+    // Cleared after source/actor fencing or the reconnect checkpoint ACK.
+    std::set<Key> environmentCommittedActors_;
+    void publishInventoryResync(GameWorld*,NetLink&,bool environmentOnly);
+    static bool environmentPickupOrder(void*,Character*,Item*);
+    bool beginEnvironmentPickup(Character*,Item*);
+    bool admitEnvironmentPickup(const InvXferPacket&);
+    void retireEnvironmentPickups(u32 owner,bool worldReset);
+    bool captureWorldPickupActor(const unsigned int actor[5],std::vector<InvItemEntry>&) const;
     std::deque<InboundInvXferAck> receivedXferAcks_;
     // Canonical wire inventories awaiting a full snapshot after an additive verdict.
     std::set<Key> deferredInvCommits_;
     std::set<u32> inventoryResyncPeers_;
     std::map<Key,u32> inventoryResyncActors_;
     std::map<Key,std::pair<u32,u32> > inventoryAwaitingActorAck_;
-    std::map<Key,u32> inventoryCheckpointAcks_;
+    struct InventoryCheckpointAck {
+        u32 revision;
+        bool environment;
+        InventoryCheckpointAck(u32 r=0,bool e=false):revision(r),environment(e) {}
+    };
+    std::map<Key,InventoryCheckpointAck> inventoryCheckpointAcks_;
     void queueXferVerdict(GameWorld* gw, NetLink& net, const InvXferPacket& intent,
                           const InboundInvXferAck& result);
     // Locally completed moves awaiting the other endpoint's authority verdict.
@@ -2380,7 +2520,7 @@ private:
     // After a local drop (reliable EVT_DROP_BODY, heal, or peer-leave sweep):
     // clear the passenger's interp ring, park/applyRaw at the packet (or
     // local) pose, restoreMovement so Havok matches the nametag.
-    void settleDroppedBody(const Key& k, Character* who,
+    void settleDroppedBody(GameWorld* gw, const Key& k, Character* who,
                            bool havePose, float x, float y, float z, float heading,
                            const char* why);
     // Thrown/flight (NPC or player ragdoll DROP): host-authoritative pose
@@ -2500,13 +2640,13 @@ private:
     // live enumeration pointer. Returns the measured drift (u) from the host's
     // census position, or -1 if unknown (no census row / parking disabled) -
     // the census-band AI-freeze uses it to decide when a body is diverging.
-    float parkDivergedCopy(Character* c, const EntityState& st, const Key& k);
+    float parkDivergedCopy(GameWorld* gw, Character* c, const EntityState& st, const Key& k);
     // The same reconciliation for a MINTED PROXY, whose census row is keyed by
     // the stream key that minted it rather than by its local hand. Both
     // authority passes exempt proxies from existence judgment; without this
     // they were exempt from position correction as well, and a proxy the host
     // has stopped streaming answers to nothing at all.
-    void reconcileProxy(Character* c, const EntityState& st,
+    void reconcileProxy(GameWorld* gw, Character* c, const EntityState& st,
                         const std::map<Character*, Key>& keyOf);
     // Phase C capability veto: filter an interest-anchor set down to the
     // anchors this client can actually speak for. An anchor whose zone the

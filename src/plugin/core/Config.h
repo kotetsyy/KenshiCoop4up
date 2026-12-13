@@ -286,6 +286,11 @@ struct Config {
     // dropped gear was invisible cross-client with it off.
     bool          worldSync;
 
+    // Physical environment-item reconciliation (KENSHICOOP_ENVIRONMENT_ITEMS).
+    // Harness: "1" forces on, "0" off; absent/empty defaults ON only for normal
+    // free play (scenario == ""). Scripted scenarios remain opt-in. Release OFF.
+    bool          environmentItems;
+
     // Phase-2 medical sync (KENSHICOOP_MED_SYNC != "0"; DEFAULT ON): owner-
     // authoritative vitals stream for player-squad members (blood, bleed,
     // per-limb flesh + bandaging onto the peer's driven copies, change-gated

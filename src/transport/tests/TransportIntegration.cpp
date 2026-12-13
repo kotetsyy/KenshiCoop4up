@@ -123,12 +123,16 @@ void quietMessages(Child& receiver, uint64_t generation, uint32_t milliseconds);
 void report(const char* name, uint64_t count);
 void observeSteamProcesses();
 int childMain(bool host, const std::wstring& provider, const std::filesystem::path& directory);
-int controller(const std::wstring& executable, const std::wstring& udp, const std::wstring& steam);
+void bulkThroughput(const std::wstring& executable, const std::wstring& udp,
+                    const std::filesystem::path& directory, HANDLE job);
+int controller(const std::wstring& executable, const std::wstring& udp, const std::wstring& steam,
+               bool bulkThroughputOnly);
 
 // Expectations are authored here, not queried from provider internals. Mutations
 // caught: wrong bytes/lane, silent reliable loss, credential-only admission,
 // stale epochs, missing admission bound, lane starvation and Steam fallback.
-int controller(const std::wstring& executable, const std::wstring& udp, const std::wstring& steam) {
+int controller(const std::wstring& executable, const std::wstring& udp, const std::wstring& steam,
+               bool bulkThroughputOnly) {
     PrivateDirectory directory;
     observeSteamProcesses();
     HANDLE job = CreateJobObjectW(nullptr, nullptr);
@@ -138,6 +142,14 @@ int controller(const std::wstring& executable, const std::wstring& udp, const st
     limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     require(SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits)) != FALSE,
             "set child cleanup job limits");
+    bulkThroughput(executable, udp, directory.path, job);
+    if (bulkThroughputOnly) {
+        std::error_code cleanupError;
+        std::filesystem::remove_all(directory.path, cleanupError);
+        require(!cleanupError && !std::filesystem::exists(directory.path), "private throughput directory cleanup failed");
+        report("private-test-directory-cleanup", 1);
+        return 0;
+    }
     Child host(executable, udp, directory.path / L"host", true, job, "host");
     Bytes openPort; put32(openPort, reservePort());
     require(host.rpc(Op::OpenStart, openPort).result == COOP_NET_OK,
@@ -1098,6 +1110,83 @@ uint32_t expectMessages(Child& receiver, uint64_t generation, uint32_t traffic,
     require(received == expected.size(), "accepted reliable data missing at deterministic deadline");
     return connection;
 }
+
+// Consumer regression: the former native 256 KiB/s ceiling lets a reliable save
+// miss its session deadline despite successful enqueue. Exercise actual DLLs in
+// separate processes over direct loopback UDP, NOT the 128 KiB/s lossy proxy.
+void bulkThroughputDirection(Child& sender, uint32_t sendConnection, Child& receiver,
+                             uint32_t receiveConnection, uint64_t generation,
+                             uint32_t tag, const char* direction) {
+    constexpr uint32_t messageBytes = 256u * 1024u, messageCount = 32;
+    constexpr uint32_t budgetMs = 20000, window = 4;
+    // 8 MiB needs 8 s at 1 MiB/s: 20 s allows 2.5x overhead/scheduling slack.
+    // At the old 256 KiB/s it needs at least 32 s even before wire overhead.
+    // Keep at most four unconsumed records (1 MiB), not the whole save in a
+    // growing producer/receiver queue; the existing child queues remain bounded.
+    std::printf("BEGIN native-save-bulk-throughput direction=%s bytes=%u deadline-ms=%u\n",
+                direction, messageBytes * messageCount, budgetMs);
+    std::fflush(stdout);
+    uint32_t sent = 0, received = 0, pressure = 0;
+    Bytes pending = record(tag, sent, messageBytes);
+    const auto started = Clock::now();
+    const auto deadline = started + std::chrono::milliseconds(budgetMs);
+    while (received < messageCount && Clock::now() < deadline) {
+        while (sent < messageCount && sent - received < window && Clock::now() < deadline) {
+            const int32_t result = sender.send(sendConnection, SAVE_BULK, pending);
+            if (result == COOP_NET_BACKPRESSURE) { ++pressure; break; }
+            require(result == COOP_NET_OK, "throughput SAVE_BULK enqueue fails");
+            ++sent;
+            // BACKPRESSURE leaves pending and its sequence untouched for retry.
+            if (sent < messageCount) pending = record(tag, sent, messageBytes);
+        }
+        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
+        if (remaining <= 0) break;
+        if (received < sent) {
+            const uint32_t connection = expectMessages(receiver, generation, SAVE_BULK,
+                {record(tag, received, messageBytes)}, static_cast<uint32_t>(remaining));
+            require(connection == receiveConnection, "throughput bytes delivered on wrong connection");
+            ++received;
+        } else {
+            // A rejected record was not consumed. Polling in the actual child
+            // continues while we wait for bounded native send capacity.
+            Sleep(1);
+        }
+    }
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started).count();
+    require(sent == messageCount && received == messageCount && elapsed <= budgetMs,
+            "8 MiB reliable SAVE_BULK missed 20 s consumer throughput deadline");
+    waitSendDrained(sender, sendConnection);
+    quietMessages(receiver, generation, 250);
+    std::printf("PASS native-save-bulk-throughput direction=%s bytes=%u records=%u elapsed-ms=%llu "
+                "deadline-ms=%u backpressure-retries=%u\n", direction, messageBytes * messageCount,
+                messageCount, static_cast<unsigned long long>(elapsed), budgetMs, pressure);
+}
+
+void bulkThroughput(const std::wstring& executable, const std::wstring& udp,
+                    const std::filesystem::path& directory, HANDLE job) {
+    Child host(executable, udp, directory / L"throughput-host", true, job, "throughput-host");
+    Child client(executable, udp, directory / L"throughput-client", false, job, "throughput-client");
+    StartOptions hosting, joining;
+    hosting.port = reservePort(); hosting.generation = 30000;
+    joining.port = hosting.port; joining.generation = 30001;
+    require(host.start(hosting) == COOP_NET_OK, "start throughput UDP host");
+    require(client.start(joining) == COOP_NET_OK, "start throughput UDP client");
+    const uint32_t clientConnection = waitConnected(client, joining.generation);
+    waitPeerCount(host, 1);
+    const Bytes probe{0x00, 0xff, 0x80, 0x54, 0x0d, 0x0a};
+    require(client.send(clientConnection, GAME_RELIABLE, probe) == COOP_NET_OK, "send throughput connection probe");
+    const uint32_t hostConnection = expectMessages(host, hosting.generation, GAME_RELIABLE, {probe});
+    require(host.send(hostConnection, GAME_RELIABLE, probe) == COOP_NET_OK, "send reverse throughput connection probe");
+    require(expectMessages(client, joining.generation, GAME_RELIABLE, {probe}) == clientConnection,
+            "reverse throughput probe has wrong connection");
+    bulkThroughputDirection(client, clientConnection, host, hostConnection, hosting.generation,
+                            0xb0170001, "client-to-host");
+    bulkThroughputDirection(host, hostConnection, client, clientConnection, joining.generation,
+                            0xb0170002, "host-to-client");
+    host.proveModules(true); client.proveModules(true);
+    client.stop(); host.stop();
+    client.finish(); host.finish();
+}
 void quietMessages(Child& receiver, uint64_t generation, uint32_t milliseconds) {
     const auto deadline = Clock::now() + std::chrono::milliseconds(milliseconds);
     while (Clock::now() < deadline) {
@@ -1624,7 +1713,7 @@ int childMain(bool hostRole, const std::wstring& providerPath, const std::filesy
 
 int wmain(int argc, wchar_t** argv) {
     // Arguments contain only DLL/directory paths and the selected role.
-    bool controllerMode = false, hostMode = false, clientMode = false;
+    bool controllerMode = false, hostMode = false, clientMode = false, bulkThroughputOnly = false;
     std::wstring udp, steam, provider;
     std::filesystem::path work;
     for (int i = 1; i < argc; ++i) {
@@ -1632,6 +1721,7 @@ int wmain(int argc, wchar_t** argv) {
         if (arg == L"--controller") controllerMode = true;
         else if (arg == L"--host") hostMode = true;
         else if (arg == L"--client") clientMode = true;
+        else if (arg == L"--bulk-throughput") bulkThroughputOnly = true;
         else if (i + 1 < argc && arg == L"--udp") udp = std::filesystem::absolute(argv[++i]).wstring();
         else if (i + 1 < argc && arg == L"--steam") steam = std::filesystem::absolute(argv[++i]).wstring();
         else if (i + 1 < argc && arg == L"--provider") provider = std::filesystem::absolute(argv[++i]).wstring();
@@ -1639,8 +1729,10 @@ int wmain(int argc, wchar_t** argv) {
         else { std::fputs("Invalid transport integration arguments.\n", stderr); return 2; }
     }
     if (unsigned(controllerMode) + unsigned(hostMode) + unsigned(clientMode) != 1 ||
-        (controllerMode && (udp.empty() || steam.empty())) || (!controllerMode && (provider.empty() || work.empty()))) {
-        std::fputs("Usage: transport_integration --controller --udp <KenshiCoopNetUDP.dll> --steam <KenshiCoopNetSteam.dll>\n", stderr);
+        (controllerMode && (udp.empty() || (!bulkThroughputOnly && steam.empty()))) ||
+        (!controllerMode && (bulkThroughputOnly || provider.empty() || work.empty()))) {
+        std::fputs("Usage: transport_integration --controller --udp <KenshiCoopNetUDP.dll> "
+                   "[--bulk-throughput | --steam <KenshiCoopNetSteam.dll>]\n", stderr);
         return 2;
     }
     try {
@@ -1651,7 +1743,7 @@ int wmain(int argc, wchar_t** argv) {
         std::array<wchar_t, 32768> path{};
         const DWORD length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
         require(length > 0 && length < path.size(), "locate integration executable");
-        return controller(path.data(), udp, steam);
+        return controller(path.data(), udp, steam, bulkThroughputOnly);
     } catch (const std::exception& error) {
         // Never echo a DLL-generated diagnostic, argument or path.
         if (controllerMode) std::fprintf(stderr, "FAIL transport prerequisite: %s\n", error.what());

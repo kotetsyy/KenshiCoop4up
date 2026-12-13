@@ -1,4 +1,8 @@
 # Native physical evidence only; coordinator desired catalogs/ACKs are not proof.
+$script:ProceduralBedDescriptorFields = @(
+    'category','sid','pos','yaw','rotationW','rotationX','rotationY','rotationZ',
+    'floor','flags','function','state','progress','owner','town','townPos','inside','insidePos'
+)
 function ConvertFrom-ProceduralEvidenceFields([string]$Line) {
     $fields = @{}
     foreach ($m in [regex]::Matches($Line, "(?<key>[A-Za-z]+)=(?:'(?<quoted>[^']*)'|(?<plain>[^\s]+))")) {
@@ -178,7 +182,7 @@ function Get-ProceduralNativeEvidence([string[]]$Lines,[string]$Role) {
     return @{ Regions=$regions; Uses=$uses; Errors=$errors; Census=$census; History=$history; Lifecycle=$lifecycle; LifeErrors=$lifeErrors; Required=$required }
 }
 function Get-ProceduralDescriptorDifferences($Left,$Right) {
-    foreach ($key in @('category','sid','pos','yaw','rotationW','rotationX','rotationY','rotationZ','floor','flags','function','state','progress','owner','town','townPos','inside','insidePos')) {
+    foreach ($key in $script:ProceduralBedDescriptorFields) {
         if ($Left[$key] -cne $Right[$key]) { $key }
     }
 }
@@ -191,6 +195,34 @@ function Get-ProceduralBedSetDifferences($Left,$Right,[string]$Label,[string[]]$
         }
         foreach ($id in $Right[$table].Keys) { if (-not $Left[$table].ContainsKey($id)) { "$Label extra $kind $id" } }
     }
+}
+function Get-ProceduralCrossProcessSetDifferences($Left,$Right,[string]$Label) {
+    # Managed IDs belong to HOST. Preserved native hands belong to one process only.
+    Get-ProceduralBedSetDifferences $Left $Right $Label @('Rows')
+    # Physical multiset equality is not persistent identity or authority to mutate.
+    $remaining = New-Object 'System.Collections.Generic.Dictionary[string,int]' -ArgumentList ([StringComparer]::Ordinal)
+    foreach ($row in $Right.Preserved.Values) {
+        $values = @(foreach ($field in $script:ProceduralBedDescriptorFields) { $row[$field] })
+        $key = ConvertTo-Json -InputObject $values -Compress
+        if ($remaining.ContainsKey($key)) { $remaining[$key]++ } else { $remaining.Add($key,1) }
+    }
+    foreach ($row in $Left.Preserved.Values) {
+        $values = @(foreach ($field in $script:ProceduralBedDescriptorFields) { $row[$field] })
+        $key = ConvertTo-Json -InputObject $values -Compress
+        if ($remaining.ContainsKey($key) -and $remaining[$key] -gt 0) { $remaining[$key]-- }
+        else { "$Label missing physical preserved bed $key" }
+    }
+    foreach ($key in $remaining.Keys) {
+        if ($remaining[$key] -gt 0) { "$Label extra physical preserved beds count=$($remaining[$key]) descriptor=$key" }
+    }
+}
+function Test-ProceduralOutsideRegion([string]$Region) {
+    if ($Region -notmatch '^\d+,\d+$') { return $false }
+    $parts=$Region.Split(',')
+    [uint32]$x=0; [uint32]$z=0
+    return [uint32]::TryParse($parts[0],[ref]$x) -and
+        [uint32]::TryParse($parts[1],[ref]$z) -and $x -lt 64 -and $z -lt 64 -and
+        -not ($x -eq 20 -and $z -eq 32)
 }
 function Get-ProceduralLifecycleEvidence($Evidence,[string]$Role) {
     $why=@($Evidence.LifeErrors); $phases=@{}; $bound=@{}; $hostUse=$null
@@ -219,7 +251,7 @@ function Get-ProceduralLifecycleEvidence($Evidence,[string]$Role) {
             $bound[$name]=$matchingCensuses[0]
         }
         $old=$phases.reloaded; $current=$phases.reconnected; $region=$old.region
-        if ($phases.required.outside -ceq '1' -and $region -ceq '20,32') { throw 'outside lifecycle does not exercise an outside-Hub native region' }
+        if ($phases.required.outside -ceq '1' -and -not (Test-ProceduralOutsideRegion $region)) { throw 'outside lifecycle does not exercise an outside-Hub native region' }
         foreach ($name in @('unloaded','reloaded','reconnected','host_use','preserved','post_reconnect_use')) {
             if ($phases[$name].world -cne $old.world -or $phases[$name].region -cne $region) { throw "$name changed host world or target region" }
         }
@@ -312,7 +344,7 @@ function Test-ProceduralBeds {
         if (-not $j.Regions.ContainsKey($rx)) { $why += "missing JOIN region $rx"; continue }
         $jr=$j.Regions[$rx]
         if ($hr.Scope -cne $jr.Scope -or $hr.Rows.Count -ne $jr.Rows.Count -or $hr.Preserved.Count -ne $jr.Preserved.Count -or $hr.Fields.digest -ine $jr.Fields.digest) { $why += "region scope/count/digest mismatch $rx" }
-        $why += @(Get-ProceduralBedSetDifferences $hr $jr "JOIN region $rx")
+        $why += @(Get-ProceduralCrossProcessSetDifferences $hr $jr "JOIN region $rx")
     }
     foreach ($rx in $j.Regions.Keys) { if (-not $h.Regions.ContainsKey($rx)) { $why += "extra JOIN region $rx" } }
     $sameUse=$false
@@ -337,4 +369,167 @@ function Test-ProceduralBeds {
     if (-not $sameUse) { $why += 'no actual same logical bed / native pose / occupant / physical XYZ observed on both peers in the current census' }
     $lifeStatus=if (-not $lifecycleRequired) { 'NOT_PERFORMED' } elseif ($why.Count) { 'FAIL' } else { 'PASS' }
     return (Add-GateResult -Name procedural_beds -Status $(if ($why.Count) { 'FAIL' } else { 'PASS' }) -Metrics @{regions=$h.Regions.Count;hostBeds=$hb;joinBeds=$jb;fullHostBeds=($hb+$hp);fullJoinBeds=($jb+$jp);preservedBeds=$hp;preservedJoinBeds=$jp;sameBedUse=$sameUse;reconnect=$lifeStatus;unload=$lifeStatus;lifecycle=$lifeStatus} -Detail ($why -join '; '))
+}
+
+# This gate supplements, never replaces, the full physical set/same-bed gate.
+# An ordinary READY or a completed activation call cannot prove this path.
+function Test-ProceduralRegionDemand {
+    param([string[]]$HostLines,[string[]]$JoinLines,[string]$HostFile,[string]$JoinFile)
+    if ($HostFile) { $HostLines=@(Get-Content -LiteralPath $HostFile -Encoding UTF8) }
+    if ($JoinFile) { $JoinLines=@(Get-Content -LiteralPath $JoinFile -Encoding UTF8) }
+    $why=@(); $target=''; $proved=$false
+    try {
+        $selected=$null; $selectedLine=0; $lineNumber=0
+        foreach ($line in $JoinLines) {
+            ++$lineNumber
+            if ($line -notmatch 'SCENARIO REGION_DEMAND .*phase=selected\b') { continue }
+            $f=ConvertFrom-ProceduralEvidenceFields $line
+            if ($f.role -cne 'JOIN' -or $f.world -notmatch '^[1-9]\d*$' -or
+                $f.load -notmatch '^[1-9]\d*$' -or $f.region -notmatch '^\d+,\d+$' -or
+                $f.complete -cne '1' -or $f.contains -cne '0' -or $f.paired -cne '0' -or
+                $f.baselineCount -notmatch '^[1-9]\d*$') { throw 'invalid pre-READY native target selection' }
+            [void][UInt64]::Parse($f.world); [void][UInt32]::Parse($f.load)
+            if ([UInt32]::Parse($f.baselineCount) -gt 256) { throw 'invalid baseline census bound' }
+            foreach ($coordinate in ($f.region -split ',')) {
+                if ([UInt32]::Parse($coordinate) -gt 63) { throw 'target outside native grid' }
+            }
+            if ($null -eq $selected -or $selected.world -cne $f.world -or $selected.load -cne $f.load) {
+                $selected=$f; $selectedLine=$lineNumber
+            } elseif ($selected.region -cne $f.region) { throw 'conflicting target selection in one load' }
+        }
+        if ($null -eq $selected) { throw 'no pre-READY native absent-target selection' }
+        $target=$selected.region
+        $h=Get-ProceduralNativeEvidence $HostLines HOST
+        $j=Get-ProceduralNativeEvidence $JoinLines JOIN
+        foreach ($evidence in @($h,$j)) {
+            if ($evidence.Errors.Count -or $null -eq $evidence.Census -or
+                -not $evidence.Census.Ended -or -not $evidence.Census.Valid -or
+                $evidence.Census.Fields.world -cne $selected.world -or
+                $evidence.Census.Fields.load -cne $selected.load) { throw 'current native physical census is incomplete or belongs to another load' }
+        }
+        # Lease expiry legitimately removes the target from the final census.
+        # Bind proof to its first complete post-admission native capture in this load,
+        # then require real retirement on BOTH roles below.
+        $witnesses=@{}
+        foreach ($role in @('HOST','JOIN')) {
+            $evidence=if ($role -eq 'HOST') { $h } else { $j }
+            foreach ($capture in $evidence.History) {
+                if ($capture.Fields.world -ceq $selected.world -and $capture.Fields.load -ceq $selected.load -and
+                    $capture.Ended -and $capture.Valid -and $capture.Regions.ContainsKey($target)) {
+                    $witnesses[$role]=$capture
+                    break
+                }
+            }
+            if (-not $witnesses.ContainsKey($role)) { throw "$role lacks complete native target capture in this load" }
+        }
+        if ($witnesses.HOST.Regions.Count -ne $witnesses.JOIN.Regions.Count) { throw 'expanded native region membership differs' }
+        foreach ($rx in $witnesses.HOST.Regions.Keys) {
+            if (-not $witnesses.JOIN.Regions.ContainsKey($rx)) { throw "expanded JOIN census lacks $rx" }
+            $hr=$witnesses.HOST.Regions[$rx]; $jr=$witnesses.JOIN.Regions[$rx]
+            if ($hr.Scope -cne $jr.Scope -or $hr.Fields.digest -ine $jr.Fields.digest -or
+                @(Get-ProceduralCrossProcessSetDifferences $hr $jr "expanded JOIN region $rx").Count) { throw "expanded native set differs in $rx" }
+        }
+        $native=$witnesses.HOST.Regions[$target]
+        $owner=0
+        foreach ($role in @('HOST','JOIN')) {
+            $lines=if ($role -eq 'HOST') { $HostLines } else { $JoinLines }
+            $witness=$witnesses[$role]
+            $known=@{}; $expectedMembers=0; $registryComplete=$false
+            $original=$null
+            $request=0; $demand=0; $loaded=0; $ack=0; $commit=0; $ready=0; $retire=0
+            $unloaded=0; $release=0; $expired=0; $lineNumber=0
+            foreach ($line in $lines) {
+                ++$lineNumber
+                if ($role -eq 'JOIN' -and $line -match 'SCENARIO REGION_DEMAND .*phase=(release|native_expired)\b') {
+                    $phase=$Matches[1]; $f=ConvertFrom-ProceduralEvidenceFields $line
+                    if ($f.role -ceq 'JOIN' -and $f.source -ceq 'native' -and
+                        $f.world -ceq $selected.world -and $f.load -ceq $selected.load -and
+                        $f.region -ceq $target -and $f.complete -ceq '1') {
+                        if ($phase -eq 'release' -and $ready -and $f.contains -ceq '1' -and
+                            $f.targetReady -ceq '1' -and $f.paired -ceq '1' -and $f.released -ceq '1') { $release=$lineNumber }
+                        if ($phase -eq 'native_expired' -and $release -and
+                            $f.contains -ceq '0' -and $f.targetReady -ceq '0' -and $f.nativeExpired -ceq '1') { $expired=$lineNumber }
+                    }
+                    continue
+                }
+                if (($role -eq 'HOST' -and $line -match '\[boot\] READY<-join ') -or
+                    ($role -eq 'JOIN' -and $line -match '\[boot\] READY->host ')) {
+                    $f=ConvertFrom-ProceduralEvidenceFields $line
+                    if ($f.loadId -ceq $selected.load) {
+                        if (-not $commit -or ($role -eq 'HOST' -and $f.id -cne [string]$owner)) { throw "$role READY preceded target scope certification" }
+                        if (-not $ready) { $ready=$lineNumber }
+                    }
+                    continue
+                }
+                if ($line -notmatch '\[procworld\] (SCOPE_CENSUS_END|REGION_LOADED|REGION_UNLOADED|REGION_DEMAND|REQUEST|RETIRE|ACK|SCOPE_COMMIT) ') { continue }
+                $kind=$Matches[1]; $f=ConvertFrom-ProceduralEvidenceFields $line
+                if ($f.world -cne $selected.world -or $f.load -cne $selected.load) { continue }
+                if ($kind -ne 'REGION_DEMAND' -and $f.role -cne $role) { throw 'control role does not match log side' }
+                if ($kind -eq 'SCOPE_CENSUS_END' -and $role -eq 'HOST') {
+                    $registryComplete=$f.reason -ceq 'complete'
+                    $expectedMembers=[UInt32]::Parse($f.count)
+                    if ($registryComplete -and $null -eq $original) {
+                        if ($expectedMembers -eq 0 -or $expectedMembers -gt 256 -or
+                            $known.Count -ne $expectedMembers) { throw 'original complete HOST membership was not fully observed' }
+                        $original=$known.Clone()
+                    }
+                    continue
+                }
+                if ($kind -eq 'REGION_LOADED' -or $kind -eq 'REGION_UNLOADED') {
+                    if ($f.reason -cne 'native_membership') { continue }
+                    if ($kind -eq 'REGION_LOADED') { $known[$f.region]=$true }
+                    else { $known.Remove($f.region) }
+                    if ($f.region -ceq $target) {
+                        if ($kind -eq 'REGION_UNLOADED' -and $ready) { $unloaded=$lineNumber }
+                        if ($kind -eq 'REGION_LOADED' -and
+                            (($role -eq 'HOST' -and $demand) -or ($role -eq 'JOIN' -and $lineNumber -gt $selectedLine))) { $loaded=$lineNumber }
+                        elseif ($kind -eq 'REGION_UNLOADED' -and -not $ready) { $loaded=0; $ack=0; $commit=0 }
+                    }
+                    continue
+                }
+                if ($kind -eq 'SCOPE_COMMIT') {
+                    if ($ack -and $f.owner -ceq [string]$owner -and
+                        $f.count -ceq [string]$witness.Regions.Count -and
+                        $f.reason -ceq $(if ($role -eq 'HOST') { 'ordered_membership_committed' } else { 'queued_after_all_controls' })) {
+                        if (-not $commit) { $commit=$lineNumber }
+                    }
+                    continue
+                }
+                if ($f.region -cne $target) { continue }
+                if ($kind -eq 'RETIRE') {
+                    if ($ready -and $f.owner -ceq [string]$owner -and $witness.End -lt $lineNumber -and
+                        $f.reason -ceq $(if ($role -eq 'HOST') { 'removed_ack_obligation' } else { 'queued_after_native_unload' }) -and
+                        ($role -eq 'HOST' -or ($unloaded -gt $release -and $release -gt $witness.End))) { $retire=$lineNumber }
+                    continue
+                }
+                if ($role -eq 'HOST' -and $kind -eq 'REQUEST') {
+                    $requestOwner=[UInt32]::Parse($f.owner)
+                    if ($requestOwner -lt 1 -or $requestOwner -gt 3) { throw 'invalid requesting participant' }
+                    if ($owner -and $owner -ne $requestOwner) { throw 'different participants cannot share one native demand proof' }
+                    $owner=$requestOwner
+                    if (-not $request) { $request=$lineNumber }
+                } elseif ($role -eq 'HOST' -and $kind -eq 'REGION_DEMAND') {
+                    if (-not $request -or $null -eq $original -or $original.ContainsKey($target) -or
+                        -not $registryComplete -or $expectedMembers -eq 0 -or
+                        $known.Count -ne $expectedMembers -or $known.ContainsKey($target) -or
+                        $f.previouslyLoaded -cne '0' -or $f.callCompleted -cne '1' -or
+                        (([UInt32]::Parse($f.peers) -band (1 -shl $owner)) -eq 0)) { continue }
+                    $demand=$lineNumber
+                } elseif ($kind -eq 'ACK') {
+                    if ($loaded -and $f.owner -ceq [string]$owner -and
+                        $f.epoch -ceq $native.Fields.epoch -and $f.count -ceq $native.Fields.count -and
+                        $f.digest -ieq $native.Fields.digest -and
+                        $f.reason -ceq $(if ($role -eq 'HOST') { 'exact_snapshot' } else { 'queued_after_native_match' })) {
+                        if (-not $ack) { $ack=$lineNumber }
+                    }
+                }
+            }
+            if (-not $loaded -or -not $ack -or -not $commit -or -not $ready -or
+                $witness.Start -le $ready -or -not $retire -or
+                ($role -eq 'HOST' -and (-not $request -or -not $demand)) -or
+                ($role -eq 'JOIN' -and (-not $release -or -not $expired))) { throw "$role lacks ordered native demand/capture/ACK/scope/READY/retirement proof" }
+        }
+        $proved=$true
+    } catch { $why += $_.Exception.Message }
+    return (Add-GateResult -Name procedural_region_demand -Status $(if ($proved) { 'PASS' } else { 'FAIL' }) -Metrics @{target=$target;nativeDemandCertified=$proved} -Detail ($why -join '; '))
 }

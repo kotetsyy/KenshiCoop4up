@@ -22,12 +22,12 @@ typedef float          f32;
 typedef double         f64;
 
 // Protocol version is checked at handshake; a mismatch is rejected (no back-compat).
-// Public 82 uses the credential-free direct-IP transport contract (native ABI 3).
+// Public 91 / private 94 require per-native-incarnation procedural request
+// scopes. Old world/load-only packets cannot fence a same-coordinate reload.
 #ifdef KENSHICOOP_NET_DIAG
-// Private 83 additionally carries bounded, reliable join-log chunks.
-const u16 PROTOCOL_VERSION = 83;
+const u16 PROTOCOL_VERSION = 94;
 #else
-const u16 PROTOCOL_VERSION = 82;
+const u16 PROTOCOL_VERSION = 91;
 #endif
 
 // RELEASE id - a different axis from PROTOCOL_VERSION, and the two are routinely
@@ -48,7 +48,7 @@ const u16 PROTOCOL_VERSION = 82;
 // introduced ordering, which is the only moment it was free: those clients
 // install whatever the manifest names regardless of order, so they follow the
 // renumber, and every build after this one is ordered and monotonic.
-const char* const COOP_BUILD_VERSION = "0.2.1";
+const char* const COOP_BUILD_VERSION = "0.2.2";
 
 // Host + joins. Player ids: host = 0, joins = 1..MAX_JOINS.
 const u32 MAX_PLAYERS = 4;
@@ -185,12 +185,14 @@ struct ProceduralObject {
 enum ProceduralOperation { PROC_REQUEST=1, PROC_BEGIN=2, PROC_ROW=3, PROC_END=4, PROC_ACK=5,
     PROC_RETIRE=6, PROC_SCOPE_COMMIT=7 };
 const unsigned PROCEDURAL_OBJECTS_MAX=512;
-// Session framing permits reconciliation before READY; world/load remain fenced.
+// Regional controls/snapshots echo the JOIN's positive incarnation scope.
+// SCOPE_COMMIT uses scopeId=0 and count/digest of active coordinate/scope pairs.
 struct ProceduralPacket {
     u8 type;
     u32 ownerId;
     u64 worldToken;
     u32 loadId;
+    u32 scopeId;
     i32 regionX,regionZ;
     u32 epoch;
     u8 operation;
@@ -623,6 +625,8 @@ const u8 INV_FLAG_TRANSACTION = 0x02; // HOST-only committed operation, includin
 const u8 INV_FLAG_CHECKPOINT = 0x04; // HOST reconnect actor state, requires native apply ACK
 const u8 INV_FLAG_CHECKPOINT_ACK = 0x08; // JOIN confirms exact applied checkpoint revision
 const u8 INV_FLAG_COMPLETE = 0x10; // final snapshot frame, not an engine additive-only flag
+const u8 INV_FLAG_WORLD_BEFORE = 0x20; // complete owned-actor preimage; intent reservation required
+const u8 INV_FLAG_WORLD_AFTER = 0x40; // HOST world-pickup checkpoint; source readiness also fences observers
 
 // Frame/bag tails remain small; snapshots stage before exposing the complete set.
 const unsigned int INV_ITEMS_MAX = 64;
@@ -781,8 +785,8 @@ struct WorldPickupPacket {
 // the same keys the PKT_INV_SNAPSHOT channel streams with keyKind 0).
 struct InvXferPacket {
     u8  type;        // = PKT_INV_XFER
-    u32 ownerId;     // network player id of the sender (the client that saw the drag)
-    u32 xferId;      // monotonic per-sender (idempotency)
+    u32 ownerId;     // sender for intents; destination peer for authenticated HOST WORLD_PICKUP commits
+    u32 xferId;      // per-sender intent id; HOST WORLD_PICKUP uses the canonical actor's after-checkpoint
     // SOURCE container hand (the item left here)
     u32 sType;
     u32 sContainer;
@@ -808,14 +812,23 @@ struct InvXferPacket {
     u8 operation;       // InventoryOperation
     u32 sourceRevision; // source state on which the operation was requested
     i32 quotedTotal;    // native total price; HOST revalidates before moving anything
-    u32 actorRevision;  // BUY/SELL causal actor publication before the frozen request
+    u32 actorRevision;  // causal actor publication; HOST WORLD_PICKUP binds the actor after-checkpoint
+    // WORLD_PICKUP names a slot in the acknowledged complete ENV catalogue,
+    // never an Inventory source. All fields are zero for other operations.
+    // HOST commits retain the admitted source catalogue and worldActorDigest
+    // preimage. Their envelope origin is HOST; dType..dSerial, not ownerId,
+    // identify the canonical recipient actor. Commit replay keys include that actor.
+    u64 worldToken, worldObjectId;
+    u32 worldLoadId, worldScopeId, worldDigest, worldActorDigest;
+    i32 worldRegionX, worldRegionZ;
 };
 
 enum InventoryOperation {
     INV_OP_TRANSFER = 0,
     INV_OP_BUY = 1,
     INV_OP_SELL = 2,
-    INV_OP_EXTRACT = 3
+    INV_OP_EXTRACT = 3,
+    INV_OP_WORLD_PICKUP = 4
 };
 
 // An authority verdict rolls back only unaccepted units. A bag taken from a
@@ -833,6 +846,12 @@ struct InvXferAckPacket {
     u8 contentsCount;
     u8 operation;
     i32 wallet; // canonical native wallet observation, -1 for non-commerce
+    // WORLD_PICKUP success fences the exact complete actor/source outcomes.
+    // Zero on rejection and on every legacy verdict.
+    u32 worldCheckpoint, worldEpoch, worldDigest;
+    // Echoed on BOTH success and rejection; zero for ordinary transfers.
+    u64 worldToken;
+    u32 worldLoadId;
 };
 
 enum XferAckVerdict {

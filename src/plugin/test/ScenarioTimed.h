@@ -4,14 +4,12 @@
 // It factors out ONLY the non-emitting boilerplate every scenario re-implements:
 //   * the scenario id behind Scenario::name(),
 //   * the passed_ latch behind Scenario::passed(), and
-//   * the periodic-EVIDENCE cadence gate (the ubiquitous
-//     `elapsed - last >= cad || last == 0` idiom + its last-stamp).
+//   * the periodic-EVIDENCE cadence gate and its explicit initialized state.
 //
-// It emits NO log lines and imposes NO banner, timeline, or pass predicate, so
-// migrating a scenario onto it is byte-identical on the wire AND in the oracle
-// log: each scenario keeps its own "SCENARIO ..." strings (the load-bearing
-// oracle API, resources/CODE_MAP.md), its own per-side durations, and its own
-// pass logic. This lives only in the Harness build (the whole test\ tree is
+// It emits NO log lines and imposes NO banner, timeline, or pass predicate.
+// Each scenario keeps its own "SCENARIO ..." strings (the load-bearing oracle
+// API, resources/CODE_MAP.md), its own per-side durations, and its own pass logic.
+// This lives only in the Harness build (the whole test\ tree is
 // ExcludedFromBuild in Release).
 
 #ifndef KENSHICOOP_SCENARIO_TIMED_H
@@ -28,19 +26,19 @@ public:
     // the scenario does not use the periodic-evidence gate.
     TimedScenario(const char* name, unsigned long evidenceMs)
         : name_(name), evidenceMs_(evidenceMs), lastEvidenceMs_(0),
-          passed_(false) {}
+          haveEvidence_(false), passed_(false) {}
 
     virtual const char* name() const { return name_; }
     virtual bool passed() const { return passed_; }
 
 protected:
-    // Periodic-evidence gate: true on the FIRST tick and every evidenceMs_ after
-    // - exactly the `elapsed - last >= cad || last == 0` idiom. Advances the
-    // last-evidence stamp as a side effect when it returns true.
+    // Periodic-evidence gate: true on the FIRST tick and every evidenceMs_ after.
+    // Zero is a valid first timestamp, not an uninitialized-state sentinel.
     bool evidenceDue(unsigned long elapsedMs) {
-        if (lastEvidenceMs_ != 0 && (elapsedMs - lastEvidenceMs_) < evidenceMs_)
+        if (haveEvidence_ && (elapsedMs - lastEvidenceMs_) < evidenceMs_)
             return false;
         lastEvidenceMs_ = elapsedMs;
+        haveEvidence_ = true;
         return true;
     }
 
@@ -49,6 +47,7 @@ protected:
     const char*   name_;
     unsigned long evidenceMs_;
     unsigned long lastEvidenceMs_;
+    bool          haveEvidence_;
     bool          passed_;
 };
 

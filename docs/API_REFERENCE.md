@@ -305,6 +305,15 @@ void  increaseStat(float& stat, float amount, float UPPER_LIMIT);
 > intended access path (e.g. `Character::movement`). `_NV_<name>` twins (same RVA,
 > non-virtual address) exist for nearly every virtual and are what you hook.
 
+**Procedural streaming adapter** (`src/plugin/game/EngineProcedural.h`):
+`coop::engine::refreshProceduralRegionDemand(GameWorld*, i32 x, i32 z)` refreshes
+one bounded native cell lease on the main thread. It resolves the typed
+`ZoneManager::activateZoneMap` entry from KenshiLib's runtime map and uses normal
+player-character activation, not a fixed SDK RVA or private loading internals.
+`true` means the native call completed; it does **not** mean the cell loaded,
+its procedural snapshot is complete, or regional READY is allowed. Stop
+refreshing to release this demand; never force a native cell unload.
+
 ### 5.1 `GameWorld`
 
 The root of a loaded game. Hold a `GameWorld*` and you can reach the player,
@@ -321,7 +330,7 @@ factory, factions, and the spatial query/AI-membership APIs.
 - `void getCharactersWithinSphere(lektor<RootObject*>& results, const Ogre::Vector3& spherePos, float farRadius, float nearRadius, float always, int maxFar, int maxNear, RootObject* skip)` — Interest query: fill `results` with characters near `spherePos`. `farRadius`/`nearRadius`/`always` are tiered distances; `maxFar`/`maxNear` cap counts; `skip` is excluded. Return: `void`. *(This repo's NPC interest engine.)*
 - `void getObjectsWithinSphere(lektor<RootObject*>& results, const Ogre::Vector3& spherePos, float radius, itemType type, int maxNumber, RootObject* skip)` — Like above but for any `itemType` within `radius`.
 - `void getObjectsWithinBox(lektor<RootObject*>& results, const Ogre::Vector3& pos, const Ogre::Vector3& size, const Ogre::Quaternion& rot, itemType type, int maxNumber, RootObject* skip)` — Box-shaped query.
-- `bool destroy(RootObject* obj, bool justUnloaded, const char* debugInfo)` — Engine removal of a dynamic object. `justUnloaded=false` for true destruction; `debugInfo` is a log tag. Return: success. **After this the pointer is dead.** *(Overloaded; cast to this exact signature to resolve.)*
+- `bool destroy(RootObject* obj, bool justUnloaded, const char* debugInfo)` — Engine removal request. `justUnloaded=false` requests true destruction; `debugInfo` is a log tag. Completion can be deferred: a successful return or detached handle does **not** prove completed native destruction. Do not reuse the borrowed pointer without independent current lifetime, membership and queue/safety evidence. *(Overloaded; cast to this exact signature to resolve.)*
 - `void destroy(...)` overloads exist for `MovableObject*`, `AttachedEntity*`, `TownBuildingsManager*`, `NestBatcher*`, `GameData*`.
 - `bool findValidSpawnPos(Ogre::Vector3& pos, const Ogre::Vector3& centerArea)` — Find a navmesh-valid spawn point near `centerArea`; writes `pos`. Return: success.
 - `bool fixNaNPosition(Ogre::Vector3& pos) const` — Repair a NaN position in place.
@@ -397,19 +406,24 @@ universal read accessors.
 A living entity (`extends RootObject`). The richest control surface. Many methods
 are virtual — call through the object; hook via the `_NV_` twin.
 
+SDK/header RVAs are build/map-specific, not universal runtime addresses. Resolve
+the matching platform map through the SDK; the verified Steam 1.0.65 teleport
+bindings differ from the header's GOG RVAs.
+
 **Transform / read:**
 - `virtual Ogre::Vector3 getPosition()` (vt, RVA 0x5CDF00) — live world position.
 - `Ogre::Vector3 _getRawPosition() const`; `Ogre::Vector3 getRawEntityPosition()`.
 - `virtual float getMovementSpeed() const`; `virtual Ogre::Vector3 getMovementDirection() const`.
 - `Ogre::Vector3 getPredictedPosition(float secondsInFuture)`.
 - `Ogre::Vector3 getBoneWorldPosition(const std::string& name)`.
+- `getRagdollPhysicsRootPos()` — may return the movement position when its native physical-root branch is unavailable. A successful guarded call alone does not identify a physical-only sample.
 
 **Movement / teleport (high-level; prefer `CharMovement` for precise control):**
-- `void teleport(const Ogre::Vector3& moveBy, const Ogre::Quaternion& rot)` / `void teleport(const Ogre::Vector3& moveBy)` — relative teleport (by offset).
-- `void relocationTeleport(const Ogre::Vector3& moveBy)`; `void teleportVisuallyOnly(const Ogre::Vector3& to, const Ogre::Quaternion& rot)`.
+- `void teleport(const Ogre::Vector3& to, const Ogre::Quaternion& rot)` / `void teleport(const Ogre::Vector3& to)` — absolute position in the verified Steam 1.0.65 implementation, despite the SDK header's `moveBy` parameter name. Neither overload is a proven whole-ragdoll translator.
+- `void relocationTeleport(const Ogre::Vector3& moveBy)` adds an offset to character/movement storage; `void teleportVisuallyOnly(const Ogre::Vector3& to, const Ogre::Quaternion& rot)` writes character/animation state. Neither establishes articulated-physics placement.
 - `void setDestination(const Ogre::Vector3& pos, bool shift)` — order a walk to `pos`.
 - `void lookatPosition(const Ogre::Vector3& v, bool fullbodyFacing)`.
-- `CharMovement* getMovement()` / field `CharMovement* movement` (0x640) — the authoritative locomotion/Havok controller (see §5.5). This repo positions ghosts through `movement` because it owns the real position (writing elsewhere gets snapped back).
+- `CharMovement* getMovement()` / field `CharMovement* movement` (0x640) — locomotion/Havok controller (see §5.5). Its position can differ from `Character::getPosition()` and the ragdoll-root getter while down; a successful movement write alone does not prove body placement.
 
 **AI / tasks / orders:**
 - `void clearAllAIGoals()` — drop autonomous goals (quiet the character). Return: `void`.
@@ -447,11 +461,12 @@ are virtual — call through the object; hook via the `_NV_` twin.
 ### 5.5 `AbstractMovementBase` / `CharMovement`
 
 The locomotion controller (`Character::movement`). `CharMovement` extends
-`AbstractMovementBase`; most control methods are virtual and called directly. This
-is the **authoritative position owner** — write here for teleports that stick.
+`AbstractMovementBase`; most control methods are virtual and called directly.
+Movement is not a universal position authority for active ragdolls. Validate
+native pose and ragdoll-root readback separately from movement and walking Havok.
 
 **Positioning / teleport:**
-- `virtual void _setPositionDirectionAndTeleport(const Ogre::Vector3& position, const Ogre::Quaternion& orientation)` (RVA 0x65E260) — snap to an exact pose. The repo's precise teleport primitive.
+- `virtual void _setPositionDirectionAndTeleport(const Ogre::Vector3& position, const Ogre::Quaternion& orientation)` (RVA 0x65E260) — the repo's precise locomotion teleport primitive; successful return does not certify active ragdoll placement.
 - `virtual void _setPositionAndTeleport(const Ogre::Vector3& p, int floor)`; `virtual void _setPositionSimple(const Ogre::Vector3& p)`.
 - `void teleportCollisionHull(const Ogre::Vector3& _pos)`.
 
@@ -670,6 +685,13 @@ files share logging and factory helpers through
 Engine calls remain main-thread-only and SEH-guarded; these facades do not make
 engine pointers safe to retain across loads or usable from the network thread.
 
+Door replication must use the native animation state, not just the open amount.
+`DoorStuff::openDoor` cannot reverse `CLOSING`; the adapter completes that close
+with `forceClosed` before calling `openDoor` again. `forceOpen` changes the open
+amount without changing `CLOSING`, so retrying it can prevent closure from ever
+finishing. A successful `writeDoorByHand` call is not proof of animation or
+passage completion; inspect the resulting native state separately.
+
 ## 9. Harness scenario interface
 
 [`src/plugin/test/Scenario.h`](../src/plugin/test/Scenario.h) — namespace `coop`.
@@ -677,15 +699,39 @@ Scenarios are deterministic, time-gated state machines compiled into the
 **Harness** build, not the public Release. Both clients select the same scenario
 and branch on `ctx.isHost`; log oracles compare their observations.
 
+With `KENSHICOOP_PROC_QUEUE_DIAG=1`, Harness also emits one `[frame-cost]`
+rollup per second of a live network world. QPC timers accumulate **every**
+invocation of the native engine, procedural reconciliation, actor-binding epoch
+setup (`envBindings`), environment reconciliation (`envUpdate`), the separate
+early pickup pump (`envPickup`), actor targets, transfers/inventory/late pickup
+pump, world items, and NPC authority/camera/cell work. Each stage reports
+`calls/total/max` in microseconds. These are inclusive wall durations (including
+native waits), not CPU samples. Uninstrumented pre-engine work is not included.
+Separate `renderLastMs`, `renderAvgMs`, and `renderAvgFps` values come from Ogre's
+actual `Root::getFrameStats()` (rolling engine-render frames, not hook frequency
+or OS presentation timestamps). Check `renderAvailable` before using them.
+Measurement windows reset on loss of gameplay or a world/load/local-owner change;
+startup and other sessions are not combined with the current live measurements.
+The timer gate changes no replication cadence, native state, readiness or
+interaction policy; Release contains no frame-cost instrumentation.
+
 `ScenarioContext` contains:
 
 - `GameWorld* gw`, `bool isHost`, `u32 localId` — Live world, role and assigned network player id.
 - `unsigned long elapsedMs` — Before arming, milliseconds since local gameplay
   start; after arming, milliseconds since `onStart`.
 - `unsigned int tick` — Scenario tick counter, incremented for each armed `onTick`.
-- `bool peerReady` — An owned-entity batch has been received from a peer in the
-  current world. On the host this gates actions that the loaded join must
-  witness; HostOnly runs need the arming-timeout fallback.
+- `bool peerReady` — Generation-scoped latch that an owned-entity batch was
+  received. It is a streaming witness, not proof of current membership or READY.
+- `u64 worldToken`, `u32 loadId` — Coordinator scope. On JOIN, `loadId` can name
+  a pending load during preparation/transitions; nonzero alone is not admission.
+- `bool gameplayLive` — Current safe native world, with no active/pending swap.
+- `bool pairedWorldReady` — For opted-in cases, current accepted membership,
+  live native gameplay, a nonzero completed host-issued load, full current
+  procedural reconciliation, and environment readiness when enabled. HOST
+  requires the accepted JOIN's actual READY for its current expected load and
+  current procedural scope ACK/commit; JOIN requires completed READY with no
+  pending load. The entity witness remains an additional prerequisite.
 - `bool (*pickMintedProxy)(const unsigned int refHand[5], unsigned int outLocal[5], unsigned int outCanon[5], float* outDist)` — Optional replicator adapter for
   the minted proxy nearest a reference body. Check the pointer and return value;
   the local hand is for local orders, the canonical hand identifies its stream.
@@ -693,16 +739,35 @@ and branch on `ctx.isHost`; log oracles compare their observations.
 `class Scenario` has a virtual destructor and these callbacks:
 
 - `virtual const char* name() const = 0` — Stable scenario id.
+- `virtual bool requiresPairedWorld() const { return false; }` — Opt into strict
+  paired-world admission. The procedural bed and lifecycle cases opt in;
+  existing solo diagnostics retain peer-witness OR timeout admission.
+- `virtual bool readyToStart(const ScenarioContext&) { return true; }` — Extra
+  current native fixture check, called only with strict paired-world readiness.
+  Procedural cases require the complete native census, target region/bed in the
+  same nonzero world/load/epoch, and lifecycle participants/preserved fixture.
+- `virtual void onAdmissionFailed(const ScenarioContext&) {}` — Terminal,
+  native-pointer-free failure notification. Lifecycle cases still emit their
+  required declaration and failed readiness phase when never started.
 - `virtual void onGameplay(const ScenarioContext&) {}` — Optional pre-arm
-  callback on every gameplay tick up to and including the arming tick. Pin/hold
-  baked subjects here while waiting for the peer.
+  callback on safe native gameplay ticks, including the arming tick. Pin/hold
+  baked subjects and prepare pre-transfer fixtures here; the lifecycle HOST
+  player-bed seed intentionally precedes bootstrap save transfer.
 - `virtual void onStart(const ScenarioContext& ctx) = 0` — Called once, **before
-  the engine tick**, when a peer's first owned-entity batch arrives or the
-  configured arming timeout expires (zero arms immediately). `elapsedMs` is zero.
+  the engine tick**, after admission. Legacy cases use the first owned-entity
+  batch OR timeout (zero permits immediate admission). Strict cases require
+  current paired-world readiness AND their fixture check; the same timeout,
+  including zero, is instead a rejection deadline. Rejection logs one terminal
+  `SCENARIO RESULT FAIL` and uses the normal bounded hold/self-exit without
+  `onStart` or `onTick`; later READY cannot resurrect the case.
+  `elapsedMs` is zero at executable start.
 - `virtual bool onTick(const ScenarioContext& ctx) = 0` — Called **after
   replication apply** while armed. Return true to finish; the caller reads
   `passed()`, logs `SCENARIO RESULT PASS|FAIL`, then begins the capture hold.
   Completion does not itself exit the process.
+  Strict procedural ticks keep phase deadlines running through intentional
+  unload/reconnect transitions without unsafe native dereferences; they do not
+  require initial paired readiness continuously or reuse stale census proof.
 - `virtual bool passed() const = 0` — Final in-plugin verdict.
 
 The lifecycle is implemented in
@@ -722,8 +787,8 @@ Use that registry rather than a historical two-scenario list.
 
 [`src/netproto/Wire.h`](../src/netproto/Wire.h) — namespace `coop`. Plain C++03,
 little-endian, one-byte-packed structs sent as raw bytes. The handshake checks
-`PROTOCOL_VERSION`: unpublished local Release uses **82**; Harness with
-`KENSHICOOP_NET_DIAG` uses **83** and adds bounded reliable join-log chunks.
+`PROTOCOL_VERSION`: Release uses **88**; Harness with
+`KENSHICOOP_NET_DIAG` uses **91**. The native transport/provider ABI remains **3**.
 Mismatched protocols are rejected; the build/release version is a separate axis.
 
 The live packet set covers owner-tagged entity batches and transition events,
@@ -756,16 +821,28 @@ refusal recovery and nested-bag gameplay still require paired in-game verificati
 
 Procedural scene controls use the selected native provider's reliable gameplay
 lane. `ProceduralObject` is a packed 274-byte descriptor; its control packet is
-312 bytes. World/load/region/epoch fencing, explicit snapshot BEGIN/ROW/END,
-count/digest checks, region retirement and a committed current membership set
-prevent partial or stale snapshots from satisfying readiness. JOIN sends ACK
-only after native object capture matches the authoritative set. Rotation
-comparison normalizes the full quaternion, including equivalent `q`/`-q`;
-yaw alone is insufficient for native beds placed on slopes.
+316 bytes. World/load/region/incarnation/epoch fencing, explicit snapshot
+BEGIN/ROW/END, count/digest checks and committed current membership prevent
+partial or stale snapshots from satisfying readiness. Regional packets echo
+JOIN's positive `scopeId`; retries retain it, while unload/re-entry or a changed
+native load invocation consumes a new nonce. Delayed catalogs, ACKs and RETIREs
+from a retired scope cannot authorize the replacement, even at the same HOST
+catalog epoch. JOIN sends ACK only after the complete native set matches.
+Rotation comparison normalizes the full quaternion, including equivalent
+`q`/`-q`; yaw alone is insufficient for beds placed on slopes.
 Scope membership includes only enabled regions, not every native loaded cell.
-After a complete native registry proves no enabled region is loaded, an explicit
-zero-count `PROC_SCOPE_COMMIT` may certify that empty scope; pending retirements
-must be queued first. JOIN local READY also waits for successful commit queuing.
+`PROC_SCOPE_COMMIT` uses scope zero and the count plus a nonzero digest of the
+exact sorted active coordinate/scope membership; equal counts alone do not
+identify a load incarnation. An empty scope likewise needs its empty-set digest
+and a complete native registry. Pending retirements must be queued first, and
+actual membership loss revokes the cached JOIN commit before publishing its
+replacement. JOIN local READY waits for successful commit queuing.
+
+`ProceduralRegionRead::sourceLoadEpoch` is a local native `loadItems` invocation
+witness, not a network ID or proof that delayed generation has finished. It is
+zero when unavailable and currently comes from the Harness native source registry.
+Native source/provenance, complete repeated readback and live mutation fences
+remain mandatory; observing a load invocation grants no creation/deletion authority.
 
 Only positively identified procedural Camp Beds are managed across loaded
 regions. Saved/player-built beds, including beds currently owned by the player
@@ -778,11 +855,957 @@ safety checks belong to the engine adapter, not packet validation.
 `procedural_beds_outside_lifecycle` extends the Hub full-set/use probes to
 streamed regions; existence of the scenario is not a passing native result.
 
-Loose environment reconciliation remains Harness-only and explicitly opt-in
-(`KENSHICOOP_ENVIRONMENT_ITEMS=1`). Unverified saved ItemGroup provenance is not
-adopted or deleted. Character-owned anchors require authenticated actor bindings;
-pre-READY bootstrap of those bindings remains unverified. This experimental
-path is not a completed fix for all saved-world environment items.
+Loose environment reconciliation remains Harness-only. Harness freeplay enables
+it by default; scripted scenarios opt in with `KENSHICOOP_ENVIRONMENT_ITEMS=1`.
+Release keeps it disabled. `readNativeEnvironmentGroupSource` identifies
+only independently observed, still-registered factory group roots, their full
+native handles, source namespace/instance and current identity generation.
+The opaque `itemGroup` pointer is compared, never cast or dereferenced; missing,
+ambiguous or truncated provenance stays protected. A null native home is observed
+absence, not missing provenance. Observation alone does not adopt or delete saved
+children. Character-owned anchors require authenticated actor bindings and fresh
+full-hand validation. Typed active-platoon membership can resolve a still-live
+owner omitted from the main character update list; this does not grant READY.
+JOIN seeds byte-identical CHARACTER owner anchors once per synchronous read-only
+snapshot-binding pass, not once per item referring to that owner. Every item
+still validates independently; distinct stream owner, full hand, SID or saved
+instance takes the original native uniqueness/liveness/ownership path. Only
+successful proofs are shared, and only until the end of that pass, before any
+capture/reconciliation or native mutation. Borrowed anchor storage is cleared
+each pass (capacity retained); a native origin-revision change during seeding
+revokes readiness. Nothing is trusted across frames, loads or reconnects.
+This experimental path is not a completed fix for all saved-world items.
+Restored group roots retain their constructor provenance separately from their
+current native `insideBuilding` link. The reader checks the latter against the
+native saved capsule before using it as a parent; a null constructor home is not
+evidence that a restored group currently belongs outdoors.
+
+Public90/private93 keeps the 32-byte `EnvironmentGroupPlacement` layout but
+changes its meaning to immutable constructor **world** placement. Public89/
+private92 used raw factory XYZ/quaternion; those arguments are building-local
+for interior groups, so repeated templates in different buildings collided.
+The validated native `BuildingItemGroup` constructor hook observes its actual
+parent argument, including an explicitly null parent on the outdoor call path.
+For a proven parent, placement follows Kenshi/Ogre:
+`worldPosition = parentRotation * localPosition + parentPosition` and
+`worldRotation = parentRotation * localRotation`. The full registered parent
+hand and transform must remain valid across the one original constructor call.
+Local input is copied before native work is consumed, with nested/deferred
+factory spans isolated. Unknown parents, unsupported native call sites and
+ambiguous constructor bindings fail closed; they never fall back to a raw
+local key. Placement is not current pose, randomized contents, a local handle
+or a synthesized UID. Genuine saved identities still use an entirely zero
+placement, and atomic saved-alias promotion still clears it.
+Exact full-key collisions and malformed/unproven inputs remain fail-closed.
+Lookup, restoration capsules, empty-slot receipts and pickup bindings retain
+the full key and existing ownership/lifetime/generation fences.
+
+Current HOST/JOIN snapshots, digests and independent physical-room source
+records include placement. Both peers therefore need the same protocol version.
+Pickup diagnostics carry `groupPlacement` as exact32-byte hex; independent
+deadline-fingerprint projection undoes/reapplies those actual bytes rather than
+assuming a zero suffix. JOIN does not allow interaction with an unresolved
+group merely because its source lookup is incomplete. UI readiness now consults
+current loaded-region proofs and current peer ACKs, not just the bootstrap
+save/READY latch; this change does not add a new live-world time-hold policy.
+
+The parent-composition regression cases cover repeated local templates,
+noncommuting rotations, idempotent complete snapshots, unknown-parent rejection
+and composed world bounds. A separate smoke linked to the installed Ogre DLL
+matched five parent transforms byte-for-byte. These checks do not certify
+first streamed-city HOST/JOIN parity, pickup, reconnect or unload/reload in
+Kenshi; that acceptance remains open until exercised on the candidate.
+
+Full-room certification additionally requires the actual current-load JOIN
+`READY->host`, the latest corresponding HOST `READY<-join` and automatic
+`HOST RESUMED` before all sixteen physical observations. A later bootstrap
+hold or a different-load READY cannot reuse an earlier release. Scenario
+readiness markers and successful save delivery alone do not satisfy this gate.
+
+Fresh loose Item births may also occur inside the typed native nest-generation
+scope without passing through `RootObjectFactory::create`. Their provenance is
+captured at native creation/activation from that positive current scope, not
+from a null save pointer. Nested unknown work shadows the outer generation
+scope; saved-load and replica guards remain in force. Deferred creation retains
+its exact source ticket. These witnesses do not grant authority over previously
+unclassified saved objects.
+
+A bootstrap zone save is not a procedural birth boundary. A positively witnessed
+loose birth without an observed saved output retains its real runtime identity
+whether it predates, coincides with or follows that save. The sealed world/load,
+nonzero bounded birth revision, exact native incarnation, generation, ownership
+and complete physical census remain mandatory. An actual serialized output
+always takes precedence and still requires its strict saved-input alias; missing
+output alone never supplies procedural provenance or a fabricated saved UID.
+
+The Harness-only `captureGlobalEnvironmentItemCandidates` is an independent
+read-only Item-registry census, not creation or deletion authority. Every raw
+slot must close unchanged; a repeated pointer emits only from its directly
+validated current canonical slot. The native reserved-slot marker is not a
+physical Item. Unknown live identity, pending native work and incomplete coverage
+prevent certification. This census is excluded from Release.
+
+`readNativeZoneLoadedItemSource` separately reports copied provenance observed
+inside the native `ZoneMapContent::loadItems` scope. Reload revocation and
+full-hand, borrowed-pointer, generation, zone-epoch and revision checks guard
+those process-local records; they are not proof of current physical membership.
+The complete native census and its before/after fence bind that membership.
+`loadedSource` rows retain their raw local saved UID and are never procedural
+creation/deletion authority. Native save serialization can renumber those UIDs
+without changing the objects. A cross-peer association permits only that UID
+difference after a bidirectionally unique match of all remaining descriptor
+fields and a fresh readback of the same full native handle, identity generation,
+source revision and ground membership. Only a complete, matching set/digest
+publishes the read-only HOST UID/network-ID projection; ordinary capture must
+revalidate the raw objects before applying it. Scope changes or failed capture
+revoke readiness and aliases, invalidate previous census fences, and cannot be
+undone by a later successful ordinary capture alone.
+
+Native NPC squad separation can change the saved platoon/member descriptor
+without replacing the registered Character. `detachFromTownAI(GameWorld*, Character*)`
+captures that body's genuine local source descriptor before the original native
+call. Subsequent environment-owner reads retain it only while the same complete
+registered hand, SID, faction, world and identity generation still validate.
+World/generation changes clear the bounded cache; a failed capture does not
+suppress native squad separation. Received canonical keys never create these
+local provenance records, and the existing unique-owner resolution and exact
+descriptor/key roundtrip remain mandatory.
+
+Pickup additionally requires the exact captured hand, current region, generation,
+fence and freshly matching item/ground state. Missing or changed rows block
+readiness; a successful save transfer alone cannot certify them.
+
+Native inventory provenance is recorded only after a successful original add/equip
+with positive physical membership, or after a drop with positive membership
+before and physical ground membership after. The witness closes the immediate
+inventory, root owner, full item handle and both identity generations; a stale
+world transition rejects the journal update. This tracking also covers native
+inventory callbacks outside the bookkeeping thread without publishing transfer
+edges from that thread. Repeating an already recorded exclusion is idempotent
+and does not revoke readiness again. Neither a null save-state pointer nor an
+activation caller address grants this provenance. Native off-thread/drop
+coverage and full physical-room/pickup acceptance still require gameplay proof.
+
+Original-world pickup uses `INV_OP_WORLD_PICKUP`, not a merchant-stock operation.
+Admission binds the exact source hand and complete source epoch/digest to a
+frozen full actor BEFORE checkpoint. JOIN defers its native order; HOST performs
+the native pickup once and publishes the conserved actor/source outcomes.
+`INV_FLAG_WORLD_BEFORE` and `INV_FLAG_WORLD_AFTER` distinguish those checkpoints
+from ordinary inventory refreshes. Ordinary inventory synchronization retains
+its publisher; the environment-only path publishes only when that publisher is
+disabled. A failed same-generation partial actor installation must recover its
+immutable preimage before a terminal rejection releases the mutation fence.
+Operation journals and pending state use owner/world/load/transfer-ID keys.
+Both accepted and rejected world ACKs echo the world token and HOST-issued load
+ID, preventing a fresh JOIN's reused local counter from accepting an old verdict.
+Reservation proof and release use the same load fence. Public88/private91 uses
+the 257-byte request and 49-byte ACK; ordinary ACK world/load fields must be zero.
+Claimed-player checkpoints resolve the exact full current player hand through the
+unique live owned squad roster, including matching faction/platoon membership;
+NPC-only identity helpers do not admit a player pickup checkpoint. HOST checkpoint
+publication, JOIN installation/readback and retained bindings share this rule.
+The transport/provider ABI remains3; older wire formats are rejected, not adapted.
+
+With both `KENSHICOOP_HARNESS` and `KENSHICOOP_NET_DIAG`, a standalone
+procedurally generated Item may retain its real `NEST` persistent owner;
+a protected zone-loaded ITEM may describe the same owner without becoming
+mutable. NEST parent/proper-owner anchors and group-owned NEST links remain
+unsupported. The adapter uses the public `hand::getTown`/`TownBase` interface,
+checks the exact full local handle and nonplayer/liveness state, and requires
+a real nonempty SID plus exact finite XYZ as the owner address. A real public
+instance UID is included when available; an actual null/empty SDK UID is an
+entirely zero-filled field, never a wildcard. Complete public nest-registry
+enumeration must find exactly one matching address with the same full
+descriptor, local pointer and full handle, followed by fresh registry/owner
+readback. Ambiguity, unreadable entries or changed state keep the region
+incomplete. Native creation resolves that exact current owner and preserves it;
+it does not create, remove, activate or reassign the nest. A present native
+TOWN/NEST handle must not be mistaken for absence because its index/serial
+words are zero.
+Existing generated-row matching also compares the complete NEST descriptor
+exactly; ordinary native placement tolerance must not merge distinct owners.
+The actual private88 run confirmed the typed accessor succeeds but public UID
+is unavailable for the affected owner. Private89 absent/present UID snapshots,
+exact witnesses and all four build-macro combinations pass portable checks.
+Private89 native runs reached complete current-scope reconciliation and client
+READY, including matching four-record snapshots for region 19,31, but the first
+HOST pickup did not reach JOIN's mirror of the recipient inventory.
+After the original-world checkpoint bridge, separate private90 native cases
+passed both HOST-initiated pickup (43 complete paired observations) and
+JOIN-initiated pickup (39). These compared complete current HOST/JOIN native
+sets and actor inventories, including source disappearance and conserved units;
+they are actual gameplay results, not protocol-only tests.
+The same-build lifecycle case still failed: guards knocked out and carried
+the actors after the pickup, so native departure, unload/return and fresh-load
+reconnect proofs were absent. Startup serialized-child/live-census disagreement
+also resolved before admission in the successful cases; it is not by itself
+proof of a corrupt save or permission to normalize a group to guessed emptiness.
+The later public88/private91 reconnect-key correction has a reproduced
+old-helper conflict/new-helper admission result and passing packet assertions in
+both build modes. Earlier private91 native runs with ordinary inventory
+synchronization observed ON at both peers passed HOST pickup (41 complete
+paired observations, 40 AFTER) and JOIN pickup (39 paired, 38 AFTER).
+For the tested original quantity-one child, the current region's physical
+units changed from 59 to 58, only the recipient gained one, and the empty source
+group remained explicit. The catalogue's 69 rows include empty groups; neither
+69 nor the 128-row loaded-region catalogue is a physical-prop count.
+The later `d3efd997` Harness code and prepared-launch runner also passed fresh
+HOST-pickup (37 paired observations) and JOIN-pickup (38 paired observations)
+runs with ordinary inventory synchronization ON. Both used the original full
+region set, unchanged deadlines and native pickup orders; neither exercised
+region unload/return or retained-journal reconnect.
+Neighbor and zero-region transport coverage is not complete paired physical
+inventory proof for every neighbor, nor permission to adopt unknown objects.
+
+The private91 lifecycle run remains RED. Its bounded travel trace confirms
+matching full actor identities and successful terrain/furniture/call guards,
+but actual position readback fails the destination bounds on both peers.
+Native unload/return is therefore unproven. JOIN did reconnect into load2, but
+repeated serialized-child/live-census disagreement prevented final readmission.
+Offline full-log tracing attributes all 53 failing paired AFTER observations to
+29 unrelated group children clearing `ENV_VISIBLE` and changing their native
+fingerprints identically on both peers. Actor identities and recipe units remain
+conserved (recipient 0→1, other actor 0→0, total 1→1). The cause of that visibility
+transition and validity of exact baseline immutability remain unresolved; no
+comparison guard has been relaxed.
+Do not replace a supported movement contract with private ragdoll calls,
+fixture normalization, shortened actor rosters or fabricated phase success.
+Full acceptance, including SDK group operations and retained-journal reconnect,
+remains withheld. ENV authority remains opt-in and defaults OFF in Release.
+The empty-census/one-serialized-leaf rejection has an observation-only Harness
+dump capped at eight events per process, sixteen rows per typed scalar map and
+128 bytes per dynamic string. It records source/container ownership and actual
+leaf fields; serialized IDs are not treated as proof of a live Item hand.
+The typed Item-serializer hook provides scoped native membership evidence in
+both Release and Harness; it is not a Harness-only diagnostic prerequisite.
+It binds the current full live hand, exact group and returned leaf to the same
+capsule. The original serializer executes once with unchanged arguments and
+return. Missing or ambiguous membership fails closed. Harness diagnostic output
+is separately capped at eight events and 160 bytes of dynamic identity text.
+The preserved constructor UID is not a new registered-source lookup.
+Actual dual-window execution installed the optional typed hook on both peers
+and produced fault-free full-handle/group/returned-leaf associations within
+the eight-event cap. The initial JOIN rejection correlated with the same live
+Item before/during physical creation (`_isPhysical=0`), not an invented empty
+group or a held-inventory item. Once physical creation completed, the same hand
+entered the complete set and was subsequently picked up by JOIN with conserved
+units. Physical shelf props still reported `onGround=0`; that predicate alone
+must not classify them as absent. This boot-time observation does not certify
+later lifecycle/readmission behavior.
+
+The bounded opt-in ENV lifecycle observer also samples live native membership
+during bed-lifecycle readiness loss, subject to the current completed HOST load,
+positive native revision and complete bounded registry checks. This prevents a
+stopped paired-ready scenario census from being mistaken for current streaming
+state. These records cannot authorize a census, phase, mutation, or READY.
+Diagnostic sampling has its own clock; it must not consume the stateful scenario
+evidence timer or suppress the formal lifecycle census.
+
+Logical group serialization may precede physical creation. A complete occupied
+region row additionally requires the exact current child to be native-physical;
+an incomplete row cannot be omitted or treated as an empty slot. A pending
+native load retains its exact borrowed capsule until physical/mutation safety
+is proven rather than starting another creation. Logical/counted agreement alone
+does not establish full-room acceptance: independently captured native physical
+sets and ordinary pickup conservation are separate requirements.
+
+Protected zone-loaded items use the exact saved source key before any read-only
+cross-UID association. Distinct saved keys may legitimately have identical type,
+quantity, pose and ownership; equal physical state is not an identity collision.
+A native load can reserialize these UIDs differently on each peer, including a
+permutation that gives an equal UID to a different physical item. Read-only
+association may bypass such a contradictory key only when the complete protected
+subsets have equal dynamic counts, unique local saved keys, and a unique
+byte-exact full-state witness for every row in both directions. Source file and
+zone must still match. Missing, extra, ambiguous or changed saved objects reject
+this proof; no template, native UID or arbitrary state is rewritten. The proof is
+local to one physical census and is recomputed after native mutation/recapture.
+HOST ID retention, JOIN reconciliation, binding publication and pickup accounting
+share this rule. HOST retains an existing live saved-item binding through ordinary
+state changes; after a reload it cannot reuse an ID solely from a colliding UID.
+Restoring a single `ENV_FIXED` mismatch requires one exact saved key in each full
+HOST/native set, byte-exact remaining state, distinct native handles/source tokens,
+current world/load/region/epoch witnesses and native ownership/liveness checks.
+Only `fixedPhysicalPosition` changes. Every actual write invalidates the census
+and readiness; binding and ACK still require a fresh complete readback.
+This does not authorize creating a missing `NEST`, dropping its population graph,
+or accepting a region whose native root/dependent objects have not reconciled.
+A matching saved source key alone does not authorize changing its base template
+or arbitrary serialized fields. Differences outside the verified `ENV_FIXED`
+repair remain `protected_loaded_state` and cannot authorize regional READY.
+The session can therefore remain unready after a successful native bed ACK;
+that ACK does not certify the independent environment lane.
+
+Native owner links use the engine's null-hand contract consistently in anchor
+capture, group safety, child-state application and pickup admission: `NULL_ITEM`
+plus native `hand::isNull()` is absent even if `setNull()` retained payload words.
+Zero index/serial alone is not absence for a typed `TOWN`/`NEST`. Real owners still
+require full handle identity, native liveness, non-player ownership and the
+existing complete-source/census checks; this is not an ownership-check bypass.
+The integrated native lifecycle run observed both actual region unloads and
+new-epoch READY after returning, then refused reconnect READY when saved-item
+persistent-owner `NEST` coordinates differed. Those parent-state differences are
+not normalized away or repaired by changing a saved item's template.
+
+The independent global Item census closes two complete native raw-registry walks.
+A positive completed native destructor may certify aliases of a retired registered
+incarnation. Reuse of its allocation by the byte-pinned base constructor alone does
+not register a replacement and therefore does not revoke that proof. Every supported
+add/addExisting/addToList entry revokes it before forwarding, including rejected,
+nested, cross-registry and zero-index intermediate insertion paths. Constructor
+calls still participate in revision/active fencing and cannot restore revoked proof.
+Thread, world-generation, reset, hook-integrity and sticky-fault checks remain
+mandatory. Type, vtable, invalid-key or null-canonical observations alone never
+authorize omission. This covers the four pinned registration bodies, not arbitrary
+unobserved/inlined writes by other native code. The census grants no mutation
+authority and still requires empty native pending-message and kill queues.
+
+Harness/NET_DIAG with `KENSHICOOP_NATIVE_WORK_TRACE=1` retains at most 32768
+hook-return metadata events and prints at most 32 matching events at an existing
+bounded first identity failure. `HandleList::add` records the actual list,
+guardedly copied caller-owned output hand and native caller/image addresses;
+constructors, registrations and completed destructor returns remain distinct.
+Overflow, failed output capture and absent history provide no identity proof.
+Recording does not change lifetime certificates, forwarding or admission.
+
+`setNativeBootstrapWorldWork` installs the native paused-work and typed
+`ZoneManager::spawnChecksUpdateThreaded` boundaries before the first world.
+During bootstrap/reconciliation, an atomic hold stops new ordinary background
+population simulation; calls already inside the original population function
+must return before `nativeBootstrapWorldWorkCompleted` can certify the save cut.
+The existing world/generation, origin and deferred-queue fences remain mandatory.
+Native zone loading and deferred creation still run; the paused path processes
+native system messages and delayed spawning without injecting normal AI or a
+clock step. Clearing the hold restores ordinary population forwarding.
+This closes population creation racing the HOST bootstrap save while JOIN loads;
+it does not authorize importing arbitrary later NEST graphs, removing unknown
+objects or acknowledging an incomplete region.
+
+Harness/NET_DIAG with `KENSHICOOP_ENV_NEST_RESOLVE_TRACE=1` additionally observes
+at most 32 distinct typed native NEST roots per world/identity generation. Two
+bounded full original-platoon registry walks report actual `_homeTown` matches,
+active/unloaded representations and declared character counts; at most 16 matching
+rows are printed per root without truncating the counts. Stable observations,
+including zero matches, are not complete population graphs or proof of NPC absence:
+every row explicitly retains `graphComplete=0 authority=none`. These diagnostics
+do not authorize root creation, item deletion, interaction, READY or ACK.
+
+The same opt-in fresh-selection trace uses bounded Windows x64 unwinding at
+the pinned selector/producer call edge to observe the actual producer's
+entry/node registers. Unknown unwind metadata, a different caller, invalid
+entry fields or changed source registration make that observation unavailable.
+It records native target/mode, the `AreaSector*` list count/capacity and the
+64-bit native membership count without calling placement or the RNG again.
+These are candidate sectors, not persistent individual NEST placement markers.
+Only copied producer-source strings and opaque entry/node tokens accompany
+the matching synchronous factory call; borrowed pointers are not queued.
+The sampled AreasList global is not a retained receiver lease, and the local
+observation is neither a saved cross-peer identity nor mutation authority.
+
+The selector trace also records the source's raw `objectReferences[listName]`:
+ordered reference SIDs and all three `TripleInt` values, at most 64 entries per
+observed call. Missing lists, empty lists, truncation and faults are distinct.
+A second bounded read compares list presence, size and a diagnostic checksum;
+it excludes lazy pointer caches and does not resolve references, invoke getters,
+or make additional RNG calls. `stable=1` covers those raw fields only, not
+resolved template graphs, cross-peer source identity, a lifetime lease or mutation
+authority. Cross-peer comparison must inspect the copied rows, not trust the
+checksum as an identity certificate.
+
+Harness/NET_DIAG retains native NEST birth provenance separately from these
+diagnostic sampling budgets. Saved births require the existing opt-in saved-Y
+path's genuine owning category-38 load/instance scope, consumed native setup,
+and unchanged source input after normal factory return. Fresh births require the
+pinned producer/selector call edge, unchanged positive entry observation,
+`BIOME_GROUP`/`nests` selection of `TOWN`, and its matching synchronous native
+factory return. A null save-state pointer alone is insufficient. Source namespace,
+record keys and template SID are copied; source/entry pointers confer no lease.
+Fresh-origin capture continues after the 128-call source-log limit.
+
+The bounded ledger admits at most 65,536 current native identities. It binds the
+world/identity generation, complete five-word native hand, exact object and
+canonical recipe to an occurrence and monotonic process-local token. Native zero
+index/serial values remain valid. Identical observations are idempotent; conflicting
+valid births poison the binding until exact retirement or generation reset.
+Malformed/stale observations do not invalidate an existing binding. Native
+`TownList::destroy` retires the exact incarnation before forwarding destruction;
+an unavailable pinned retirement hook prevents admission. Connection-only resets
+do not discard the HOST's still-current native births.
+
+The original root-only NEST codec additionally requires the same retained token
+and complete copied birth evidence before and after native serialization. Unknown,
+retired or changed origins reject capture; existing worker, population, child,
+source and readback fences remain mandatory. The current smoke producer runs
+only in HOST snapshot capture; JOIN birth observation is not JOIN codec execution.
+These historical tokens and native save-record keys are not cross-peer logical
+identities, complete procedural graphs, root-import/deletion permissions or READY
+authority. This does not enable reconstruction of dependent furniture or NPCs.
+
+For certified NEST ancestry, a compact POD `NativeNestBinding` retains the exact
+birth token/occurrence, native identity generation, complete hand, object/recipe
+comparison tokens and kind. Nested procedural scopes copy it; delayed messages
+and matching factory work retain their enqueue-time copy. Every factory-work
+entry clears ambient parent evidence and restores only its own matched, still-
+current queued binding. Unknown or stale queues cannot adopt a newer root
+incarnation merely because its current native hand or parent address matches.
+The native identity generation is distinct from the procedural scope generation.
+
+The native Building factory captures this binding and its canonical input recipe
+before the original call. A separate child-origin ledger retains the result only
+when the exact returned Building/recipe/hand and native `_town` match that still-
+current root birth. This observes all Building templates without enrolling them
+in the legacy bed journal, generated-object IDs or reconciliation permissions.
+Native constructor, destructor and registration hooks invalidate the raw child
+address before their original call, outside the native lifetime gate. Conflicting
+valid births poison ancestry until invalidation/reset; stale or malformed evidence
+cannot poison an existing record. The ledger is capped at 65,536 entries.
+
+The bounded NEST child census consumes this historical ledger in both read/fence
+passes and checks the actual census root, full parent hand and native generation.
+Copied rows expose `parentOriginKnown`, token, occurrence, kind, generation and
+root-match status; reporting never dereferences retained pointers. Player-owned
+children are not admitted or returned as qualified procedural ancestry, including
+after ownership changes. Restoration outside a certified creation chain and
+unknown/re-registered children remain unproved. Inspecting a current parent alone
+cannot backfill missing historical evidence. Metadata lookup allocates nothing.
+
+Callback/Layout/door references retain their existing destruction restrictions
+but do not erase an otherwise proven read-only parent-source witness. These
+bindings grant no removal, interaction, unsupported-category, full-graph or READY
+authority. The child census continues to report `graphComplete=0`.
+
+This flag also emits bounded, read-only `NEST-LINEAGE` events through the
+existing delayed-message and factory-work provenance seams. A generation-local
+occurrence, opaque message/work token and copied full native parent hand join
+birth, first queue activation, matching consumption, nest entry/normal return,
+queued work and bed birth. Nested scopes and matched work inherit only this
+diagnostic key; provenance eligibility and queue operations are unchanged.
+Logging restores LastError/MXCSR, never reads a retired root and stops after
+512 rows per world generation (explicit truncation); activation batches cap at
+64 rows. These events do not establish complete dependency or unload coverage,
+source-owned import identity, mutation authority or READY.
+
+`scripts/run_test.ps1 -ArchiveNativeSave` optionally retains the last completed
+ordinary native HOST transfer after both owned games have exited cleanly,
+before the unchanged fixture rollback. It correlates the current save request,
+native save completion, settled folder and successful transfer ACK, then uses
+the existing transactional copy and SHA-256 inventory checks for both owned
+save trees. The actual output name must belong to the run's rollback scope;
+the receipt distinguishes it from the input fixture name (the ordinary
+scenario can save as `coopresume`). File payloads must match each other and the transferred file count
+and byte count; empty directories are recorded independently. Evidence goes
+to a new `OutDir/native-save-output/{host,join}` directory and a separate
+`native-save-archive.json` receipt. Existing evidence and save/fixture/rollback
+roots cannot be overwritten. This option does not change the scenario or
+gameplay verdict, promote an output into a fixture, replay native load state,
+or certify a full graph, cross-peer identity, READY or mutation authority.
+
+`KENSHICOOP_ENV_NEST_CHILD_TRACE=1` adds a separate passive Harness/NET_DIAG
+observation of each NEST's `TownBuildingsManager::buildingEntities` keys.
+It samples at most once per ten seconds and 32 times per identity generation,
+with bounds of 4096 roots and 4096 total keys. Two passes fence registry and
+map storage, entries, native handles, raw poses, parent links and entity-array
+shapes. Invalid entries remain visible and make that observation incomplete;
+overflow, truncation and read faults also prevent a complete observation.
+Capture-exclusive scratch pointers are cleared on every exit.
+`complete=1` certifies this bounded manager-map observation only: the map is
+not a complete persistent/live child census, and every result still carries
+`graphComplete=0 authority=none`. It neither changes READY nor mutates roots,
+buildings, native handles, UID values or manager membership.
+
+Failed native child roundtrips also report `lookupFailure`: a different returned
+building is distinguished from a null result. Null-result diagnostics pin the
+original resolver and global zone-list accessors before inspecting the zone
+slot, unloaded sentinel, container serial and local handle-list presence.
+`zoneContentRead=0` means the loaded/active fields were not read, not that the
+zone is known inactive. SDK zone-content inspection stays in `ZoneQuery.cpp`
+because its foliage declarations conflict with the general engine headers.
+`local_handle_rejected` does not reproduce historical handle-shift lookup or
+establish destruction, stale ownership, permission to delete, or graph closure.
+
+Harness scenario `native_nest_regions` is a separate, input-free actor-coverage
+diagnostic for `(22,32)`, `(34,33)`, returns to the original fixture and a real
+JOIN reconnect. It preserves the existing bed lifecycle scenario and its deadlines.
+Initial arming requires paired world readiness. Subsequent staging of the exact
+saved player roster requires current native gameplay, a completed paired-session
+load, matching world/load scope and a live native GameWorld; regional reconciliation
+is observed separately and is never promoted by the diagnostic. Target-furniture
+use is not issued. Actor witnesses include full native handles, original XYZ,
+actual XYZ and cells, complete native loaded-region membership and safety flags.
+The driver emits each actual dwell start and observed interruption as well as
+periodic samples; the oracle does not backdate a dwell from native counters.
+The dedicated oracle requires every actor over all seven phases, sustained
+12-second/13-sample dwells, a new completed reconnect load and the final 3D return.
+Its verdict certifies route coverage only, not root agreement, bed parity, AI,
+navigation, collision safety, `graphComplete`, READY or permission to mutate NEST.
+
+Bed catalogues and native pose-fixture descriptors preserve the actual direct
+`TOWN`/`NEST` parent rather than a nearest-town fallback. Native parent handles
+can have zero index and serial: their presence is not inferred from those two
+fields. Resolution requires the expected native type and an exact full-handle
+roundtrip through the native accessor. The adapter's all-zero sentinel and
+native `NULL_ITEM` remain absent; a parent descriptor also requires its SID.
+Missing-bed admission still requires a unique resolved parent and the current
+complete region snapshot before any removal or creation. A freshly generated
+HOST NEST absent on JOIN therefore remains an unresolved dependency, not an
+orphan-bed creation or permission to send READY/ACK.
+
+`NativeEnvironmentRootState.h` additionally exposes a Harness/NET_DIAG-only
+native **root-only source capture**, not a live JOIN importer. It serializes a
+genuine owned collection/root-state graph through the original engine writer,
+limits the complete file blob to 64 KiB, independently reads the full native
+container and compares every saved record and instance, then repeats the native
+serialization under unchanged world, identity, registry and source fences.
+All three actual population-reference sets and the complete canonical original
+home-platoon census must be empty. Native integer/float population declarations
+can be positive planned budgets: they are preserved, never fabricated as zero.
+Unsaved state-zero metadata, NPC ownership, native batchers, building/resident
+dependencies and unresolved native work reject capture. Bootstrap alias capture
+also vetoes this unrelated serialization, including a loaded-alias arm left
+pending after a failed seal. The same opt-in trace attempts at most 32 distinct
+genuine roots per world/identity generation, including roots without item rows.
+Successful source capture grants no object creation, graph completeness, region
+READY or ACK; full ENV item closure and a proven native consumer remain separate.
+
+The population ABI gate also recognizes the accepted saved-Y adapter's own
+`Nest::setup` entry detour. Admission requires the original pinned body before
+installation, the exact owned E9/MinHook relay destination, an unchanged
+remaining body and executable-image memory. The full patched-body fingerprint
+and relay are rechecked at capture time; foreign or modified hooks still reject.
+This compatibility exception grants no import, retirement or READY authority.
+
+Native empty-root capture now requires the non-reentrant post-original
+`NativeEmptyNestReadFrame`. For the pinned 1.0.65 image it validates the actual
+`GameWorld::_AINonRenderThread` (`RenderTimeBackthread`, not `BirdManager`),
+the native dispatch/start/stop/force-loop bodies and the SDK Boost mutex layout.
+It retains the worker's completion mutex across both native producers, codec
+readback and owned-source destruction. Admission and the final running-state
+check only try locks; a busy worker or pending start rejects capture rather
+than waiting or resuming simulation. This is a narrow read/native-save fence,
+not exclusion of every engine writer or permission to import or retire roots.
+The native HOST/JOIN lifecycle regression passed with 60/60 current beds,
+unload/return/reconnect and same-bed use; 16 empty-root captures succeeded,
+while three native-batcher dependencies remained rejected. Full dynamic-root
+and child-graph reconciliation is not established by these results.
+
+The native file reader reconstructs container-local numeric record IDs; these
+are not cross-container identities. Codec comparison instead requires the full
+exact-SID bijection and both containers' actual SID/numeric indexes and owners.
+The independent producer-to-producer fence still requires identical numeric IDs.
+Record `currentID`, gameplay maps, native handle fields, complete instance
+topology and instance provenance remain checked; the numeric-ID distinction
+does not authorize dropping any of them. Field-specific rejection reasons
+identify the first failed native readback invariant.
+Version-15 native files omit the instance `created`/`modified` provenance words.
+The fresh native reader invoked with explicit `modIndex=0` must reconstruct both
+as zero; codec comparison verifies that precise transformation. The independent
+producer fence still compares both original words exactly. Record allocator
+cursors are not covered by either transformation and must still agree.
+
+After full-file comparison, capture also exercises the original
+`GameSaveState::createFromSerialisedInstanceData` on the loaded collection's
+actual instance, using a fresh native stack envelope. The pinned reader does
+not clear reused state or set `firstTime`; its native constructor and reader
+bodies are checked before use. Validation requires the exact canonical world
+recipe, private source/instance/state pointers, copied instance key and pose
+bits, including the native zero quaternion. A second full source comparison
+rejects mutation by readback; the envelope dies before its owning container.
+This is envelope reconstruction only: no factory, live `Nest::loadState`,
+runtime-handle rewriting, root publication or READY permission is granted.
+
+The native root-source codec roundtrip has been exercised on live empty NEST
+roots with the independent producer fence intact. Roots with a `NestBatcher` or
+other unsupported dependencies remain rejected. This experimental source capture
+stays opt-in and grants neither graph-creation nor READY authority; it is not a
+live root importer. A diagnostic-off room/pickup comparison does not prove one.
+
+Native empty owner links follow `hand::isNull`: `NULL_ITEM` is absent even when
+its payload retains old words. The adapter's separate all-zero sentinel remains
+empty; other typed handles, including zero-index owners, are not discarded.
+The same rule applies to standalone anchors and retained native group owners.
+
+Harness with NET_DIAG also recognizes a saved native `ITEM` leaf that restores
+a live `WEAPON` subtype, using the exact qualified source, live full handle and
+actual object type. Snapshot validation, serializer aliases and readback
+witnesses share that gated type policy. These loaded objects remain read-only:
+recognition does not authorize replacement or removal. Release keeps the prior
+loaded-ITEM-only policy; ARMOUR and CONTAINER are not activated by this change.
+
+Room rotation comparisons project copied quaternions without changing native
+state. The physical-room oracle decodes the complete typed record and compares
+only its finite, near-unit WXYZ rotation using a sign-invariant normalized chord
+bound of `4u/(1-u) + 32*epsilon64`, where `u=2^-24`. All other bytes and complete
+one-to-one item/group multiplicities remain exact. Same-peer closure, including
+untouched members in group mutation and pickup checks, still compares raw
+rotation bytes exactly. Side-free binding/path diagnostics are not visit proof;
+movement, roster, actor, READY and terminal records require the correct peer.
+Historical native run101 on the constructor-ledger repair completed sixteen
+paired physical-room observations across the original fifteen-second span
+after one normal approach per peer. Each observed room contained 30 physical
+items and 30 roots, with no unknown rows; these are observed counts, not a
+fixed expected fixture. Both full-capacity global captures completed with
+zero unresolved identities. This is evidence for that DLL/run, not final-DLL
+pickup or reconnect/lifecycle acceptance.
+Historical core103 control114, with INV/WORLD/CELL/ENV enabled and optional queue
+diagnostic hooks disabled, completed both normal approaches and twelve paired
+physical-room comparisons. HOST then encountered a readable raw alias whose
+canonical native lookup failed while 92 native destructions were pending.
+The exact hand had previously been witnessed in an NPC inventory. Null lookup,
+old inventory provenance and a pending-kill count do not certify destruction;
+the census correctly remained incomplete. No unresolved object was deleted,
+ignored or credited as a complete physical observation.
+Historical core103 run104 passed 21 paired native pickup comparisons only in the
+isolated INV/WORLD/CELL-disabled profile. It is not ordinary-session acceptance.
+Full-profile pickup115, also without optional queue diagnostic hooks, stopped
+before interaction when HOST's ordinary native path failed4/detail4. Thus the
+path failure is not established as a queue-diagnostic-hook effect.
+A separate pinned native solver observation correlated status3/reason3
+(search-state storage exhaustion) with native completed-message consumption;
+it did not identify the originating production cause. The external debugger's
+handled-detach correction was separately proven by a real 64-operation worker
+and native game completion after detach; this is diagnostic correctness, not
+a gameplay fix. No forced queue consumption, weaker census, extended deadline
+or unverified navigation change is an accepted substitute.
+Full-profile physical-room parity and ordinary pickup on the final DLL remain
+open, as do reconnect/lifecycle checks. No release or user archive is certified
+by the partial comparisons or isolated-profile result.
+
+The approved native visit route now has two ordinary stages: a pinned outside
+door waypoint, a native arrival witness, then the existing table waypoint.
+`ENVVISIT ORDER` carries stage `ENTRY`/`ROOM`, attempts1/2, original timing,
+world/load/generation, local actor and exact door identity. Exactly one
+`ENVVISIT ENTRY` must occur between the orders, with `nativeLocationReached=1`
+from the actual native AI query and diagnostic `nativeControllerReached=0|1`.
+Current feet must independently satisfy horizontal distance squared strictly
+below 144 and absolute height difference below 20 from the submitted outside
+point. These are the supported native GOAP location bounds, not the controller's
+separate transient `GOAL_REACHED` condition. Read-only native run121 captured
+`AITaskSytem::chooseGoal` halting the exact local actor while its controller was
+still `FOLLOWING_PATH`, before resetting the original destination; the original
+Euclidean-three-units/controller-only approach gate was not the native move
+completion contract. Run121 remained a failed visit with no physical samples.
+READY and the wrapper terminal require both submissions; neither stage resets
+the original 40-second approach bound. Correcting route evidence alone does not
+certify physical parity or pickup.
+
+The table fixture is resolved from the complete closed native BUILDING registry,
+its original SID/pose and actual persistent room parent, rather than a five-word
+hand copied from another save. Both native movement submissions and every
+physical sample must retain that exact observed incarnation; both peers must
+also agree on it. Harness-only `ARM_ENVIRONMENT_VISIT` on the existing ordinary
+bootstrap command mailbox can arm this same observer before native gameplay
+and networking start. It does not reset the native admission clock or enable
+autoload/autoconnect. Physical parity alone does not cover a changed NPC owner:
+that regression additionally requires a real pre/post-native-detach identity
+change for an owner present in the actual observed room.
+
+Native run124 on build122 passed 16 complete paired physical room samples over
+15 seconds, but the subsequent full-profile pickup run125 stopped before its
+observer admission: a peer-replicated inventory drop became an unclassified
+display object and revoked regional readiness. `dropItem_hook` must collect and
+commit its exact pre-inventory/post-ground provenance even while `g_invVetoSuspend`
+suppresses packet echoes. The existing full owner/item hand round trips,
+membership, generation and post-drop ground checks remain mandatory; the
+outbound edge capture policy is unchanged. A packet or matching SID alone does
+not classify an object, and full-room parity alone does not certify pickup.
+
+The full-room observer's initial admission also requires an empty native
+`sysMessageList` and all three `killListPhase0/1/2` queues. Native run128 entered
+JOIN's first census with aggregate pending-kill occupancy343 and868 failed
+identity checks across both passes, not868 proven distinct dead objects.
+That failed run is not parity proof. This guard waits for the selected native
+work queues to be observed empty before the existing40-second approach deadline.
+It never drains work,
+certifies a missing lifetime record, skips an unknown object, or discards a
+failed sample after observation starts. Every one of the sixteen full physical
+samples must still close independently with zero pending work and unresolved
+identities.
+
+Private same-machine visit runs receive a fresh runner-owned
+`KENSHICOOP_ENV_VISIT_PAIR_NONCE`. Separate HOST/JOIN manual-reset events are
+scoped to that nonce, authoritative world and load. Each signal follows that
+process's current native room/admission checks, is withdrawn on candidate loss,
+and expires on every terminal. The events coordinate observation timing only:
+they never grant runtime READY, a native census certificate or a peer-room ACK,
+and never rebase either clock or reset the original deadline. Native run130
+produced16 complete physical observations on each peer with zero unknowns, but
+its observation windows started about7.3 seconds apart; the paired gate correctly
+failed. No wider timing tolerance or parity success is inferred from that run.
+
+`environment_items_squin_full_room_visit` is a separate opt-in native journey:
+Hub20,32 to the user-observed Squin18,35 destination, a real loaded merchant
+room's door, then its native furnishing waypoint. Every local destination must
+naturally finish before paired observation begins; indoor membership alone is
+insufficient. The observer-only `environment_items_squin_full_room` requires
+both claimed owners in that exact room, a positive newly streamed template root,
+current runtime scope/epoch and the unchanged complete16-pair physical oracle.
+A save that already contains the Squin region cannot substitute for late
+generation. The original Hub fixture and its admission guards are unchanged.
+
+The native visit now submits the actual direct player task through the SDK
+`Character::addOrder(..., MOVE_CUS_ORDERED, ...)`, not
+`Character::setDestination`'s free-will task. Submission requires the current
+locally owned native/canonical actor and exact destination-room identity;
+the observer requires both `nativePlayerOrder=1` and `exactQueuedOrder=1`.
+This queue witness does not certify movement, arrival, room membership or pickup.
+The existing arrival checks, complete roster/physical comparison, deadline,
+clock policy and no-global-input restriction remain unchanged.
+
+On2026-10-26 the reported JOIN log contained10,633 rejected pose-fixture
+creations for11 full wire identities: SID`16851-gamedata.base`, requested owner
+`200-gamedata.base`, native owner`nofac`, floor0, outsideFurniture=false and no
+town/room parent. `materializePoseFixture` now restores the already-resolved
+requested faction only on the same fresh, live full-native-hand object, with
+no door, attached doors or own interior. Complete native descriptor reread and
+strict rejection/owned cleanup remain mandatory; no retries, readiness bypass
+or replication-rate changes were added. The bounded Harness owner logger is
+also safe when the parent is null.
+
+The opt-in `pose_fixture_outdoor_owner` native regression passed on both peers
+with the current core/UI build (`reported-room-pose_fixture_outdoor_owner-20261026T1840589662147Z`).
+It selected a real loaded SID16851 template, created an absent parentless
+floor0/outside=false object for native faction200, then proved actual descriptor,
+unique physical root, later reuse of the same full hand/object and unchanged
+nearby fixture snapshots (36 HOST,26 JOIN). Engine integrity and owned-process
+cleanup passed; the original save was unchanged. This fixture proves nearby-Hub
+creation/reuse, not Squin room acceptance. A subsequent native Hub-to-Squin
+journey (`reported-room-environment_items_squin_full_room_visit-20261026T1848260439064Z`)
+also exercised the actual outdoor-camp owner correction:12 fresh objects changed
+from native`nofac` to the requested faction, each passed strict descriptor reread
+and minted once, with no rejected or repeated creations.
+Neither result alone proves that the reported3FPS in Squin has been eliminated.
+
+The environment performance fix resolves child ownership once per complete
+capture, rather than scanning every native child again for each source group.
+Point lookups still validate their selected full native hand; registry retirement
+remains at capture, registration and saved-alias boundaries. Group preflight
+requires the same update's complete, current census: exact matches select one
+full-hand/source/child witness instead of serializing that group and enumerating
+the whole world again. Live physical, template, all three unique-anchor,
+generation and revision checks remain mandatory. Changed groups retain strict
+native-save preflight and fresh post-mutation observation; no prior-update
+census, reduced scan frequency or READY bypass is used.
+
+The bounded comparison against
+`reported-room-environment_items_squin_full_room_visit-20261026T2132057169720Z`
+uses each peer's first Squin18,35 acknowledgement and the next eight seconds of
+actual Ogre rolling frame statistics. Both runtime catalogues acknowledged299
+objects with digest`eca90e5d`; the fixed internal100ms ENV ceiling passed.
+
+| Measured JOIN streaming-phase metric | Before | Candidate |
+| --- | ---: | ---: |
+| Maximum ENV update, ms |155.1663|93.0757|
+| Minimum rolling-average FPS |28.97|59.99|
+| Median rolling-average FPS |50.235|104.775|
+| Inclusive ENV work, ms per wall second |435.2578|245.3408|
+
+These are eight logged windows per JOIN run, not independent frames or a
+controlled identical-seed benchmark. The candidate had no rejected/faulted
+fixture creations. The unchanged physical Squin journey still failed its
+240-second deadline before room observation (zero physical pairs); streaming
+catalogue agreement and this performance guard do not certify room interaction,
+pickup, unload/reload or elimination of the original user's3FPS reproduction.
+
+The same candidate passed the fresh
+`reported-room-environment_items_full_room_visit-20261026T2138289667688Z`
+regression:16 paired independent complete physical-room comparisons in Hub,
+native health/integrity and owned-process cleanup passed, and the original save
+was unchanged. This does not certify Squin interaction, pickup or lifecycle.
+
+The first private92 native journey on2026-10-25 failed: the engine accepted one
+normal destination order per local actor, but neither actor left Hub before the
+240-second scenario deadline. Complete engine archives reported no double
+destruction or dangling zone entries; the original user save remained unchanged.
+There were zero Squin physical samples, so late-streamed parity, cross-peer
+factory-placement stability and Squin pickup/reload acceptance remain unproven.
+Successful packet/state tests are not a substitute for that gameplay result.
+
+The final private92 core/UI rebuild passed the original native Hub visit on
+2026-10-25 (`reported-room-environment_items_full_room_visit-20261025T2159070482767Z`):
+both actors entered normally, and16 paired complete observations agreed on the
+room's full30 physical items and30 procedural roots with zero unknowns. Engine
+integrity and owned-process cleanup passed; the user save was unchanged. During
+the fully contained14 one-second observation windows, median Ogre rolling
+average FPS was158.50 HOST and153.19 JOIN; these are not independent frame counts
+or a controlled before/after benchmark. Inclusive ENV work was35.87 and212.05
+milliseconds per second respectively. This is saved-Hub regression evidence,
+not evidence of successful Squin generation, pickup or region reload.
+The final v100 packet runner passed605/605 checks; native frame/state/NPC
+assertions, HARNESS placement assertions, real GNS core consumers and both
+full-room/seven-sync semantic regression families passed. The earlier aggregate
+verification run failed on unmigrated pickup fixtures; the corrected family was
+rerun independently and passed, rather than rewriting that failed receipt.
+
+Pickup evidence includes a complete native inventory checkpoint for every
+current claimed actor, not only a sum for the selected recipe. Scoped `INVROW`
+records carry each physical hand, ordinal, parent index, item identity, quantity,
+quality/level, equipment slot/section and lock/metadata state. The `INVENTORY`
+closure explicitly supplies `inventoryCount`, `inventoryComplete` and
+`inventoryConserved`; zero rows require a positively captured empty inventory.
+Metadata apostrophes, percent signs, control and non-ASCII bytes use lossless
+percent encoding in both world-item and inventory rows.
+The native comparator and independent oracle conserve every identity/container
+subtree, allowing native stack packing/reordering while permitting only the
+selected pickup delta for its recipient. Deeper-than-supported parent trees,
+duplicate hands, partial checkpoints and failed non-lifecycle post-baseline
+observations fail closed. Native run127's old gate checked selected-recipe
+totals and skipped incomplete samples; its actual pickup and one-time native
+recipient proof are not sustained full-inventory acceptance of this contract.
+
+Same-machine paired acceptance records the actual `GetTickCount()` at entry to
+each physical-room/pickup sample and immediately before a native pickup call as
+`tick`, alongside unchanged `startTick` and local elapsed `t`. The consumer
+requires all three, checks the original elapsed timeline (including uint32
+rollover), and compares peers and pickup ordering using the absolute tick.
+The existing 1500-ms skew, 1000-ms collection window, local cadence, six-second
+pickup interval and original scenario deadlines are unchanged. Windows ticks
+are not a clock-synchronization mechanism between different computers.
+Native run133 exposed the former oracle defect: READY ticks differed by 16 ms
+while local elapsed values differed by 5891 ms; its sixteen item/group
+comparisons agreed, but its existing FAIL receipt is not rewritten as PASS.
+The new diagnostic schema requires a new compiled run.
+
+Every complete pickup observation must conserve the world as well as full actor
+inventories, including observations with no eligible peer-time match. An
+unchanged old-epoch source may precede replication; a consumed source must obey
+the existing exact native group/standalone transition. Unrelated world objects
+cannot change merely because that observation is unpaired. Lifecycle-only
+pending rebind observations require the explicit native rebind/stabilization
+witness for that transition and never count as complete AFTER samples.
+
+Ordinary JOIN-owned group pickup additionally distinguishes an authenticated
+source-only HOST catalogue transition from a failed native capture. The
+Harness-only `observePickupHandoff` adapter is read-only; it cannot grant READY,
+acknowledge a snapshot or authorize another pickup. A pending checkpoint retains
+the real last-applied epoch/digest and uses `pending=1 authority=none`,
+`handoffBasis=host_catalogue`, actual `targetEpoch/targetDigest` and native
+`identityGeneration`. Every native row has baseline evidence identity with
+`bound=0`; each occupied row separately reports `interaction=-1`. Complete
+native world/protected-set/all-actor inventory closures remain mandatory.
+The independent consumer conserves all unrelated objects and nonrecipient
+inventories, allowing only the selected source removal and selected recipient
+gain while this operation is in flight. Pending checkpoints are not CURRENT or
+AFTER acceptance: closure and all eight conserved AFTER pairs must match the
+exact advertised target on both HOST and JOIN before the unchanged deadlines.
+Sample generation is pinned to the actual native visit ROSTER and RAW-BEGIN.
+An empty selected group may expose a different native respawn deadline while
+its exact authoritative retirement operation is still retained. Normally the
+old child remains in the native queue; after native disposal, a pending observer
+instead requires an already-loaded zero-instance capsule, fresh native serialized
+empty membership, exact source/pose/clock/parent owners, mutation safety and an
+unchanged queue state. This bridges adapter-publication latency without declaring
+completion, changing recovery, granting READY/ACK or counting an AFTER pair.
+The real pickup regression exercised this nonqueued branch and passed 33 paired
+full scoped world/all-claimed-actor inventory comparisons. A separate intermittent
+raw-alias admission failure remains unresolved; this result does not certify it.
+Such a row requires
+positive retained-operation evidence and explicit `emptyTransition=1`,
+`emptyExpectedNative`, `targetNative`, `targetRespawn` and
+`nativeOperationPending=1`. The producer derives the exact intermediate object
+from the authenticated target, changing only its observed deadline; the
+consumer independently projects the FNV fingerprint across only that
+quantized float and the zero loaded-source suffix. The projected signature and
+deadline must match the real paired target. Raw state stays unchanged and
+unbound; arbitrary hash differences, unknown operations and incomplete
+captures still fail. No replica inventory grant or actor checkpoint is
+inferred: group pickups do not publish the loaded-source relocation grant.
+For unrelated saved props, the pending capture keeps actual raw JOIN source
+UIDs and native hashes. A separate baseline-alias evidence copy is permitted
+only for the same exact local source, full physical handle, generation, record
+token, native-ground membership and unchanged native semantics, with a current
+readback revision no older than the baseline. The consumer validates
+`baselineNative/baselineLoadedSource/baselineLoadedInstance/baselineLoadedZone`
+against the admitted baseline and compares copies without rewriting the raw
+pending rows. This evidence never restores a runtime alias, binding or READY.
+
+Only the Harness scenario's full capture opts into bounded per-invocation
+failure diagnostics. `CAPTURE-ATTEMPT-FAIL` reports the actual reject reason
+despite ordinary deduplication; `GROUP-MEMBER-FIRST-FAIL` and its guarded fact
+rows identify the first serializer-witness predicate using the same
+`captureTag`. These observations do not admit a failed capture, refresh its
+certificate or change native serialization, retirement, READY or ACK.
+Publishing a complete native observation may update this region's group/loaded
+cache, revoking its readiness, acknowledged groups and canonical bindings. That
+metadata-only publication or failed-capture revocation does not advance the native
+mutation revision or rebase the shared census used by sibling regions.
+`environmentOriginRevision` includes the native work/birth/exclusion journal,
+loaded-item source revision and independent 64-bit group-source publication
+revision, including empty groups, retirement, invalidation and overflow transitions.
+The group scalar is read atomically without taking the saved-ground lock.
+Unavailable/exhausted source revisions cannot certify READY. Factory work publishes
+paired entry/exit revisions, with group enrollment completed before its active
+scope unwinds; no new provenance is inferred from these fences.
+Coordinator READY/ACK/send/pickup admission also consults the current engine
+regional certificate, rather than only its cached coordinator flag. Fresh complete
+capture/reconciliation remains independent of existing READY, avoiding a circular
+admission requirement. None of these metadata rules permits deleting unknown,
+saved or player-built objects, reissuing an old certificate, or admitting partial
+native readback.
+
+The separate `environment_group_native_contract` scenario exercises original
+native group children through replacement, removal and restoration, checking
+the complete live set and protected objects repeatedly. Retirement uses the
+normal native kill queue; borrowed save envelopes survive until positive
+retirement and full readback. Empty reconciliation preserves the live native
+respawn deadline instead of reloading a pre-retirement zero deadline. A completed
+empty retry cannot acknowledge a newly respawned child. Running this SDK probe
+alone does not establish HOST/JOIN parity, network pickup or reconnect acceptance.
+The current unchanged private91 SDK contract run also remains RED: JOIN's
+normal native retirement was still pending at the six-second operation deadline;
+HOST completed replacement/removal but then lost the failed peer. The terminal
+`positive_native_pending_deadline` labels an elapsed pending-operation timeout,
+not proof of an invalid respawn clock. No forced queue drain or relaxed deadline
+is an accepted substitute for completing the native operation.
+
+`environment_group_native_pickup` is a separate native capability probe, not
+multiplayer pickup acceptance. It first requests the real
+`Character::addOrder(PICKUP)`, then tries native `Inventory::tryAddItem` on a
+different original child whose recipe is absent from all captured actor
+inventories. Each phase preserves the complete ground/source/claimed-actor
+inventory census and requires eight independent post samples. The second phase
+also re-resolves the surviving physical Item and checks its current source-group
+reference at every sample. Native return values or partial post-call observations
+cannot pass; unreadable state, exceptions, missing candidates, retained source
+references, respawn or conservation drift fail within the unchanged deadline.
+Paired native runs have passed the real `PICKUP` phase with eight post samples
+on each side. The raw `tryAddItem` phase still fails source readback and
+original-source-reference checks despite returning success; that return value
+must not authorize a network commit. These SDK capability results alone do not
+prove network-authoritative pickup. Paired environment acceptance requires
+complete native BEFORE/AFTER witnesses and a protected saved unknown sentinel.
+The former happy-path probe deliberately submitted an incomplete capture and
+revoked real regional readiness after its baseline; it is no longer injected
+into ordinary pickup measurement. Actual capture failures and unclassified
+readiness loss still fail rather than being hidden by later successful samples;
+only a fully inspected source-only handoff can be classified as pending.
+
+Before `environment_items` admission, fixture preparation may move one exact
+preexisting local-owned saved WEAPON/ARMOUR from inventory using the public
+`Inventory::dropItem(Item*)` once. No item or saved identity is fabricated.
+Complete inventory conservation, stable physical ground state and absence of
+ENV binding/interaction authority must be proved. A precise preobserved raw
+`INVENTORY_ITEM_STATE` witness remains distinct from `GameSaveState` identity;
+missing or changed evidence fails closed. Preparation is not a pickup proof
+and does not extend the scenario deadlines or remove its unknown-sentinel gate.
+
+ENV authority installs the native ordinary-drop origin observer independently of
+legacy world-item networking; a missing observer prevents ENV hooks from being
+enabled. Positive inventory-to-ground origin proof still uses the actual native
+drop and exact full handles. With `worldSync` disabled, this observer does not
+publish legacy drop/pickup edges or accumulate an unused legacy edge queue.
+The paired native run exercised this ENV-only mode and recovered complete scope
+readiness after both saved-kit drops. A newly keyed or reloaded saved drop is not
+automatically covered by the old full-hand exclusion: unload/return and reconnect
+still require fresh native proof of preserved unknown provenance and inventory
+conservation. The lifecycle fixture retains the entire prior protected set and
+permits a semantic rebind only after a positively observed native transition,
+unique full-state matching and fresh complete authority; it does not synthesize
+an exclusion, reset the conservation baseline or waive the eight post samples.
+
+Environment control packets (`BEGIN`, `END`, `ACK`, `REQUEST`, `RETIRE`,
+`SCOPE_COMMIT`) carry an all-zero object tail; only `ROW` may contain an object.
+The actual framing-validator regression checks every object byte for all six
+controls, in addition to the existing direction, length and row validation.
 
 - `u8 packetType(const void* data, unsigned int len)` — First byte/type tag,
   or zero for null/empty input.
@@ -882,14 +1905,25 @@ queues owned packet data, never engine memory; the safe main-thread tick drains
 it. Variable-length messages own copied payload vectors rather than borrowing
 network buffers.
 
-- `InboundEntity { u32 ownerId; u32 sendMs; EntityState e; }` — Owner-tagged
-  entity with the sender's capture timestamp for interpolation.
+- `InboundEntity { u32 ownerId; u32 sendMs; EntityState e; SourceCapture source; }`
+  — Owner-tagged real entity with mapped capture time and authenticated source
+  chronology. `InboundNpcCensus` and `InboundSpawnInfo` retain the same provenance.
 - `void pushConnect(u32 id)` / `void pushLeave(u32 id)` — Network-thread presence edges.
-- `void pushEntity(u32 ownerId, u32 sendMs, const EntityState& e)` — Queue a
-  received entity and latch peer readiness.
+- `void pushEntity(u32 ownerId, u32 sendMs, const EntityState& e,
+  const SourceCapture& source)` — Queue an entity and latch peer readiness.
+  Entity, census and spawn-info pushes require valid matching-owner provenance;
+  immediate and delayed delivery preserve it without changing wire packets.
+  `SourceCapture` uses world/owner/origin incarnation plus the shared source
+  capture sequence, not a per-hop lane sequence. Epoch zero is valid; an epoch
+  bump within the same incarnation does not restart this sequence.
 - `void drainConnects(std::deque<u32>& out)` / `void drainLeaves(std::deque<u32>& out)`
   / `void drainEntities(std::deque<InboundEntity>& out)` — Main-thread swaps;
   output deques must be empty on entry.
+- `void actorSourceSnapshot(SourceCapture out[MAX_PLAYERS])` — Read the current
+  authenticated actor-source domains under the enqueue lock. A consumer checks
+  this after draining; a drained or cached row cannot restore a retired source.
+  `flushOwnerWorld(owner)` retires that owner's domain and queued world data
+  atomically. `flushWorldState()` retires every actor domain.
 - `bool sawRemoteEntity()` — Whether a peer entity has arrived in the current world.
 - `u32 sessionGeneration()` — Generation for rejecting stale captured references.
 - `void flushWorldState()` — Clear registered world-state queues, reset peer
@@ -901,6 +1935,14 @@ snapshots and transfer verdicts drain together under one lock; save
 BEGIN/FILE/DONE also drain together so a completion cannot overtake its payload.
 Latest-state mailboxes have bounded drop-oldest storage; do not apply that policy
 to reliable transaction events.
+
+Entity interpolation, NPC census corrections and spawn placement share source
+chronology, not mapped arrival time. After a successful native placement,
+`EntityInterp::commitPosition(source)` retains an inclusive sequence floor and
+invalidates older pose history without synthesizing an entity/task snapshot.
+Only a newer real entity sample resumes interpolation. Ordinary `clear()` keeps
+the floor; `retireSource()` is the explicit source/world retirement operation.
+Failed native walk/park/mint operations must not advance the placement floor.
 
 ## 13. `CoopLog`
 

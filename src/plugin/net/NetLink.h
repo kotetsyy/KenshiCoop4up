@@ -71,6 +71,7 @@ public:
     void queueInvXferAck(const InvXferAckPacket& pkt,
                         const std::vector<InvItemEntry>& contents,
                         const InvSnapshotHeader& snapshot, const InvItemEntry* items);
+    void queueInvXferAck(const InvXferAckPacket& pkt);
     void queueMedical(const MedicalPacket& pkt);
     void queueTreatment(const TreatmentPacket& pkt);
     void queueCombatHit(const CombatHitPacket& pkt);
@@ -130,7 +131,9 @@ private:
     void setMembers(u32);
     void setHandshakeCounts(u32,u32);
     void clearDebugStats();
-    void failQueue();
+    void traceNativeDrop(const char* path,u32 connection,int reason,const char* detail=0,unsigned lane=3,unsigned type=0,unsigned bytes=0,bool terminal=false);
+    void tracePendingComposition(unsigned serial);
+    void failQueue(const char* path,u32 connection=0,unsigned lane=3,unsigned type=0,unsigned bytes=0);
     bool loadProvider();
     bool startProvider();
     void closeProvider();
@@ -143,7 +146,7 @@ private:
     void drainPending();
     void disconnectNative(u32,int,const char*);
     void clearWorldPublication();
-    void deliverEntity(u32,u32,u64,const EntityState&);
+    void deliverEntity(u32,u32,const EntityState&,const SourceCapture&);
     void flushDelayed();
     static bool shouldRelayType(u8, const void*, unsigned int);
     struct Peer {
@@ -161,6 +164,8 @@ private:
     bool currentReady(const WorldReadyPacket& p) const { return !isHost_ && localReady_ && p.loadId && p.loadId==latestLoadId_ && p.worldToken==latestLoadWorld_ && p.worldToken==worldToken_; }
     bool currentProcedural(const ProceduralPacket& p,const Peer* peer=0) const;
     bool currentEnvironment(const EnvironmentItemPacket& p,const Peer* peer=0) const;
+    // Payload must first pass nativeEnvironmentInventoryControl validation.
+    bool currentEnvironmentInventory(const void*,unsigned,u32,const Peer*) const;
     struct Publication { std::vector<u8> bytes; u32 epoch,stampMs; u64 sequence; };
     struct Pending { std::vector<u8> bytes; u32 epoch; bool world; };
     struct StateKey {
@@ -204,10 +209,12 @@ private:
     volatile LONG running_,stopFlag_,myId_,sendEpoch_;
     char localName_[64],peerName_[MAX_PLAYERS][64];
     unsigned simDelayMs_,simJitterMs_,simLossPct_;
-    struct Delayed { DWORD releaseTick; u32 ownerId,sendMs,epoch,inboundGeneration; u64 sequence,incarnation; EntityState e; };
+    struct Delayed { DWORD releaseTick; u32 ownerId,sendMs,epoch,inboundGeneration; SourceCapture source; EntityState e; };
     std::deque<Delayed> delayed_;
     u32 receivedBytes_,receivedPackets_,sentBytes_,sentPackets_;
     DWORD lastStatsTick_;
+    unsigned dropTraceCount_;
+    bool terminalDropTraced_;
     NetLink(const NetLink&);
     NetLink& operator=(const NetLink&);
 };

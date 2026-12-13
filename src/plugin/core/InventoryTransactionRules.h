@@ -7,16 +7,74 @@
 namespace coop { namespace inventory_transaction {
 enum Result { VALID, STALE, QUANTITY, PRICE, FUNDS, OPERATION };
 enum ReplayAdmission { FIRST, RETRY, CONFLICT };
+// An AFTER can arrive before its typed controls/grant are drained. Its hold
+// follows the image through pending -> dirty receive -> native checkpoint, not
+// merely the replica journal (which does not exist at first inventory ingest).
+// classified is the actual typed-control drain serial, never a tick or timeout.
+// Pending controls must remain pending until complete scope evidence says stale.
+struct EnvironmentCheckpointPrecedence {
+    unsigned __int64 controlRevision;
+    bool pending;
+    EnvironmentCheckpointPrecedence():controlRevision(0),pending(false) {}
+    void stage(unsigned __int64 revision) { controlRevision=revision;pending=true; }
+    void finish() { pending=false; }
+    bool ordinaryAllowed(unsigned __int64 classified,bool current,bool authorityPending,bool nativeObligation) {
+        if (pending && classified!=controlRevision && !current && !authorityPending && !nativeObligation) pending=false;
+        return !pending;
+    }
+};
+// Receive revisions are admitted only after this selection. In particular a
+// newer ordinary row in the same drain cannot poison the required AFTER fence.
+inline bool pendingInventorySupersedes(unsigned int incoming,bool incomingEnvironment,
+                                      unsigned int retained,bool retainedEnvironment) {
+    if (incomingEnvironment!=retainedEnvironment) return incomingEnvironment;
+    return !retained || incoming==retained ||
+        (incoming && incoming-retained<0x80000000u);
+}
+// Ordinary transfers use zero world/load; original-world operations reuse the
+// existing HOST world + LOAD_GO namespace, not a process-local counter alone.
+typedef std::pair<unsigned int,unsigned int> LoadTransferId;
+typedef std::pair<unsigned __int64,LoadTransferId> WorldTransferId;
+typedef std::pair<unsigned int,WorldTransferId> OperationId;
+inline OperationId operationId(unsigned int owner,unsigned int xfer,
+                               unsigned __int64 world,unsigned int load) {
+    return OperationId(owner,WorldTransferId(world,LoadTransferId(load,xfer)));
+}
+template<class Packet>
+inline OperationId operationId(const Packet& request) {
+    return operationId(request.ownerId,request.xferId,request.worldToken,request.worldLoadId);
+}
+template<class Request,class Ack>
+inline bool worldPickupAckMatches(const Request& request,const Ack& ack) {
+    return request.operation==ack.operation && request.ownerId==ack.xferOwnerId &&
+        request.xferId==ack.xferId && request.worldToken==ack.worldToken &&
+        request.worldLoadId==ack.worldLoadId && request.quantity==ack.requested;
+}
 template<class Packet>
 inline ReplayAdmission remember(
-    std::map<std::pair<unsigned int,unsigned int>,Packet>& journal,const Packet& request) {
-    typedef std::pair<unsigned int,unsigned int> OperationId;
-    OperationId id(request.ownerId,request.xferId);
+    std::map<OperationId,Packet>& journal,const Packet& request) {
+    OperationId id=operationId(request);
     typename std::map<OperationId,Packet>::const_iterator old=journal.find(id);
     if (old!=journal.end())
         return std::memcmp(&old->second,&request,sizeof(request))==0 ? RETRY : CONFLICT;
     journal[id]=request;
     return FIRST;
+}
+// Connection loss retires ordinary writers, not immutable world-operation
+// outcomes. A retry must still replay its original verdict or conflict.
+template<class Request,class Verdict>
+inline void retireConnectionTransactions(
+    std::map<OperationId,Request>& requests,
+    std::map<OperationId,Verdict>& verdicts,
+    unsigned int owner,bool all,unsigned int preservedOperation) {
+    for (typename std::map<OperationId,Request>::iterator it=requests.begin();it!=requests.end();)
+        if ((all || it->first.first==owner) && it->second.operation!=preservedOperation)
+            requests.erase(it++);
+        else ++it;
+    for (typename std::map<OperationId,Verdict>::iterator it=verdicts.begin();it!=verdicts.end();)
+        if ((all || it->first.first==owner) && it->second.pkt.operation!=preservedOperation)
+            verdicts.erase(it++);
+        else ++it;
 }
 struct Revision {
     unsigned int revision,hash,checkpointRevision;
@@ -123,6 +181,31 @@ inline bool equivalentCheckpoint(const Row* wanted,unsigned int wantCount,
                 checkpointUnits(wanted,wantCount,0,actual[i])) return false;
     }
     return true;
+}
+// Remove only the claimed pickup delta from a complete post-image. Everything
+// else, including equipped kit and every nested container, must equal preimage.
+// Scratch is restored on every exit; callers must certify both native captures.
+template<class Row>
+inline bool pickupConserved(const Row* before,unsigned int beforeCount,
+                            Row* after,unsigned int afterCount,const Row& item,
+                            unsigned int quantity) {
+    if (!quantity || quantity!=item.quantity ||
+        !checkpointParentsValid(before,beforeCount) ||
+        !checkpointParentsValid(after,afterCount)) return false;
+    for (unsigned int i=0;i<afterCount;++i) {
+        Row& candidate=after[i];
+        if (candidate.itemType!=item.itemType || candidate.quality!=item.quality ||
+            candidate.level!=item.level || candidate.locked!=item.locked ||
+            candidate.equipped || candidate.quantity<quantity ||
+            std::strcmp(candidate.stringID,item.stringID) ||
+            std::strcmp(candidate.manufacturer,item.manufacturer) ||
+            std::strcmp(candidate.material,item.material)) continue;
+        candidate.quantity=(unsigned short)(candidate.quantity-quantity);
+        const bool conserved=equivalentCheckpoint(before,beforeCount,after,afterCount);
+        candidate.quantity=(unsigned short)(candidate.quantity+quantity);
+        if (conserved) return true;
+    }
+    return false;
 }
 inline bool sourceRevisionMatches(unsigned int expected,unsigned int current) {
     return expected && expected==current;

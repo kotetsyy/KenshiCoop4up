@@ -55,23 +55,30 @@ bool folderInventory(const std::string& folder, unsigned int* outFiles,
 u32 folderFingerprint(const std::string& name);
 
 // ---- Save-completion detection (folder quiescence) ---------------------------
-// SaveManager::save is DEFERRED (it sets a signal; execute() writes the files
-// over the following seconds), so the only robust completion edge is the save
-// folder going quiet: a CHANGE vs the arm-time inventory must be seen first
-// (an overwritten save starts from a fully-populated stable folder), then the
-// inventory must hold still for the settle window with quick.save present.
+// SaveManager::save is deferred and the native writer can pause between files.
+// A changed inventory normally establishes the save edge. A verified completion
+// of this exact native save also permits a byte-identical copy. Both paths
+// require a settled inventory and quick.save; quiet alone is never authority.
 
 // Begin watching save 'name' (one watch at a time; re-arming resets).
 void armWatch(const std::string& name);
 bool watching();
 
+enum SaveWatchProof {
+    WATCH_WAIT_NATIVE,
+    WATCH_FILES_CHANGED,
+    WATCH_NATIVE_COMPLETE
+};
+
 // Poll the watch (throttled internally; call every main-loop tick). Returns:
-//   0 = pending; 1 = COMPLETE (change seen, then stable + quick.save);
-//   2 = TIMEOUT (no change within the change window; NOT a completed save,
-//       do not announce/transfer old or missing content); -1 = not armed.
+//   0 = pending; 1 = COMPLETE (authorized, then stable + quick.save);
+//   2 = TIMEOUT (no authorized save edge within the change window);
+//       -1 = not armed. Never transfer old content merely because it is quiet.
 // outFiles/outBytes report the latest inventory; outWaitedMs the time since arm.
+// WATCH_NATIVE_COMPLETE requires observed completion of the exact armed native
+// request; callers without that proof must use WATCH_FILES_CHANGED.
 int tickWatch(unsigned int* outFiles, unsigned __int64* outBytes,
-              unsigned long* outWaitedMs);
+              unsigned long* outWaitedMs,SaveWatchProof proof);
 
 // ---- Sender (host): paced chunked send of a whole save folder ---------------
 // After the quiescence edge, beginSend snapshots the folder's file list (paths
@@ -105,6 +112,27 @@ int onSaveDone(const SaveDoneHeader& d, const u32* crcs,
                u16* outFiles, unsigned __int64* outBytes);
 
 // ---- Scenario gate accessors -------------------------------------------------
+// Host-side scenario evidence. A boot transfer may already have succeeded
+// before the scenario saves. Only a later DONE for this slot can satisfy it.
+struct SentSave {
+    u32 id;
+    std::string name;
+    int result;
+    SentSave() : id(0), result(-1) {}
+    void sent(u32 transfer, const std::string& slot) {
+        id = transfer; name = slot; result = -1;
+    }
+    void acknowledge(u32 transfer, int ok) {
+        if (transfer && transfer == id) result = ok;
+    }
+    bool sentSince(u32 baseline, const char* slot) const {
+        return id > baseline && name == slot;
+    }
+    int resultSince(u32 baseline, const char* slot) const {
+        return sentSince(baseline, slot) ? result : -1;
+    }
+};
+const SentSave& lastSentSave();
 // HOST: xferId of the last transfer whose DONE went out (0 = none yet).
 u32 lastSentXferId();
 // JOIN: outcome of the last DONE verify+commit (-1 = none yet, 1 = committed,
@@ -126,12 +154,8 @@ bool             receiving();
 unsigned __int64 recvBytes();
 unsigned __int64 recvTotalBytes();
 u16              recvFileCount();
-// HOST: the join's commit acknowledgement (Plugin.cpp feeds noteAck on the
-// PKT_SAVE_ACK drain). lastAckXferId 0 = none yet; lastAckOk 1 = the join
-// verified + committed - the load_sync scenario's "join holds my copy" gate.
+// HOST: ignore delayed acknowledgements for a different transfer.
 void noteAck(u32 xferId, int ok);
-u32  lastAckXferId();
-int  lastAckOk();
 
 // Protocol 32: a coordinated LOAD supersedes any in-flight save coordination -
 // disarm the quiescence watch and abort an active send (the join drops the

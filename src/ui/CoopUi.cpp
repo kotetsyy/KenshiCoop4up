@@ -3133,3 +3133,21 @@ KenshiCoopUI_GetApi(unsigned int requestedVersion, unsigned int apiSize, CoopUiA
     api->shutdown = &apiShutdown;
     return 1;
 }
+
+#ifdef KENSHICOOP_HARNESS
+// MAIN-only driver input: exercise the real primary callback, field validation,
+// command queue and core dispatch without desktop mouse/keyboard injection.
+extern "C" __declspec(dllexport) int COOP_UI_CALL
+KenshiCoopUI_HarnessStart(int isHost, int useSteam) {
+    if (!g_initialized || g_stopped || !g_memorySeeded || g_locked ||
+        g_panel.pendingAction != ACT_NONE) return 0;
+    g_panel.hostFlag = isHost != 0;
+    g_panel.steamFlag = useSteam != 0;
+    if (!startReady()) return 0;
+    g_panel.open = true;
+    g_dirty = true;
+    if (g_panel.frame) panelShowSeh(g_panel.frame, true);
+    onPrimary();
+    return 1;
+}
+#endif

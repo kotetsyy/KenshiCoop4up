@@ -19,6 +19,24 @@
 # on the join), did the join-side buy against a driven vendor copy work at all
 # - is MEASURED and reported as FINDINGs; those findings gate the 1b/1c design,
 # not this oracle.
+function Test-PoseFixtureOutdoorOwner {
+    param([string]$HostFile, [string]$JoinFile)
+    $why = @()
+    foreach ($side in @(@{ role = 'HOST'; file = $HostFile }, @{ role = 'JOIN'; file = $JoinFile })) {
+        if (-not $side.file -or -not (Test-Path -LiteralPath $side.file)) {
+            $why += "$($side.role): native result missing"; continue
+        }
+        $rows = @(Select-String -LiteralPath $side.file -Pattern 'SCENARIO POSE_OUTDOOR result ' -Encoding UTF8)
+        if ($rows.Count -ne 1) { $why += "$($side.role): expected one native result"; continue }
+        $pattern = "SCENARIO POSE_OUTDOOR result role=$($side.role) pass=1 create=1 reuse=1 local=(\d+\.\d+\.\d+\.\d+\.\d+) nativeRead=1 owner='200-gamedata[.]base' sid='16851-gamedata[.]base' outside=0 floor=0 protected=[1-9]\d* reason=\S+$"
+        if ($rows[0].Line -notmatch $pattern -or $Matches[1] -eq '0.0.0.0.0') {
+            $why += "$($side.role): native ownership, descriptor, reuse or preservation failed"
+        }
+    }
+    return (Add-GateResult -Name 'pose_fixture_outdoor_owner' `
+        -Status $(if ($why.Count) { 'FAIL' } else { 'PASS' }) -Detail ($why -join '; '))
+}
+
 function Get-WalletSeries {
     param([string]$File)
     # rank -> ordered list of @{ t; money }

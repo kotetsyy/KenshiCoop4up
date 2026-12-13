@@ -97,6 +97,13 @@
 namespace coop {
 namespace engine {
 
+#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
+typedef RootObjectBase* (__fastcall* NativeNestFactoryProcessFn)(RootObjectFactory*,RootObjectFactory::CreatelistItem*);
+// Observation inside the existing saved-factory seam, not a second native hook.
+RootObjectBase* observeNativeNestFactoryProcess(RootObjectFactory*,
+    RootObjectFactory::CreatelistItem*,NativeNestFactoryProcessFn);
+#endif
+
 // ---- Resolved-function-pointer typedefs (documentation lives at the
 // ---- definitions in EngineInternal.cpp; these are identical re-typedefs) -----------
 
@@ -517,6 +524,10 @@ extern BldGetRealTownFn     g_bldGetRealTownFn;
 extern TownSetPlayerBldgsFn g_townSetPlayerBldgsFn;
 extern TownRecalcLevelFn    g_townRecalcLevelFn;
 extern TownIsPlayerBldgsFn  g_townIsPlayerBldgsFn;
+
+// Set by configureInventoryTransactions on the plugin/game thread, never by a
+// native inventory detour. Other threads must not touch player transfer state.
+extern __declspec(thread) bool g_inventoryBookkeepingThread;
 
 // Cross-owner trade veto (see Engine.h installXferBlockHook). Sanctioned sync
 // relocations set g_invVetoSuspend around native calls to suspend veto/capture.

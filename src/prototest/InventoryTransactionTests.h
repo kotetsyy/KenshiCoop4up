@@ -2,6 +2,7 @@
 #define KENSHICOOP_INVENTORY_TRANSACTION_TESTS_H
 #include "../plugin/core/InventoryTransactionRules.h"
 #include "../netproto/Wire.h"
+#include "../plugin/core/InventorySnapshotRevision.h"
 #include <cstdio>
 #include <climits>
 inline int testInventoryTransactionRules() {
@@ -78,7 +79,7 @@ inline int testInventoryTransactionRules() {
     TX_CHECK("checkpoint fence clears known author version", revision.checkpoint()==101);
     revision.revision=0;
     TX_CHECK("invalidating sold source does not rewind checkpoints", revision.checkpoint()==102);
-    std::map<std::pair<unsigned int,unsigned int>,coop::InvXferPacket> journal;
+    std::map<coop::inventory_transaction::OperationId,coop::InvXferPacket> journal;
     coop::InvXferPacket operation; std::memset(&operation,0,sizeof(operation));
     operation.ownerId=1; operation.xferId=17; operation.quantity=1;
     TX_CHECK("first operation ID is admitted once", remember(journal,operation)==FIRST);
@@ -175,6 +176,62 @@ inline int testInventoryTransactionRules() {
     TX_CHECK("equal actor replay cannot reopen an invalidated sale even with matching rows",
         !admitCheckpoint(reconnect,2,desired,1,actual,1,false,false) &&
         !sourceRevisionMatches(2,reconnect.current()));
+    // Coalescing selects one plane before admitting its receive revision.
+    for (unsigned int newer=0;newer<2;++newer) {
+        const unsigned int ordinaryRevision=40+newer;
+        coop::InventorySnapshotRevision received;
+        EnvironmentCheckpointPrecedence after;
+        after.stage(7);
+        TX_CHECK("AFTER blocks equal/newer ordinary before grant admission",
+            !after.ordinaryAllowed(7,false,false,false) && received.received==0);
+        for (unsigned int drain=0;drain<3;++drain)
+            TX_CHECK("incomplete typed CURRENT across drains cannot expire staged AFTER",
+                !after.ordinaryAllowed(8+drain,false,true,false) && received.received==0);
+        TX_CHECK("AFTER survives next drain while exact typed authority becomes current",
+            !after.ordinaryAllowed(12,true,false,false));
+        TX_CHECK("unfinished native obligation retains checkpoint precedence",
+            !after.ordinaryAllowed(13,true,false,true));
+        coop::InvItemEntry selected,ordinary,environmentImage;
+        std::memset(&ordinary,0,sizeof(ordinary));std::memset(&environmentImage,0,sizeof(environmentImage));
+        std::strcpy(ordinary.stringID,"later-ordinary");ordinary.quantity=3;
+        std::strcpy(environmentImage.stringID,"exact-current-after");environmentImage.quantity=2;
+        selected=environmentImage;
+        if (pendingInventorySupersedes(ordinaryRevision,false,40,true)) selected=ordinary;
+        TX_CHECK("AFTER then ordinary delivers exact environment payload to native consumer",
+            !std::strcmp(selected.stringID,"exact-current-after") && selected.quantity==2);
+        TX_CHECK("only selected AFTER advances receive and committed revision",
+            received.accept(40,true) && received.received==40 && received.committed==40);
+        after.finish();
+        TX_CHECK("ordinary resumes after native checkpoint completion",
+            after.ordinaryAllowed(13,true,false,false) && received.accept(ordinaryRevision,false) &&
+            received.received==ordinaryRevision && received.committed==40);
+        TX_CHECK("completed checkpoint cannot rewind newer ordinary receive revision",
+            !newer || !received.accept(40,true));
+
+        coop::InventorySnapshotRevision reverse;
+        selected=ordinary;
+        if (pendingInventorySupersedes(40,true,ordinaryRevision,false)) selected=environmentImage;
+        TX_CHECK("ordinary then AFTER delivers ENV over equal/newer staged ordinary",
+            !std::strcmp(selected.stringID,"exact-current-after") && selected.quantity==2);
+        TX_CHECK("ordinary then AFTER admits selected ENV without ordinary revision poisoning",
+            reverse.accept(40,true) && reverse.received==40 && reverse.committed==40);
+        TX_CHECK("genuinely newer ENV supersedes pending ENV checkpoint",
+            pendingInventorySupersedes(42,true,40,true));
+        TX_CHECK("older ENV cannot replace pending ENV checkpoint",
+            !pendingInventorySupersedes(39,true,40,true));
+    }
+    EnvironmentCheckpointPrecedence unrelatedActor;
+    TX_CHECK("actor authority without a staged AFTER does not freeze ordinary inventory",
+        unrelatedActor.ordinaryAllowed(7,true,true,false));
+    EnvironmentCheckpointPrecedence staleAfter;
+    staleAfter.stage(11);
+    TX_CHECK("classified stale authority releases unrelated actor ordinary traffic",
+        staleAfter.ordinaryAllowed(12,false,false,false));
+    staleAfter.stage(11);
+    TX_CHECK("scope retirement cannot bypass attempted unresolved native obligation",
+        !staleAfter.ordinaryAllowed(12,false,false,true));
+    staleAfter.finish();
+    TX_CHECK("load teardown clears environment precedence", staleAfter.ordinaryAllowed(12,false,false,false));
 #undef TX_CHECK
     return failures;
 }

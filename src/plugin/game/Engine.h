@@ -22,7 +22,10 @@ class Faction;
 class Item;
 
 namespace coop {
+struct EnvironmentAnchor;
 namespace engine {
+struct NativeEnvironmentGroupSource;
+struct NativeEnvironmentGroupChildState;
 
 // Resolve engine function addresses used by the plugin. Call once at load.
 void resolve();
@@ -48,7 +51,10 @@ bool savesReady();
 // same path the in-game save menu takes; autosave=false). Used to BAKE fixture
 // saves without a manual menu round-trip. Main-thread only.
 bool saveGameAs(const std::string& name);
-// Read the native save worker's completion state; never manufactures completion.
+// Observe the existing native sync completion for one accepted named save.
+// The request/path/generation-correlated result survives native COMPLETE consumption.
+bool beginNativeSaveCompletion(const char* expectedName,const char* expectedFolder);
+void abortNativeSaveCompletion();
 bool readNativeSaveCompletion(const char* expectedName,bool* busy,bool* complete,bool* failed);
 
 // ---- Protocol 31: coordinated save + session resume -------------------------
@@ -117,6 +123,14 @@ Character* resolve(const EntityState& e);
 // SEH-guarded: resolve a Character* from raw hand fields (same path as resolve()).
 Character* resolveCharByHand(unsigned int idx, unsigned int ser, unsigned int type,
                              unsigned int cont, unsigned int contSer);
+// Exact saved nonplayer actor descriptors; no movement, AI or ownership mutation.
+// Missing/ambiguous native identity is incomplete, never a position-based match.
+// Uniqueness spans update/death lists and typed native platoon rosters, including
+// suppressed bodies; every candidate must still resolve by its full current hand.
+// A replication-only squad detach retains this native, pre-detach identity for
+// the same registered body in the same loaded world; never a received/guessed UID.
+bool readEnvironmentActorIdentity(GameWorld*,const unsigned int localHand[5],EnvironmentAnchor*);
+bool findEnvironmentActorByIdentity(GameWorld*,const EnvironmentAnchor&,unsigned int localHand[5]);
 
 // ---- Canonical typed hand capture/resolve (Phase 5b: ObjectHand) ------------
 // Typed replacements for the raw-array read*/resolve*ByHand helpers. They own
@@ -426,6 +440,12 @@ bool cellProbe(GameWorld* gw, float x, float y, float z, CellProbe* out);
 // exchanging anything. Y is not an input - the grid is 2D, x/z only.
 bool cellAt(GameWorld* gw, float x, float z, int* outCx, int* outCz);
 
+// Missing Camp Bed mutation boundary: resolve exact native parents and use the
+// loaded inside-building's ownership region, not its child's positional cell.
+// A cross-positional placement also needs finite native parent bounds containing
+// the target point. Claimed anchors alone never authorize mutation.
+bool proceduralBedCreationRegion(GameWorld*,const ProceduralObject&,i32*,i32*,const char** failureReason);
+
 #ifdef KENSHICOOP_NET_DIAG
 // Read-only bed census from ZoneManager's loaded ZoneMapContent::buildingList.
 // Logs each nearby bed's save instance ID, handle, position, parent, and zone
@@ -622,7 +642,7 @@ bool containerInventoryAvailable(const unsigned int cHand[5]);
 // Returns true if anything changed.
 bool applyContainerContents(GameWorld* gw, const unsigned int cHand[5],
                             const InvItemEntry* items, unsigned int count,
-                            bool truncated = false);
+                            bool truncated = false, bool allowLivingNpc = false);
 
 // SEH-guarded: is an inventory PANEL currently open on this container (its own loot/
 // trade/character window, or a window on a backpack it carries)? An open panel holds
@@ -795,10 +815,10 @@ int inventoryOwnerClass(const unsigned int ownerHand[5]);
 // default until set; the veto only fires when a classifier is also registered.
 void setBlockXfer(bool on);
 
-// Detour Inventory::tryAddItem + removeItemDontDestroy_returnsItem for the veto
-// (and for diagnostic drag-sequence logging under KENSHICOOP_INV_DUMP=1).
-// Returns true if both detours installed.
-bool installXferBlockHook();
+// Install add/equip/remove/destroy guards. captureTransfers=false installs only
+// admission/freeze guards without producing legacy drag-transfer queues.
+// Returns true only if every required inventory detour installed.
+bool installXferBlockHook(bool captureTransfers);
 
 // Completed native remove/add pairs. Nested bag inventories name their carrier.
 // Sync relocations suspend capture; only real local actions enter this bounded queue.
@@ -901,9 +921,11 @@ struct ItemDropEdge {
     bool           metadataValid;
     bool           positionValid;
 };
-// Detour Inventory::dropItem so every drop is recorded (drained once per tick).
+// Detour Inventory::dropItem for positive ordinary-drop origin observation.
+// publishEdges enables the legacy world-item queue (its channel must drain it);
+// false keeps ENV observation without accumulating drop/pickup edges.
 // Returns true if installed.
-bool installItemDropHook();
+bool installItemDropHook(bool publishEdges);
 // Drain captured drop edges into out[] (up to maxOut); clears the queue. Returns
 // the number written.
 unsigned int drainItemDrops(ItemDropEdge* out, unsigned int maxOut);
@@ -1023,13 +1045,60 @@ bool physicalItemIsOnGround(Item* item);
 bool readPhysicalItemLocation(const unsigned int itemHand[5],
                               unsigned int inventoryOwner[5], bool* inInventory,
                               void** outItem);
+#ifdef KENSHICOOP_HARNESS
+// Submit the native player PICKUP order for one exact, observed original group
+// child. The return value means submitted; only later source/inventory reads
+// can establish that the engine actually picked the item up.
+bool requestOriginalEnvironmentGroupPickup(GameWorld*, const unsigned int ownerHand[5],
+    const unsigned int itemHand[5], const NativeEnvironmentGroupSource& source);
+// A HARNESS-only capability probe. True means the one native SDK add was called,
+// not that the world source or destination changed correctly.
+struct OriginalGroupTryAddObservation {
+    bool nativeReturned,fault,sourceReadable,sourceOccupied,actorUnitsReadable;
+    bool oldChildResolves,oldChildReferencesSource,oldChildMutationSafe,oldChildReadSafe;
+    bool originalItemInActorInventory,sourceReferenceReadable;
+    const void* originalItem; // identity only; never dereference after native add
+    unsigned int actorUnits,sourceChildHand[5],originalItemAfterHand[5];
+    float sourceRespawnTime;
+};
+bool probeOriginalEnvironmentGroupTryAdd(GameWorld*,const unsigned int actorHand[5],
+    const NativeEnvironmentGroupSource&,const NativeEnvironmentGroupChildState& expected,
+    OriginalGroupTryAddObservation* after);
+// Re-resolve the current output and exact registered source on every sample.
+// False means an unreadable identity or an unexpected group link.
+bool readOriginalEnvironmentGroupItemSourceReference(GameWorld*,const unsigned int actorHand[5],
+    const unsigned int itemHand[5],const NativeEnvironmentGroupSource&,
+    const InvItemEntry& expected,const void* originalItem,bool* referencesSource);
+#endif
 bool readPhysicalInventoryRootOwner(RootObject* inventoryOwner, unsigned int out[5]);
 bool validateJoinSquadClaim(GameWorld*, Character*, unsigned playerId, unsigned playerCount);
+// Main-game-thread only. Scope native deferred-world work to this exact world,
+// identity generation and calling thread while ordinary simulation stays paused.
+// Re-enabling the same scope preserves its observation; disabling ignores world
+// and clears the owner/completed marker. Clear before world teardown.
+// Install once before the first world so every background population call is
+// accounted for. Holding blocks new ordinary population simulation, not queued
+// factories or native scene loading; completion also waits for entered calls.
+// False means required native hooks are unavailable. Never invokes world work.
+bool setNativeBootstrapWorldWork(GameWorld* world,bool enabled);
+// Same-owner/generation/thread observation only: the genuine processSysMessages
+// and original native paused callback both returned normally in this scope.
+// Not a queue-empty, census-complete or durable world-read-safety certificate.
+bool nativeBootstrapWorldWorkCompleted(GameWorld* world);
+// Native SDK member-address resolution isolated from conflicting combat headers.
+intptr_t nativeBootstrapPopulationEntry();
+#ifdef KENSHICOOP_HARNESS
+// Opt-in, main-thread-only observation; never mutates or admits native roots.
+void traceNativeEnvironmentNestsBeforeSave(GameWorld* world);
+void traceNativeBootstrapZoneFrontier(GameWorld* world);
+#endif
+
 // Exhaustive loaded-zone registry, with explicit incomplete/loading/overflow state.
 struct GroundItemRow {
     unsigned int hand[5];
     int zoneX, zoneY, floor;
     float x, y, z;
+    bool nativeOnGround;
 };
 struct GroundItemCensusStatus {
     unsigned int activeZones, loadedZones, loadingZones, noContentZones;
@@ -1039,6 +1108,11 @@ struct GroundItemCensusStatus {
 };
 unsigned int captureLoadedGroundItems(GameWorld* gw, GroundItemRow* out,
                                      unsigned int capacity, GroundItemCensusStatus* status);
+// Coverage candidates only: also includes native non-ground world items, never
+// inventory/equipment. Membership is not procedural-origin or mutation authority.
+// groundItems still counts native onGround; written counts all returned candidates.
+unsigned int captureLoadedEnvironmentItemCandidates(GameWorld* gw, GroundItemRow* out,
+                                                    unsigned int capacity, GroundItemCensusStatus* status);
 struct GroundItemIdentityRow {
     unsigned int hand[5];
     InvItemEntry item;
@@ -1046,9 +1120,15 @@ struct GroundItemIdentityRow {
     float condition, charges, fullCharge;
     bool savedInput, identityTruncated, firstTime;
     char instanceID[256], sourceName[256], instanceRef[128], baseSID[128];
+    // Direct typed Item serialisation input, not a GameSaveState envelope.
+    // Its source may contain serialized templates; firstTime remains UNKNOWN.
+    bool rawLoadedInput, rawInputTruncated, rawInputFault, rawInputOverflow;
+    int rawStateType;
+    char rawStateID[256], rawSourceName[256];
 };
 bool installGroundItemIdentityHooks();
-// Before an actual admitted load, never after save identity has been captured.
+// Before the first native world (after origin hooks are installed), and before
+// each actual admitted load; never after that world's identity was captured.
 void clearGroundItemIdentityRecords();
 unsigned int groundItemIdentityGeneration();
 bool readGroundItemIdentity(const unsigned int hand[5], GroundItemIdentityRow* out);
@@ -1200,9 +1280,9 @@ bool applyProneState(Character* c, int p);
 // the body collapsed. No engine-reported field explains that: the copy reads
 // conscious, un-ragdolled, correctly posed and correctly positioned. So read the
 // candidate transforms a body actually has and let a run say which one the mesh
-// follows, instead of guessing at internals. All plain members (CharMovement at
-// 0xC4/0x320/0x37C/0x380, HavokCharacter::position at 0x20) - no entry point to
-// resolve. Read-only; safe to log at scenario cadence.
+// follows. The common probe reads declared movement/capsule fields. Harness adds
+// a separately guarded native ragdoll-root getter; its returned units are unproven.
+// Read-only; intended for bounded or scenario-cadence diagnostics.
 struct DriveProbe {
     float mvX, mvY, mvZ;    // CharMovement::pos - what applyRaw writes
     float hkX, hkY, hkZ;    // HavokCharacter::position - navmesh/collision body
@@ -1222,6 +1302,13 @@ struct DriveProbe {
     float hkMovedX, hkMovedY, hkMovedZ;
     bool  curMoving;        // CharMovement::currentlyMoving as it stands now
     float curSpeed;         // CharMovement::currentSpeed as it stands now
+#ifdef KENSHICOOP_NET_DIAG
+    // Separate guarded native ragdoll getter, not the walking capsule. Values
+    // are returned unchanged; units and completed visual placement are unproven.
+    // This read can succeed even when the movement portion of the probe fails.
+    bool  haveRagdollRoot;
+    float ragX, ragY, ragZ;
+#endif
 };
 bool readDriveProbe(Character* c, DriveProbe* out);
 
@@ -1276,7 +1363,7 @@ int applyTaskOrder(Character* c, const EntityState& e);
 // I9: detach an NPC from its town/faction (separateIntoMyOwnSquad) so the town-AI
 // stops auto-assigning it tasks - an inert, squad-like puppet driven only by the
 // host order. Call once per driven NPC. Returns true if the detach was issued.
-bool detachFromTownAI(Character* c);
+bool detachFromTownAI(GameWorld* gw, Character* c);
 
 // I10: end the body's current action (CharBody::endAction) so a suspended
 // node-stander stops executing its residual walk-to-node and drops to idle
@@ -1879,6 +1966,16 @@ bool writeDoorByHand(const unsigned int dHand[5], int wantOpen, int wantLocked,
                      DoorRead* outAfter);
 
 #ifdef KENSHICOOP_HARNESS
+// Read-only physical worn/held set, not merchant stock or nested bag contents.
+// complete is false on missing native sources, faults, identity loss, or bounds.
+static const unsigned int PERSONAL_EQUIPMENT_MAX=64;
+struct PersonalEquipmentRead {
+    unsigned int hand[5],count;
+    bool readable,complete,truncated;
+    InvItemEntry items[PERSONAL_EQUIPMENT_MAX];
+    unsigned int itemHands[PERSONAL_EQUIPMENT_MAX][5];
+};
+void observePersonalEquipment(GameWorld* gw,const unsigned int hand[5],PersonalEquipmentRead* out);
 // Disposable chest-lock fixture only: give the exact chest and its enclosing
 // building to the local player, verify ownership, and optionally stage the
 // OWNER's actor beside it. Does not change any lock flag or native AI policy.
@@ -2158,6 +2255,7 @@ struct ContRead {
     float x, y, z;        // world position (census diagnostics)
     int   classType;      // BuildingClassType (BCTYPE_STORAGE or a machine class)
     int   isTrader;       // character census only: native Character::isATrader()
+    int   isDown;         // character census only: bodyIsDown(readBodyState)
     int   complete;       // ConstructionState::isComplete (incomplete rides protocol 27)
     int   hasInv;         // getInventory() != null (lazy-inventory evidence)
     int   nEntries;       // distinct (sid,type,equipped) entries captured
@@ -2197,7 +2295,9 @@ int findPoseFixtureByDescriptor(GameWorld* gw, const PoseFixtureRead& descriptor
 int materializePoseFixture(GameWorld* gw, const PoseFixtureRead& descriptor,
                            const unsigned int localInside[5], unsigned int out[5]);
 void clearMaterializedPoseFixtures();
-// Complete native registry in this loaded region; no physics/nearest fallback.
+// BUILDING/TOWN, or non-player live NEST TownBase hands near a finite XYZ point.
+// Complete native registry only; no physics/nearest fallback or graph authority.
+// NEST scans bound the full public registry to 4096 and reject unstable/loading worlds.
 unsigned int listLoadedObjectHands(GameWorld* gw, unsigned int nativeType,
                                   float x, float y, float z, float radius,
                                   unsigned int (*out)[5], unsigned int maxOut, bool* complete);
@@ -2206,6 +2306,8 @@ unsigned int listLoadedObjectHands(GameWorld* gw, unsigned int nativeType,
 // classType = -1; hand is the character's save-stable entity-stream key.
 unsigned int enumLootInventoriesNear(GameWorld* gw, float radius,
                                      ContRead* out, unsigned int maxOut, bool initializeStock);
+bool isTraderCharacter(Character* c);
+bool isLivingNonPlayerCharacter(GameWorld* gw, const unsigned int cHand[5]);
 // SEH-guarded single-container read by local hand. Returns false when the hand
 // does not resolve locally or is not a container-bearing building class.
 bool readContainerByHand(const unsigned int cHand[5], ContRead* out);
@@ -2299,6 +2401,65 @@ int probeVendorBuy(GameWorld* gw, const unsigned int vHand[5],
                    const unsigned int buyerHand[5],
                    char* outSid, unsigned int sidLen);
 
+#ifdef KENSHICOOP_HARNESS
+// Passive scalar observation. Native list head address is never followed:
+// concurrent node ownership is not established for safe typed traversal.
+struct ProceduralQueueObservation {
+    u64 countBefore, countAfter, nativeCountSlot;
+    const void* nativeHeadSlot; // address value only, never dereferenced
+    unsigned int sdkListOffset, sdkListBytes, sdkMessageBytes;
+    float frameSpeed;
+    bool paused, fault, unstable, overflow, scalarLayoutConsistent;
+};
+void observeProceduralQueue(GameWorld* gw, ProceduralQueueObservation* out);
+
+// Harness-only borrowed-argument evidence, never a queued row or trusted identity.
+// Producer callbacks may run off-main: they copy only named primitive fields,
+// not native hand/SysMessage objects, and never read the GameWorld.
+enum ProceduralMessageSnapshotState {
+    PROC_MESSAGE_UNAVAILABLE=0, PROC_MESSAGE_COMPLETE=1, PROC_MESSAGE_FAULT=2
+};
+struct ProceduralMessageArgument {
+    int message;
+    unsigned int target[5], from[5]; // raw type/container/containerSerial/index/serial
+    float number;
+    bool on, dataPresent;
+};
+struct ProceduralMessageProducerSnapshot {
+    unsigned int method, threadId; // 1=sysMessage, 2=urgent, 3=noDuplicates; 0=unavailable
+    GameWorld* nativeWorld; // address value only; never dereferenced by the observer
+    u64 uptimeMs;
+    ProceduralMessageSnapshotState state;
+    ProceduralMessageArgument argument; // all fields unavailable unless COMPLETE
+};
+struct ProceduralMessageNodeBirthSnapshot {
+    const void* nativeList; // invocation-owned list address only, not a queued row
+    void* callers[8]; // raw PCs; no symbol resolution or pointee access in hook
+    unsigned int threadId, callerCount;
+    u64 uptimeMs;
+    ProceduralMessageSnapshotState state;
+    ProceduralMessageArgument argument;
+};
+static const unsigned int PROCEDURAL_MESSAGE_HOOK_MASK=31;
+struct ProceduralMessageHookObservation {
+    unsigned int installedMask;
+    bool installAttempted, installFinished;
+    u64 producerHookCalls[3], consumerEntryHookCalls, consumerNormalReturnHookCalls;
+    unsigned int consumerEntryThreadId, consumerReturnThreadId;
+    GameWorld* consumerEntryWorld;
+    GameWorld* consumerReturnWorld;
+    ProceduralMessageProducerSnapshot lastProducer;
+    u64 nodeBirthHookCalls; // pre-link construction attempts, NOT committed enqueues
+    ProceduralMessageNodeBirthSnapshot lastNodeBirth;
+};
+// Call once after SDK/resolver initialization, only under exact PROC_QUEUE_DIAG=1.
+// Partial installation remains visible/inconclusive; no live hook rollback.
+unsigned int installProceduralMessageDiagnosticHooks();
+// Copies synchronized fixed POD only, independent of native world/queue liveness.
+// Hook calls can nest/double-observe; a normal consumer return does not mean drained.
+void observeProceduralMessageHooks(ProceduralMessageHookObservation* out);
+#endif
+
 // ---- Consensus game-speed sync ----------------------------------------------
 
 // SEH-guarded read of the world's speed state: *mult = frameSpeedMult,
@@ -2330,6 +2491,10 @@ bool writeGameSpeed(GameWorld* gw, float mult, bool paused);
 // the intent hooks). The buttons keep showing the player's last click (their
 // VOTE); the replicator enforces the host last-write-wins effective underneath.
 bool writeGameSpeedQuiet(GameWorld* gw, float mult, bool paused);
+#ifdef KENSHICOOP_HARNESS
+// Last successful quiet setter inputs for this exact native world/generation.
+bool readLastQuietGameSpeedWrite(GameWorld* gw,float* mult,bool* paused);
+#endif
 
 // Kind of a captured speed intent. Pause/unpause are independent of the
 // numeric multiplier (last-write-wins treats them as a separate flag).

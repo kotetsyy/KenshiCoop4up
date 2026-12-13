@@ -15,7 +15,11 @@ struct NativeShopIntent {
 unsigned int enumMerchantInventoryHands(GameWorld* gw,unsigned int (*out)[5],unsigned int capacity);
 Inventory* transactionInventory(const unsigned int hand[5]);
 bool isMerchantInventory(const unsigned int hand[5]);
+// Player/game-thread policy only: native worker removals call their original
+// primitive without consulting transaction admission or checkpoint bookkeeping.
 bool inventoryTransactionRemovalReady(Inventory* source);
+// Called from plugin initialization/session control and game-thread replication.
+// Registers this thread for inventory bookkeeping even when networking is off.
 void configureInventoryTransactions(bool host, bool enabled, bool commerce);
 void clearInventoryTransactionState();
 // Only a positively paired, complete HOST world-production fixture may suppress

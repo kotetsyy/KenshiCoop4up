@@ -1,4 +1,7 @@
 // Disposable-install tests of the production parser and transaction implementation.
+// --child-fixtures runs only the real mapped-image and runtime-image children.
+// ui-success-slow-install injects a post-admission delay, not an OS I/O reproduction.
+// Failed children retain their disposable fixture and captured stdout/stderr log.
 #include "../plugin/net/UpdatePackage.h"
 #include "../plugin/net/RuntimeImages.h"
 #include "LegacyUpdaterParser.h"
@@ -18,19 +21,66 @@ static std::string manifest(const std::string* hashes) {
     for(int i=0;i<4;++i) s+=std::string(keys[i])+"Sha256="+hashes[i]+"\n"+keys[i]+"Url=https://github.com/kotetsyy/KenshiCoop4up/releases/download/v0.2.0/"+kComponentNames[i]+"\n";
     return s;
 }
+static bool packageResult(const char* phase, const std::string& root, bool ok,
+                          const std::string& error, bool restart=false) {
+    const DWORD lastError=GetLastError(); // Snapshot only; the production error is authoritative.
+    fprintf(stderr,"updater_tests: phase=%s root=\"%s\" result=%d restart=%d pending=%d lastError=%lu error=\"%s\"\n",
+            phase,root.c_str(),ok?1:0,restart?1:0,packageRecoveryPending(root)?1:0,
+            (unsigned long)lastError,error.c_str());
+    fflush(stderr);
+    return ok;
+}
 static void child(const char* exe, const std::string& arguments, DWORD expected) {
-    std::string command=std::string("\"")+exe+"\" "+arguments;
+    const std::string commandLine=std::string("\"")+exe+"\" "+arguments;
+    std::string command=commandLine;
+    char temp[MAX_PATH],logPath[MAX_PATH];
+    assert(GetTempPathA(MAX_PATH,temp)); assert(GetTempFileNameA(temp,"kcl",0,logPath));
+    SECURITY_ATTRIBUTES sa; ZeroMemory(&sa,sizeof(sa)); sa.nLength=sizeof(sa); sa.bInheritHandle=TRUE;
+    HANDLE log=CreateFileA(logPath,GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,&sa,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,0);
+    HANDLE input=CreateFileA("NUL",GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,&sa,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,0);
+    assert(log!=INVALID_HANDLE_VALUE && input!=INVALID_HANDLE_VALUE);
     STARTUPINFOA si; PROCESS_INFORMATION pi; ZeroMemory(&si,sizeof(si)); ZeroMemory(&pi,sizeof(pi)); si.cb=sizeof(si);
-    assert(CreateProcessA(exe,&command[0],0,0,FALSE,CREATE_NO_WINDOW,0,0,&si,&pi));
-    assert(WaitForSingleObject(pi.hProcess,30000)==WAIT_OBJECT_0);
-    DWORD code=0; assert(GetExitCodeProcess(pi.hProcess,&code)&&code==expected);
-    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    si.dwFlags=STARTF_USESTDHANDLES; si.hStdInput=input; si.hStdOutput=log; si.hStdError=log;
+    fprintf(stderr,"updater_tests: child begin command=%s expected=%lu log=\"%s\"\n",
+            commandLine.c_str(),(unsigned long)expected,logPath); fflush(stderr);
+    const BOOL created=CreateProcessA(exe,&command[0],0,0,TRUE,CREATE_NO_WINDOW,0,0,&si,&pi);
+    const DWORD createError=created?ERROR_SUCCESS:GetLastError();
+    CloseHandle(input); CloseHandle(log);
+    DWORD wait=WAIT_FAILED,waitError=ERROR_SUCCESS,code=0,exitError=ERROR_SUCCESS;
+    BOOL queried=FALSE;
+    if(created) {
+        wait=WaitForSingleObject(pi.hProcess,30000);
+        if(wait==WAIT_FAILED) waitError=GetLastError();
+        if(wait!=WAIT_OBJECT_0) {
+            fprintf(stderr,"updater_tests: phase=child-deadline-harvest pid=%lu wait=0x%08lX waitError=%lu log=\"%s\" command=%s; waiting for owned child without terminating its writer\n",
+                    (unsigned long)pi.dwProcessId,(unsigned long)wait,(unsigned long)waitError,logPath,commandLine.c_str());
+            fflush(stderr);
+            const DWORD harvested=WaitForSingleObject(pi.hProcess,INFINITE);
+            assert(harvested==WAIT_OBJECT_0); // Never close/read while the child may still write.
+            // Keep the original deadline result: eventual completion cannot pass.
+        }
+        queried=GetExitCodeProcess(pi.hProcess,&code);
+        if(!queried) exitError=GetLastError();
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    }
+    const bool ok=created && wait==WAIT_OBJECT_0 && queried && code==expected;
+    fprintf(stderr,"updater_tests: child %s command=%s expected=%lu created=%d createError=%lu wait=0x%08lX waitError=%lu queried=%d exit=%lu (0x%08lX) exitError=%lu log=\"%s\"\n",
+            ok?"PASS":"FAIL",commandLine.c_str(),(unsigned long)expected,created?1:0,
+            (unsigned long)createError,(unsigned long)wait,(unsigned long)waitError,queried?1:0,
+            (unsigned long)code,(unsigned long)code,(unsigned long)exitError,logPath);
+    const std::string output=readFile(logPath);
+    if(!output.empty()) fwrite(output.data(),1,output.size(),stderr);
+    if(!ok) fprintf(stderr,"\nupdater_tests: failed child log and disposable fixture preserved; no recovery/cleanup attempted by parent\n");
+    fflush(stderr);
+    assert(ok); // Exact exit, successful wait, and both process APIs remain mandatory.
+    assert(DeleteFileA(logPath));
 }
 static void mappedRecoveryFixture() {
     char temp[MAX_PATH],dir[MAX_PATH],system[MAX_PATH],exe[MAX_PATH];
     assert(GetTempPathA(MAX_PATH,temp)); assert(GetTempFileNameA(temp,"kcm",0,dir)); assert(DeleteFileA(dir)); assert(CreateDirectoryA(dir,0));
     assert(GetSystemDirectoryA(system,MAX_PATH)); assert(GetModuleFileNameA(0,exe,MAX_PATH));
     const std::string root=std::string(dir)+"\\", pe=readFile(std::string(system)+"\\version.dll");
+    fprintf(stderr,"updater_tests: phase=mapped-fixture root=\"%s\"\n",root.c_str()); fflush(stderr);
     assert(pe.size()>1024); // Genuine system PE, not an MZ-prefixed text fixture.
     const std::string original=pe+"\noriginal-fixture\n", promoted=pe+"\npromoted-fixture\n";
     put(root+"promoted.fixture",promoted);
@@ -46,7 +96,8 @@ static void mappedRecoveryFixture() {
     HMODULE restored=LoadLibraryExA((root+kComponentNames[0]).c_str(),0,LOAD_WITH_ALTERED_SEARCH_PATH);
     assert(restored && GetProcAddress(restored,"GetFileVersionInfoSizeA"));
     bool restart=false; std::string error;
-    assert(recoverPackageForStartup(root,packageFileHash(root+kComponentNames[0]),&restart,&error));
+    const bool recovered=recoverPackageForStartup(root,packageFileHash(root+kComponentNames[0]),&restart,&error);
+    assert(packageResult("mapped-parent-startup",root,recovered,error,restart));
     assert(!restart && !packageRecoveryPending(root));
     assert(FreeLibrary(restored));
     assert(readFile(root+"coop_config.json")=="mapped-config" && readFile(root+"user.save")=="mapped-save");
@@ -63,6 +114,7 @@ struct RuntimeImageFixture {
         assert(GetTempPathA(MAX_PATH,temp)); assert(GetTempFileNameA(temp,"kcg",0,dir)); assert(DeleteFileA(dir)); assert(CreateDirectoryA(dir,0));
         assert(GetSystemDirectoryA(system,MAX_PATH));
         root=std::string(dir)+"\\";
+        fprintf(stderr,"updater_tests: phase=runtime-fixture root=\"%s\"\n",root.c_str()); fflush(stderr);
         const std::string pe=readFile(std::string(system)+"\\version.dll");
         assert(pe.size()>1024);
         std::string hashes[4],error;
@@ -84,7 +136,7 @@ struct RuntimeImageFixture {
     ~RuntimeImageFixture() {
         packageTestFailure(-1,-1);
         std::string error;
-        assert(recoverPackage(root,&error)); assert(!packageRecoveryPending(root));
+        assert(packageResult("runtime-fixture-cleanup",root,recoverPackage(root,&error),error)); assert(!packageRecoveryPending(root));
         assert(readFile(root+"coop_config.json")=="gate-private-config" && readFile(root+"user.save")=="gate-private-save");
         for(int i=0;i<4;++i) assert(DeleteFileA((root+kComponentNames[i]).c_str()));
         assert(DeleteFileA((root+"coop_config.json").c_str())); assert(DeleteFileA((root+"user.save").c_str()));
@@ -111,48 +163,78 @@ static void assertRuntimeLoadsRefused(const RuntimeImageFixture& fixture) {
 struct RuntimeImageInstall {
     RuntimeImageFixture* fixture;
     HANDLE attempted;
+    HANDLE admitted;
+    DWORD injectedInstallDelayMs;
     volatile LONG loadSettled;
+    volatile LONG installClaim; // 0 unclaimed, 1 worker owns transaction, -1 cancelled.
 };
 static DWORD WINAPI runtimeImageInstallThread(void* context) {
     RuntimeImageInstall* work=static_cast<RuntimeImageInstall*>(context);
     assert(SetEvent(work->attempted));
+    fprintf(stderr,"updater_tests: phase=runtime-apply-wait root=\"%s\"\n",work->fixture->root.c_str()); fflush(stderr);
     RuntimeImageApplyGuard apply;
     assert(apply.ready());
     assert(runtimeImagesRestartOnly()); // Fence is published before any rename.
     // Admission is after the actual UI/companion attempt, never just after its
     // thread was started. A ready apply guard owns the entire real transaction.
     assert(InterlockedCompareExchange(&work->loadSettled,0,0)==1);
+    if(InterlockedCompareExchange(&work->installClaim,1,0)!=0) return 0;
+    assert(SetEvent(work->admitted)); // Actual ready/fenced admission, before any fixture I/O.
+    fprintf(stderr,"updater_tests: phase=runtime-apply-admitted root=\"%s\"\n",work->fixture->root.c_str()); fflush(stderr);
+    if(work->injectedInstallDelayMs) {
+        fprintf(stderr,"updater_tests: phase=injected-fixture-post-admission-delay milliseconds=%lu root=\"%s\" (not an OS I/O reproduction)\n",
+                (unsigned long)work->injectedInstallDelayMs,work->fixture->root.c_str()); fflush(stderr);
+        Sleep(work->injectedInstallDelayMs);
+    }
     work->fixture->originalsIntact();
     assert(!packageRecoveryPending(work->fixture->root));
     std::string error;
-    assert(installPackage(work->fixture->root,work->fixture->package,work->fixture->payloads,&error));
+    fprintf(stderr,"updater_tests: phase=runtime-install-begin root=\"%s\"\n",work->fixture->root.c_str()); fflush(stderr);
+    assert(packageResult("runtime-install",work->fixture->root,
+                         installPackage(work->fixture->root,work->fixture->package,work->fixture->payloads,&error),error));
     work->fixture->promotedIntact();
     return 0;
 }
 static HANDLE startRuntimeImageInstall(RuntimeImageInstall* work) {
     work->attempted=CreateEventA(0,TRUE,FALSE,0); assert(work->attempted);
+    work->admitted=CreateEventA(0,TRUE,FALSE,0); assert(work->admitted);
     HANDLE thread=CreateThread(0,0,runtimeImageInstallThread,work,0,0); assert(thread);
     assert(WaitForSingleObject(work->attempted,10000)==WAIT_OBJECT_0);
     return thread;
 }
 static void finishRuntimeImageInstall(RuntimeImageInstall* work,HANDLE thread) {
-    // All finite waits here detect deadlock only; none infer that another
-    // thread reached a particular instruction from a quiet interval.
-    assert(WaitForSingleObject(thread,10000)==WAIT_OBJECT_0);
+    // Bound actual gate admission, not filesystem transaction latency. The
+    // owning parent's unchanged 30s child deadline still bounds overall success.
+    const DWORD admission=WaitForSingleObject(work->admitted,10000);
+    if(admission!=WAIT_OBJECT_0) {
+        const bool cancelled=InterlockedCompareExchange(&work->installClaim,-1,0)==0;
+        fprintf(stderr,"updater_tests: phase=runtime-admission-failed wait=0x%08lX root=\"%s\" cancelled-unclaimed=%d; %s\n",
+                (unsigned long)admission,work->fixture->root.c_str(),cancelled?1:0,
+                cancelled?"no transaction writer can start":"harvesting claimed worker without terminating its writer"); fflush(stderr);
+        if(cancelled) {
+            // A blocked gate has no writer to harvest. Cancellation permanently
+            // prohibits a late worker from signaling admission or touching files.
+            // Fail the child without unwinding its still-owned work/handles.
+            assert(admission==WAIT_OBJECT_0);
+            abort();
+        }
+    }
+    assert(WaitForSingleObject(thread,INFINITE)==WAIT_OBJECT_0);
     DWORD code=1; assert(GetExitCodeThread(thread,&code) && code==0);
-    assert(CloseHandle(thread)); assert(CloseHandle(work->attempted));
+    assert(CloseHandle(thread)); assert(CloseHandle(work->attempted)); assert(CloseHandle(work->admitted));
+    assert(admission==WAIT_OBJECT_0);
     work->fixture->promotedIntact();
     assertRuntimeLoadsRefused(*work->fixture);
     std::string error;
-    assert(recoverPackage(work->fixture->root,&error));
+    assert(packageResult("runtime-post-install-recovery",work->fixture->root,recoverPackage(work->fixture->root,&error),error));
     assert(!packageRecoveryPending(work->fixture->root));
     work->fixture->promotedIntact();
     assertRuntimeLoadsRefused(*work->fixture); // Cleanup is not a process restart.
 }
-static void runtimeImageUiSettles(bool uiSucceeds) {
+static void runtimeImageUiSettles(bool uiSucceeds,DWORD injectedInstallDelayMs=0) {
     RuntimeImageFixture fixture;
     assert(!runtimeImagesRestartOnly());
-    RuntimeImageInstall work; work.fixture=&fixture; work.loadSettled=0;
+    RuntimeImageInstall work; work.fixture=&fixture; work.attempted=0; work.admitted=0; work.loadSettled=0; work.installClaim=0; work.injectedInstallDelayMs=injectedInstallDelayMs;
     HANDLE thread=startRuntimeImageInstall(&work);
     // The updater has been requested before the first UI attempt. These file
     // checks and admission ordering exercise the real gate, not a mock counter;
@@ -174,7 +256,7 @@ static void runtimeImageUiSettles(bool uiSucceeds) {
 static void runtimeImageCompanionSettles() {
     RuntimeImageFixture fixture;
     assert(guardedFixtureLoad(fixture,true)); // First UI attempt already settled.
-    RuntimeImageInstall work; work.fixture=&fixture; work.loadSettled=0;
+    RuntimeImageInstall work; work.fixture=&fixture; work.attempted=0; work.admitted=0; work.loadSettled=0; work.installClaim=0; work.injectedInstallDelayMs=0;
     HANDLE thread=0;
     {
         RuntimeImageLoadGuard companion; assert(companion.allowed());
@@ -196,7 +278,7 @@ static void runtimeImageRollback(bool incomplete) {
         // Fail after promotion; optionally prevent restoration of one original.
         packageTestFailure(22,incomplete?1:-1);
         std::string error;
-        assert(!installPackage(fixture.root,fixture.package,fixture.payloads,&error));
+        assert(!packageResult("runtime-injected-rollback",fixture.root,installPackage(fixture.root,fixture.package,fixture.payloads,&error),error));
         packageTestFailure(-1,-1);
         if(incomplete) {
             assert(packageRecoveryPending(fixture.root));
@@ -220,13 +302,21 @@ static void runtimeImageRollback(bool incomplete) {
 }
 static void runtimeImageFixtures() {
     char exe[MAX_PATH]; assert(GetModuleFileNameA(0,exe,MAX_PATH));
-    const char* cases[]={"ui-success","ui-failure","companion-held","rollback-complete","rollback-pending"};
+    const char* cases[]={"ui-success","ui-success-slow-install","ui-failure","companion-held","rollback-complete","rollback-pending"};
     for(size_t i=0;i<sizeof(cases)/sizeof(cases[0]);++i)
         child(exe,std::string("--runtime-image-gate ")+cases[i],0);
 }
 int main(int argc,char** argv) {
+    _set_error_mode(_OUT_TO_STDERR); // Child CRT assertions must reach the captured log, not a dialog.
+    fprintf(stderr,"updater_tests: pid=%lu command=%s\n",(unsigned long)GetCurrentProcessId(),GetCommandLineA()); fflush(stderr);
+    if(argc==2 && strcmp(argv[1],"--child-fixtures")==0) {
+        mappedRecoveryFixture(); runtimeImageFixtures();
+        puts("updater_tests: real child fixtures PASS (focused subset, not the full suite)");
+        return 0;
+    }
     if(argc==3 && strcmp(argv[1],"--runtime-image-gate")==0) {
         if(strcmp(argv[2],"ui-success")==0) runtimeImageUiSettles(true);
+        else if(strcmp(argv[2],"ui-success-slow-install")==0) runtimeImageUiSettles(true,12000);
         else if(strcmp(argv[2],"ui-failure")==0) runtimeImageUiSettles(false);
         else if(strcmp(argv[2],"companion-held")==0) runtimeImageCompanionSettles();
         else if(strcmp(argv[2],"rollback-complete")==0) runtimeImageRollback(false);
@@ -240,7 +330,9 @@ int main(int argc,char** argv) {
         std::string payloads[4],hashes[4],error;
         for(int i=0;i<4;++i) { payloads[i]=i==0?readFile(root+"promoted.fixture"):std::string("MZactual-new-")+kComponentNames[i]; hashes[i]=packageHash(payloads[i].data(),payloads[i].size()); }
         PackageManifest m; assert(parsePackageManifest(manifest(hashes),&m,&error));
-        packageTestCrash(26); installPackage(root,m,payloads,&error); return 3;
+        packageTestCrash(26);
+        packageResult("mapped-crash-unexpected-return",root,installPackage(root,m,payloads,&error),error);
+        return 3; // Operation 26 must terminate the real process with 77 instead.
     }
     if(argc==4 && strcmp(argv[1],"--mapped-recover")==0) {
         const std::string root=std::string(argv[2])+"\\", core=root+kComponentNames[0];
@@ -248,10 +340,13 @@ int main(int argc,char** argv) {
         assert(mapped && GetProcAddress(mapped,"GetFileVersionInfoSizeA"));
         assert(packageFileHash(core)==argv[3]);
         bool restart=false; std::string error;
-        assert(!recoverPackageForStartup(root,argv[3],&restart,&error) && restart);
+        const bool recovered=recoverPackageForStartup(root,argv[3],&restart,&error);
+        assert(!packageResult("mapped-startup-first",root,recovered,error,restart) && restart);
         assert(packageFileHash(core)!=argv[3]);
         assert(packageFileHash(core+".quarantine")==argv[3] && packageRecoveryPending(root));
-        restart=false; assert(!recoverPackageForStartup(root,argv[3],&restart,&error) && restart);
+        restart=false;
+        const bool recoveredAgain=recoverPackageForStartup(root,argv[3],&restart,&error);
+        assert(!packageResult("mapped-startup-repeat",root,recoveredAgain,error,restart) && restart);
         // Exit while still mapped; the next process must finish cleanup and start.
         return 0;
     }

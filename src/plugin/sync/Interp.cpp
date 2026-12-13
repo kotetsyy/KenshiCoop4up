@@ -36,6 +36,23 @@ void EntityInterp::clear() {
     haveLast_ = false; lastMode_ = SM_NONE; lastDelay_ = 0;
 }
 
+void EntityInterp::retireSource() {
+    clear();
+    source_ = SourceCapture();
+}
+
+bool EntityInterp::commitPosition(const SourceCapture& source) {
+    if (!source.valid()) return false;
+    if (source_.valid()) {
+        if (!source_.sameSource(source) || source.sequence < source_.sequence)
+            return false;
+        if (source.sequence == source_.sequence && empty()) return false;
+    }
+    clear();
+    source_ = source;
+    return true;
+}
+
 const EntityInterp::Snap& EntityInterp::at(int i) const {
     // ring_ holds the last count_ snapshots; head_ points past the newest.
     int idx = head_ - count_ + i;
@@ -44,7 +61,14 @@ const EntityInterp::Snap& EntityInterp::at(int i) const {
     return ring_[idx];
 }
 
-bool EntityInterp::push(const EntityState& e, unsigned long nowMs, unsigned long arrivalMs) {
+bool EntityInterp::push(const EntityState& e, const SourceCapture& source,
+                        unsigned long nowMs, unsigned long arrivalMs) {
+    // A mapped-clock rebase is not a new source capture. Reject stale/full
+    // captures before they can restart history invalidated by a native placement.
+    if (!source.valid() || (source_.valid() &&
+        (!source_.sameSource(source) || source.sequence <= source_.sequence)))
+        return false;
+
     // Wire v35 (send-stamped snapshots): a re-sent capture carries the SAME
     // stamp and a reordered datagram an OLDER one - recording either would
     // insert a zero/negative-duration segment that flattens the velocity
@@ -111,6 +135,7 @@ bool EntityInterp::push(const EntityState& e, unsigned long nowMs, unsigned long
 
     last_ = e;
     haveLast_ = true;
+    source_ = source;
     return true;
 }
 
@@ -163,7 +188,7 @@ bool EntityInterp::sourceMoving() const {
     return (dx * dx + dy * dy + dz * dz) > 0.0004f; // ~2 cm
 }
 
-bool EntityInterp::latest(EntityState* out, float* vx, float* vy, float* vz) const {
+bool EntityInterp::latest(const InterpConfig& cfg, EntityState* out, float* vx, float* vy, float* vz) const {
     if (!haveLast_ || count_ == 0 || out == 0) return false;
     const Snap& newest = at(count_ - 1);
     *out = last_;
@@ -174,10 +199,12 @@ bool EntityInterp::latest(EntityState* out, float* vx, float* vy, float* vz) con
         if (count_ >= 2) {
             const Snap& prev = at(count_ - 2);
             float dt = (float)(newest.t - prev.t);
-            if (dt > 0.0f) {
-                ex = (newest.x - prev.x) * 1000.0f / dt; // units per second
-                ey = (newest.y - prev.y) * 1000.0f / dt;
-                ez = (newest.z - prev.z) * 1000.0f / dt;
+            const float dx = newest.x - prev.x, dy = newest.y - prev.y, dz = newest.z - prev.z;
+            // A source teleport must not turn into a distant native walk lead.
+            if (dt > 0.0f && dx * dx + dy * dy + dz * dz <= cfg.snapDistSq) {
+                ex = dx * 1000.0f / dt; // units per second
+                ey = dy * 1000.0f / dt;
+                ez = dz * 1000.0f / dt;
             }
         }
         if (vx) *vx = ex;

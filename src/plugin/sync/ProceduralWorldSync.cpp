@@ -25,25 +25,29 @@ bool sameSet(const std::vector<ProceduralObject>& a, const std::vector<Procedura
     }
     return true;
 }
-ProceduralPacket control(u32 owner,u64 world,u32 load,i32 x,i32 z,u8 op,u32 epoch) {
+ProceduralPacket control(u32 owner,u64 world,u32 load,u32 scope,i32 x,i32 z,u8 op,u32 epoch) {
     ProceduralPacket p; memset(&p,0,sizeof(p));
-    p.type=PKT_PROCEDURAL; p.ownerId=owner; p.worldToken=world; p.loadId=load;
+    p.type=PKT_PROCEDURAL; p.ownerId=owner; p.worldToken=world; p.loadId=load; p.scopeId=scope;
     p.regionX=x; p.regionZ=z; p.operation=op; p.epoch=epoch;
     return p;
 }
 void logControl(const char* event,bool host,const ProceduralPacket& p,const char* reason) {
     char line[512];
     _snprintf(line,sizeof(line)-1,
-        "[procworld] %s role=%s world=%I64u load=%u region=%d,%d epoch=%u owner=%u count=%u digest=%08x reason=%s",
+        "[procworld] %s role=%s world=%I64u load=%u region=%d,%d epoch=%u owner=%u count=%u digest=%08x reason=%s scope=%u",
         event,host?"HOST":"JOIN",p.worldToken,p.loadId,p.regionX,p.regionZ,p.epoch,
-        p.ownerId,p.count,p.digest,reason);
+        p.ownerId,p.count,p.digest,reason,p.scopeId);
     line[sizeof(line)-1]=0; logLine(line);
 }
 }
 
 ProceduralWorldSync::Region::Region():loaded(false),wasLoaded(false),censusComplete(false),reconciled(false),
-    requestQueued(false),retirePending(false),epoch(0),lastRequest(0),lastSend(0),pendingReason("") {
+    requestQueued(false),retirePending(false),hostEpochPending(false),epoch(0),retireScope(0),lastRequest(0),lastSend(0),pendingReason("") {
+#ifdef KENSHICOOP_HARNESS
+    lastRemovalDiagnostic=lastCreationDiagnostic=0;
+#endif
     memset(requestedLoads,0,sizeof(requestedLoads));
+    memset(requestedScopes,0,sizeof(requestedScopes));
     memset(acknowledgedEpochs,0,sizeof(acknowledgedEpochs));
 }
 ProceduralWorldSync::ProceduralWorldSync():nativeWorld_(0),world_(0),nextId_(0),load_(0),lastScan_(0),
@@ -68,11 +72,10 @@ bool ProceduralWorldSync::capture(GameWorld* gw,const RegionKey& key,
     if (!complete || n>PROCEDURAL_OBJECTS_MAX) return false;
     for (unsigned i=0;i<n;++i) {
         if (!scratch_[i].procedural && !scratch_[i].replica) {
-            // A transferred save may already contain the HOST's generated
-            // layout bed. Adopt only a positively saved, non-player bed with
-            // the complete matching descriptor. Unmatched saved beds stay
-            // outside this procedural set and can never enter its removal set.
-            bool adopt=false;
+            // Positive saved, non-player beds belong to the HOST authority
+            // set without changing their birth or removal provenance. JOIN
+            // may adopt them only against the complete matching HOST state.
+            bool adopt=host_ && scratch_[i].saved;
             if (wanted && scratch_[i].saved) {
                 for (unsigned j=0;j<wanted->size();++j)
                     if (procedural::sameObject(scratch_[i].object,(*wanted)[j])) { adopt=true; break; }
@@ -107,19 +110,23 @@ void ProceduralWorldSync::updateHostCatalog(GameWorld* gw,const RegionKey& key,R
                 if (!r.used[j] && procedural::samePlacement(r.history[j],r.observed[i])) { found=j; break; }
         }
         if (found==r.history.size()) {
-            if (++nextId_==0) { r.censusComplete=false; return; }
-            r.observed[i].id=nextId_;
+            if (nextId_==~u64(0)) { r.censusComplete=false; return; }
+            r.observed[i].id=++nextId_;
             r.history.push_back(r.observed[i]); r.used.push_back(1);
         } else {
             r.observed[i].id=r.history[found].id;
             r.history[found]=r.observed[i]; r.used[found]=1;
         }
     }
-    const bool changed=!r.epoch || !sameSet(r.objects,r.observed);
+    const bool changed=r.hostEpochPending || !r.epoch || !sameSet(r.objects,r.observed);
     if (changed) {
-        if (++r.epoch==0) { r.censusComplete=false; return; }
+        if (r.epoch==~u32(0)) {
+            r.hostEpochPending=true; r.censusComplete=false; r.reconciled=false; return;
+        }
+        ++r.epoch;
         r.objects=r.observed;
         memset(r.acknowledgedEpochs,0,sizeof(r.acknowledgedEpochs));
+        r.hostEpochPending=false;
     }
     r.bindings.clear();
     for (unsigned i=0;i<r.objects.size();++i) {
@@ -133,9 +140,9 @@ void ProceduralWorldSync::updateHostCatalog(GameWorld* gw,const RegionKey& key,R
     r.reconciled=true;
     if (changed) logCatalog(key,r,r.objects);
 }
-void ProceduralWorldSync::sendSnapshot(NetLink& net,const RegionKey& key,Region& r,u32 requestedLoad) {
-    if (!registryComplete_ || !r.loaded || !r.censusComplete || !r.epoch || !requestedLoad) return;
-    ProceduralPacket p=control(0,world_,requestedLoad,key.x,key.z,PROC_BEGIN,r.epoch);
+void ProceduralWorldSync::sendSnapshot(NetLink& net,const RegionKey& key,Region& r,u32 requestedLoad,u32 requestedScope) {
+    if (!registryComplete_ || !r.loaded || !r.censusComplete || !r.epoch || !requestedLoad || !requestedScope) return;
+    ProceduralPacket p=control(0,world_,requestedLoad,requestedScope,key.x,key.z,PROC_BEGIN,r.epoch);
     p.count=(u32)r.objects.size(); p.digest=procedural::snapshotDigest(r.objects);
     if (!net.queueProcedural(p)) return;
     p.operation=PROC_ROW;
@@ -147,17 +154,12 @@ void ProceduralWorldSync::sendSnapshot(NetLink& net,const RegionKey& key,Region&
     if (net.queueProcedural(p)) r.lastSend=GetTickCount();
 }
 bool ProceduralWorldSync::reconcile(GameWorld* gw,const RegionKey& key,Region& r) {
+    if (!r.snapshot.matchesScope(world_,load_,key.x,key.z,r.localScope.current())) {
+        r.pendingReason="snapshot_scope_mismatch"; return false;
+    }
     if (!r.snapshot.complete()) { r.pendingReason="snapshot_incomplete"; return false; }
     if (!r.censusComplete) { r.pendingReason="native_census_incomplete"; return false; }
     const std::vector<ProceduralObject>& wanted=r.snapshot.objects();
-    // The wire region is a mutation boundary, not just a routing hint. Validate
-    // every descriptor with Kenshi's mapping before removing or creating ANY row.
-    for (unsigned i=0;i<wanted.size();++i) {
-        int x,z;
-        if (!engine::cellAt(gw,wanted[i].x,wanted[i].z,&x,&z) || x!=key.x || z!=key.z) {
-            r.pendingReason="snapshot_row_outside_native_region"; return false;
-        }
-    }
     if (!capture(gw,key,r.observed,&r.native,&wanted)) {
         r.censusComplete=false; r.pendingReason="native_capture_incomplete"; return false;
     }
@@ -167,10 +169,29 @@ bool ProceduralWorldSync::reconcile(GameWorld* gw,const RegionKey& key,Region& r
         bool found=false;
         for (unsigned j=0;j<r.observed.size();++j) {
             if (!r.used[j] && procedural::sameObject(wanted[i],r.observed[j])) {
+                i32 x,z;
+                if (!engine::proceduralRegionAtObject(engine::resolveObjectByHand(r.native[j].hand),&x,&z) ||
+                    x!=key.x || z!=key.z) {
+                    r.pendingReason="native_region_ownership_unresolved"; return false;
+                }
                 r.used[j]=1; r.observed[j].id=wanted[i].id; found=true; break;
             }
         }
-        if (!found) missing=true;
+        if (!found) {
+            // A full match in this region's complete native registry is
+            // ownership proof, including saved/nested beds whose world point
+            // maps elsewhere. Missing rows instead need native placement and
+            // resolved parent proof before ANY removal or creation.
+            i32 x,z;
+            const char* failure=0;
+            if (!engine::proceduralBedCreationRegion(gw,wanted[i],&x,&z,&failure)) {
+                r.pendingReason=failure; return false;
+            }
+            if (x!=key.x || z!=key.z) {
+                r.pendingReason="snapshot_row_outside_native_region"; return false;
+            }
+            missing=true;
+        }
     }
     // Preflight the ENTIRE removal set before changing anything. A partial
     // snapshot, saved bed, occupied prop or unsafe native reference never culls.
@@ -178,6 +199,25 @@ bool ProceduralWorldSync::reconcile(GameWorld* gw,const RegionKey& key,Region& r
     for (unsigned j=0;j<r.native.size();++j) if (!r.used[j]) {
         extra=true;
         if ((!r.native[j].procedural && !r.native[j].replica) || !r.native[j].safeToRemove) {
+#ifdef KENSHICOOP_HARNESS
+            const u32 now=GetTickCount();
+            if (!r.lastRemovalDiagnostic || now-r.lastRemovalDiagnostic>=REQUEST_MS) {
+                r.lastRemovalDiagnostic=now;
+                const engine::ProceduralBedRead& row=r.native[j];
+                char line[1600];
+                _snprintf(line,sizeof(line)-1,
+                    "[procworld] EXTRA_REMOVAL_BLOCKED role=%s world=%I64u load=%u region=%d,%d wantedEpoch=%u snapshotComplete=%d snapshotCount=%u snapshotDigest=%08x nativeCount=%u row=%u hand=%u,%u,%u,%u,%u id=%I64u sid='%.47s' position=%.9g,%.9g,%.9g procedural=%d replica=%d saved=%d creationUnsafe=%s safeToRemove=%d firstBlocker=%s eligibility=%s laterPredicates=not_observed destructionPreflight=not_observed",
+                    host_?"HOST":"JOIN",world_,load_,key.x,key.z,r.snapshot.epoch(),
+                    r.snapshot.complete()?1:0,(unsigned)wanted.size(),r.snapshot.digest(),
+                    (unsigned)r.native.size(),j,row.hand[0],row.hand[1],row.hand[2],row.hand[3],row.hand[4],
+                    row.object.id,row.object.sid,row.object.x,row.object.y,row.object.z,
+                    row.procedural?1:0,row.replica?1:0,row.saved?1:0,
+                    row.creationUnsafe<0?"not_observed":(row.creationUnsafe?"true":"false"),
+                    row.safeToRemove?1:0,row.removalBlocker?row.removalBlocker:"not_observed",
+                    row.procedural && row.creationUnsafe==0?"observed_until_first_blocker":"not_observed");
+                line[sizeof(line)-1]=0; logLine(line);
+            }
+#endif
             r.pendingReason="extra_bed_not_safe_to_remove"; return false;
         }
     }
@@ -193,9 +233,35 @@ bool ProceduralWorldSync::reconcile(GameWorld* gw,const RegionKey& key,Region& r
         for (unsigned i=0;i<wanted.size();++i) {
             if (hasId(r.observed,wanted[i].id)) continue;
             unsigned int hand[5]={0};
-            if (!engine::createProceduralBed(gw,wanted[i],world_,r.snapshot.epoch(),hand)) {
+            const char** failureOutput=0;
+#ifdef KENSHICOOP_HARNESS
+            const char* failureReason=0;
+            failureOutput=&failureReason;
+#endif
+            if (!engine::createProceduralBed(gw,wanted[i],r.snapshot,world_,hand,failureOutput)) {
+#ifdef KENSHICOOP_HARNESS
+                const u32 now=GetTickCount();
+                if (!r.lastCreationDiagnostic || now-r.lastCreationDiagnostic>=REQUEST_MS) {
+                    r.lastCreationDiagnostic=now;
+                    char line[512];
+                    _snprintf(line,sizeof(line)-1,
+                        "[procworld] CREATE_FAILED role=%s world=%I64u load=%u region=%d,%d wantedEpoch=%u id=%I64u snapshotComplete=%d snapshotCount=%u snapshotDigest=%08x stageReason=%s",
+                        host_?"HOST":"JOIN",world_,load_,key.x,key.z,r.snapshot.epoch(),wanted[i].id,
+                        r.snapshot.complete()?1:0,(unsigned)wanted.size(),r.snapshot.digest(),
+                        failureReason?failureReason:"not_observed");
+                    line[sizeof(line)-1]=0; logLine(line);
+                }
+#endif
                 r.pendingReason="native_create_failed"; return false;
             }
+#ifdef KENSHICOOP_HARNESS
+            char created[384];
+            _snprintf(created,sizeof(created)-1,
+                "[procworld] CREATE_SUCCEEDED role=%s world=%I64u load=%u region=%d,%d epoch=%u id=%I64u hand=%u,%u,%u,%u,%u snapshotCount=%u readback=matched certification=pending_native_recapture",
+                host_?"HOST":"JOIN",world_,load_,key.x,key.z,r.snapshot.epoch(),wanted[i].id,
+                hand[0],hand[1],hand[2],hand[3],hand[4],(unsigned)wanted.size());
+            created[sizeof(created)-1]=0; logLine(created);
+#endif
         }
         r.pendingReason="waiting_for_native_creation";
         return false; // re-read real engine state before binding/ACK
@@ -227,7 +293,7 @@ void ProceduralWorldSync::update(GameWorld* gw,NetLink& net,Inbound& inbound,
     if (!connected) { if (world_) reset(); return; }
     if (!worldLive || !gw || !loadId || !engine::proceduralWorldHooksReady()) {
         if (active_ || registryState_!=-2) {
-            logControl("SCOPE_INACTIVE",host,control(0,world_,loadId,0,0,0,0),
+            logControl("SCOPE_INACTIVE",host,control(0,world_,loadId,0,0,0,0,0),
                 !worldLive?"world_not_live":(!gw?"native_world_missing":(!loadId?"load_id_missing":"procedural_hooks_not_ready")));
             engine::clearProceduralRegionReadiness();
         }
@@ -239,7 +305,7 @@ void ProceduralWorldSync::update(GameWorld* gw,NetLink& net,Inbound& inbound,
     const u64 world=net.currentWorldToken();
     if (!world) {
         if (active_ || registryState_!=-3) {
-            logControl("SCOPE_INACTIVE",host,control(0,world_,loadId,0,0,0,0),"world_token_unavailable");
+            logControl("SCOPE_INACTIVE",host,control(0,world_,loadId,0,0,0,0,0),"world_token_unavailable");
             engine::clearProceduralRegionReadiness();
         }
         registryComplete_=false; active_=false; lastScan_=0; registryState_=-3;
@@ -255,11 +321,14 @@ void ProceduralWorldSync::update(GameWorld* gw,NetLink& net,Inbound& inbound,
         engine::clearProceduralRegionReadiness();
         for (Regions::iterator it=regions_.begin();it!=regions_.end();++it) {
             Region& r=it->second;
-            r.reconciled=false; r.lastRequest=0;
-            r.loaded=false; r.pendingReason="";
-            r.requestQueued=false; r.retirePending=false;
-            r.snapshot.reset(world_,load_,it->first.x,it->first.z);
+            r.reconciled=false; r.censusComplete=false; r.lastRequest=0; r.lastSend=0;
+            r.loaded=r.wasLoaded=false; r.pendingReason=""; r.hostEpochPending=true;
+            r.requestQueued=false; r.retirePending=false; r.retireScope=0;
+            r.localScope=procedural::LocalRegionScope();
+            r.snapshot.reset(world_,load_,it->first.x,it->first.z,0);
+            r.bindings.clear();
             memset(r.requestedLoads,0,sizeof(r.requestedLoads));
+            memset(r.requestedScopes,0,sizeof(r.requestedScopes));
             memset(r.acknowledgedEpochs,0,sizeof(r.acknowledgedEpochs));
         }
     }
@@ -268,9 +337,9 @@ void ProceduralWorldSync::update(GameWorld* gw,NetLink& net,Inbound& inbound,
     incoming_.clear(); inbound.drainProcedural(incoming_);
     if (host) for (u32 id=1;id<MAX_PLAYERS;++id) {
         if (status.memberMask&(1u<<id)) continue;
-        peerScopes_[id].reset(world_,load_);
+        peerScopes_[id].clearMembership();
         for (Regions::iterator it=regions_.begin();it!=regions_.end();++it) {
-            it->second.requestedLoads[id]=0; it->second.acknowledgedEpochs[id]=0;
+            it->second.requestedLoads[id]=0; it->second.requestedScopes[id]=0; it->second.acknowledgedEpochs[id]=0;
         }
     }
     const u32 now=GetTickCount();
@@ -278,51 +347,105 @@ void ProceduralWorldSync::update(GameWorld* gw,NetLink& net,Inbound& inbound,
     if (!nativeCensus_.current(nativeRevision)) scopeCommitted_=false;
     const bool scan=!lastScan_ || now-lastScan_>=SCAN_MS;
     if (scan) {
+        // Refresh each requested region once, including ACKed regions. Activation
+        // only renews native demand; the census below still proves loaded/complete.
+        if (host) for (Regions::const_iterator it=regions_.begin();it!=regions_.end();++it) {
+            u32 requesting=0;
+            for (u32 id=1;id<MAX_PLAYERS;++id)
+                if ((status.memberMask&(1u<<id)) && it->second.requestedLoads[id]==load_)
+                    requesting|=1u<<id;
+            if (!requesting) continue;
+            const bool submitted=engine::refreshProceduralRegionDemand(gw,it->first.x,it->first.z);
+            (void)submitted;
+#ifdef KENSHICOOP_NET_DIAG
+            static unsigned demandTrace=0;
+            if (!it->second.loaded && demandTrace<48) {
+                ++demandTrace;
+                char line[320];
+                _snprintf(line,sizeof(line)-1,"[procworld] REGION_DEMAND world=%I64u load=%u region=%d,%d peers=%u previouslyLoaded=0 callCompleted=%d certification=pending_native_census",
+                          world_,load_,it->first.x,it->first.z,requesting,submitted?1:0);
+                line[sizeof(line)-1]=0; logLine(line);
+            }
+#endif
+        }
         nativeCensus_.begin(nativeRevision);
         lastScan_=now;
         for (Regions::iterator it=regions_.begin();it!=regions_.end();++it) {
-            it->second.wasLoaded=it->second.loaded; it->second.loaded=false;
+            it->second.wasLoaded=it->second.loaded; it->second.loaded=false; it->second.censusComplete=false;
         }
         engine::ProceduralRegionRead loaded[256]; bool complete=false;
         const unsigned n=engine::enumerateProceduralRegions(gw,loaded,256,&complete);
+        const bool membershipComplete=complete && n<=256;
         registryComplete_=complete && n>0 && n<=256;
-        if (registryState_!=(registryComplete_?1:0)) {
-            registryState_=registryComplete_?1:0;
-            ProceduralPacket census=control(net.localId(),world_,load_,0,0,0,0); census.count=n;
-            logControl("SCOPE_CENSUS",host,census,registryComplete_?"complete":"native_region_registry_incomplete");
-        }
         for (unsigned i=0;i<n && i<256;++i) {
             const RegionKey key(loaded[i].x,loaded[i].z);
             if (!procedural::managedBedRegion(key.x,key.z)) continue;
             Region& r=regions_[key];
-            r.loaded=true; r.censusComplete=loaded[i].complete;
-            // Never let a recycled native hand inherit a previous incarnation's
-            // logical identity. Full descriptors in history survive streaming.
-            if (!r.wasLoaded) r.bindings.clear();
+            r.loaded=true;
+            const u32 previousScope=r.localScope.current();
+            const bool restarted=r.localScope.observe(true,loaded[i].sourceLoadEpoch);
+            r.censusComplete=loaded[i].complete && r.localScope.current()!=0;
+            // A positive native witness changing (or becoming unavailable)
+            // invalidates local authority even if absence fell between scans.
+            if (restarted) {
+                r.bindings.clear(); r.reconciled=false; r.lastRequest=0; r.lastSend=0;
+                scopeCommitted_=false;
+                engine::setProceduralRegionReady(key.x,key.z,false);
+                if (host) {
+                    r.hostEpochPending=true;
+                    memset(r.acknowledgedEpochs,0,sizeof(r.acknowledgedEpochs));
+                } else {
+                    if (r.requestQueued) { r.retirePending=true; r.retireScope=previousScope; }
+                    r.requestQueued=false;
+                    r.snapshot.reset(world_,load_,key.x,key.z,r.localScope.current());
+                }
+            }
             if (host && r.censusComplete) updateHostCatalog(gw,key,r);
         }
+        bool membershipChanged=false;
         for (Regions::iterator it=regions_.begin();it!=regions_.end();++it) {
             Region& r=it->second;
-            if (r.loaded!=r.wasLoaded)
+            // An incomplete registry cannot prove a coordinate disappeared.
+            if (!membershipComplete && !r.loaded) r.loaded=r.wasLoaded;
+            if (membershipComplete && !r.loaded) {
+                const u32 previousScope=r.localScope.current();
+                r.localScope.observe(false,0);
+                if (!host && r.requestQueued) {
+                    r.retirePending=true; r.retireScope=previousScope; r.requestQueued=false;
+                }
+            }
+            // A complete absence retires peer ACKs even when the returned
+            // descriptors match. Keep this pending through incomplete reloads.
+            if (host && membershipComplete && !r.loaded) r.hostEpochPending=true;
+            if (r.loaded!=r.wasLoaded) {
+                membershipChanged=true;
+                if (!host) scopeCommitted_=false;
                 logControl(r.loaded?"REGION_LOADED":"REGION_UNLOADED",host,
-                    control(0,world_,load_,it->first.x,it->first.z,0,r.epoch),"native_membership");
+                    control(0,world_,load_,r.localScope.current(),it->first.x,it->first.z,0,r.epoch),"native_membership");
+            }
             if (!registryComplete_ || !r.loaded || !r.censusComplete) {
                 const char* reason=r.loaded?"native_census_incomplete":"region_unloaded";
                 if (strcmp(r.pendingReason,reason)) {
                     r.pendingReason=reason;
-                    logControl("PENDING",host,control(0,world_,load_,it->first.x,it->first.z,0,r.epoch),reason);
+                    logControl("PENDING",host,control(0,world_,load_,r.localScope.current(),it->first.x,it->first.z,0,r.epoch),reason);
                 }
             }
             if (!registryComplete_ || !r.loaded || !r.censusComplete) {
                 if (!host && (r.loaded || r.requestQueued)) scopeCommitted_=false;
                 r.reconciled=false;
                 engine::setProceduralRegionReady(it->first.x,it->first.z,false);
-                if (!r.loaded && !host) {
-                    if (r.requestQueued) r.retirePending=true;
-                    r.snapshot.reset(world_,load_,it->first.x,it->first.z);
+                if (membershipComplete && !r.loaded && !host) {
+                    r.snapshot.reset(world_,load_,it->first.x,it->first.z,0);
                     r.bindings.clear(); r.lastRequest=0;
                 }
             }
+        }
+        // Delimit the complete scan only after all native membership deltas.
+        // Equal counts before those deltas do not identify the same region set.
+        if (membershipChanged || registryState_!=(registryComplete_?1:0)) {
+            registryState_=registryComplete_?1:0;
+            ProceduralPacket census=control(net.localId(),world_,load_,0,0,0,0,0); census.count=n;
+            logControl("SCOPE_CENSUS_END",host,census,registryComplete_?"complete":"native_region_registry_incomplete");
         }
     }
     for (std::deque<InboundProcedural>::const_iterator it=incoming_.begin();it!=incoming_.end();++it) {
@@ -330,7 +453,7 @@ void ProceduralWorldSync::update(GameWorld* gw,NetLink& net,Inbound& inbound,
         if (p.worldToken!=world_ || p.loadId!=load_ || p.ownerId!=it->ownerId) continue;
         if (p.operation!=PROC_SCOPE_COMMIT && !procedural::managedBedRegion(p.regionX,p.regionZ)) continue;
         if (host) {
-            if (!p.ownerId || p.ownerId>=MAX_PLAYERS) continue;
+            if (!p.ownerId || p.ownerId>=MAX_PLAYERS || !(status.memberMask&(1u<<p.ownerId))) continue;
             if (p.operation==PROC_SCOPE_COMMIT) {
                 const bool committed=peerScopes_[p.ownerId].committed();
                 if (peerScopes_[p.ownerId].accept(p) && !committed)
@@ -343,12 +466,15 @@ void ProceduralWorldSync::update(GameWorld* gw,NetLink& net,Inbound& inbound,
                 Region& r=regions_[key];
                 if (p.operation==PROC_RETIRE) {
                     if (r.requestedLoads[p.ownerId]) logControl("RETIRE",host,p,"removed_ack_obligation");
-                    r.requestedLoads[p.ownerId]=0;
+                    r.requestedLoads[p.ownerId]=0; r.requestedScopes[p.ownerId]=0;
                     r.acknowledgedEpochs[p.ownerId]=0;
                 } else {
-                    if (r.requestedLoads[p.ownerId]!=p.loadId) logControl("REQUEST",host,p,"current_membership");
-                    r.requestedLoads[p.ownerId]=p.loadId;
-                    sendSnapshot(net,key,r,p.loadId);
+                    if (r.requestedLoads[p.ownerId]!=p.loadId || r.requestedScopes[p.ownerId]!=p.scopeId) {
+                        logControl("REQUEST",host,p,"current_membership");
+                        r.acknowledgedEpochs[p.ownerId]=0;
+                    }
+                    r.requestedLoads[p.ownerId]=p.loadId; r.requestedScopes[p.ownerId]=p.scopeId;
+                    sendSnapshot(net,key,r,p.loadId,p.scopeId);
                 }
                 continue;
             }
@@ -356,7 +482,8 @@ void ProceduralWorldSync::update(GameWorld* gw,NetLink& net,Inbound& inbound,
             if (found==regions_.end()) continue;
             Region& r=found->second;
             if (p.operation==PROC_ACK && registryComplete_ && r.loaded && r.censusComplete &&
-                r.requestedLoads[p.ownerId]==p.loadId && p.epoch==r.epoch &&
+                peerScopes_[p.ownerId].matches(p) && r.requestedLoads[p.ownerId]==p.loadId &&
+                r.requestedScopes[p.ownerId]==p.scopeId && p.epoch && p.epoch==r.epoch &&
                 p.count==r.objects.size() && p.digest==procedural::snapshotDigest(r.objects)) {
                 if (r.acknowledgedEpochs[p.ownerId]!=p.epoch) logControl("ACK",host,p,"exact_snapshot");
                 r.acknowledgedEpochs[p.ownerId]=p.epoch;
@@ -367,9 +494,9 @@ void ProceduralWorldSync::update(GameWorld* gw,NetLink& net,Inbound& inbound,
         if (found==regions_.end() || !found->second.loaded) continue;
         Region& r=found->second;
         if (p.ownerId==0 && (p.operation==PROC_BEGIN || p.operation==PROC_ROW || p.operation==PROC_END)) {
-            if (!r.snapshot.epoch()) r.snapshot.reset(world_,load_,p.regionX,p.regionZ);
             const bool wasComplete=r.snapshot.complete();
             const u32 previousEpoch=r.snapshot.epoch();
+            if (!r.requestQueued || !r.localScope.current() || p.scopeId!=r.localScope.current()) continue;
             r.snapshot.accept(p);
             if (p.operation==PROC_BEGIN && previousEpoch!=r.snapshot.epoch())
                 logControl("SNAPSHOT_BEGIN",host,p,"receiving");
@@ -385,21 +512,23 @@ void ProceduralWorldSync::update(GameWorld* gw,NetLink& net,Inbound& inbound,
     for (Regions::iterator it=regions_.begin();it!=regions_.end();++it) {
         Region& r=it->second;
         if (!host && r.retirePending) {
-            ProceduralPacket retire=control(net.localId(),world_,load_,it->first.x,it->first.z,PROC_RETIRE,0);
+            ProceduralPacket retire=control(net.localId(),world_,load_,r.retireScope,it->first.x,it->first.z,PROC_RETIRE,0);
             if (!net.queueProcedural(retire)) { scopeCommitted_=false; continue; }
-            r.retirePending=false; r.requestQueued=false;
+            peerScopes_[0].accept(retire);
+            r.retirePending=false; r.retireScope=0;
             logControl("RETIRE",host,retire,"queued_after_native_unload");
         }
-        if (!registryComplete_ || !r.loaded || !r.censusComplete) continue;
+        if (!registryComplete_ || !r.loaded || !r.censusComplete || !r.localScope.current()) continue;
         if (host) {
             for (u32 id=1;id<MAX_PLAYERS;++id)
                 if (r.requestedLoads[id]==load_ && r.acknowledgedEpochs[id]!=r.epoch &&
-                    (!r.lastSend || now-r.lastSend>=REQUEST_MS)) sendSnapshot(net,it->first,r,load_);
+                    (!r.lastSend || now-r.lastSend>=REQUEST_MS)) sendSnapshot(net,it->first,r,load_,r.requestedScopes[id]);
             continue;
         }
         if (!r.requestQueued) {
-            ProceduralPacket request=control(net.localId(),world_,load_,it->first.x,it->first.z,PROC_REQUEST,0);
+            ProceduralPacket request=control(net.localId(),world_,load_,r.localScope.current(),it->first.x,it->first.z,PROC_REQUEST,0);
             if (!net.queueProcedural(request)) { r.reconciled=false; scopeCommitted_=false; continue; }
+            peerScopes_[0].accept(request);
             r.requestQueued=true; r.lastRequest=now; scopeCommitted_=false;
             logControl("REQUEST",host,request,"queued_current_membership");
         }
@@ -408,11 +537,11 @@ void ProceduralWorldSync::update(GameWorld* gw,NetLink& net,Inbound& inbound,
         r.reconciled=reconcile(gw,it->first,r);
         if (strcmp(previousReason,r.pendingReason))
             logControl(r.reconciled?"RECONCILED":"PENDING",host,
-                control(net.localId(),world_,load_,it->first.x,it->first.z,0,r.snapshot.epoch()),r.pendingReason);
+                control(net.localId(),world_,load_,r.localScope.current(),it->first.x,it->first.z,0,r.snapshot.epoch()),r.pendingReason);
         if (!r.reconciled) scopeCommitted_=false;
         if (r.reconciled) {
             if (!previouslyReady || !r.snapshot.acknowledged()) {
-                ProceduralPacket ack=control(net.localId(),world_,load_,it->first.x,it->first.z,PROC_ACK,r.epoch);
+                ProceduralPacket ack=control(net.localId(),world_,load_,r.localScope.current(),it->first.x,it->first.z,PROC_ACK,r.epoch);
                 ack.count=(u32)r.objects.size(); ack.digest=procedural::snapshotDigest(r.objects);
                 if (net.queueProcedural(ack)) {
                     r.snapshot.markAcknowledged();
@@ -426,8 +555,10 @@ void ProceduralWorldSync::update(GameWorld* gw,NetLink& net,Inbound& inbound,
         }
         engine::setProceduralRegionReady(it->first.x,it->first.z,r.reconciled);
         if (!r.reconciled && (!r.lastRequest || now-r.lastRequest>=REQUEST_MS)) {
-            ProceduralPacket request=control(net.localId(),world_,load_,it->first.x,it->first.z,PROC_REQUEST,0);
-            if (net.queueProcedural(request)) { r.lastRequest=now; r.requestQueued=true; }
+            ProceduralPacket request=control(net.localId(),world_,load_,r.localScope.current(),it->first.x,it->first.z,PROC_REQUEST,0);
+            if (net.queueProcedural(request)) {
+                peerScopes_[0].accept(request); r.lastRequest=now; r.requestQueued=true;
+            }
         }
     }
     nativeCensus_.finish(registryComplete_,engine::proceduralOriginRevision());
@@ -437,7 +568,8 @@ void ProceduralWorldSync::update(GameWorld* gw,NetLink& net,Inbound& inbound,
         return; // Never commit a loaded set assembled across native generation.
     }
     if (!host && registryComplete_ && !scopeCommitted_) {
-        ProceduralPacket commit=control(net.localId(),world_,load_,0,0,PROC_SCOPE_COMMIT,0);
+        ProceduralPacket commit=control(net.localId(),world_,load_,0,0,0,PROC_SCOPE_COMMIT,0);
+        commit.digest=peerScopes_[0].digest();
         bool queued=true;
         for (Regions::const_iterator it=regions_.begin();it!=regions_.end();++it) {
             const Region& r=it->second;
@@ -542,7 +674,8 @@ int ProceduralWorldSync::resolveFixture(const FixturePacket& p,unsigned int out[
                 candidate.flags=0;
                 if (p.poseFlags&POSE_FIXTURE_OWNER_PRESENT) candidate.flags|=PROC_OWNER;
                 if (p.poseFlags&POSE_FIXTURE_OUTSIDE) candidate.flags|=PROC_OUTSIDE;
-                if (p.town.index || p.town.serial) candidate.flags|=PROC_TOWN;
+                // The validated parent anchor also covers zero-index TOWN/NEST hands.
+                if (p.townSid[0]) candidate.flags|=PROC_TOWN;
                 if (p.inside.index || p.inside.serial) candidate.flags|=PROC_INSIDE;
                 memcpy(candidate.ownerSid,p.ownerSid,sizeof(candidate.ownerSid));
                 memcpy(candidate.townSid,p.townSid,sizeof(candidate.townSid));

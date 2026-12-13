@@ -29,10 +29,10 @@ inline bool nativeValueValid(const ProceduralPacket& v) {
     if(!v.worldToken || !v.loadId || v.count>PROCEDURAL_OBJECTS_MAX ||
        v.operation<PROC_REQUEST || v.operation>PROC_SCOPE_COMMIT)return false;
     if(v.operation==PROC_REQUEST || v.operation==PROC_RETIRE)
-        return !v.epoch && !v.count && !v.digest;
+        return v.scopeId && !v.epoch && !v.count && !v.digest;
     if(v.operation==PROC_SCOPE_COMMIT)
-        return !v.epoch && v.count<=256 && !v.digest && !v.regionX && !v.regionZ;
-    if(!v.epoch)return false;
+        return !v.scopeId && !v.epoch && v.count<=256 && v.digest && !v.regionX && !v.regionZ;
+    if(!v.scopeId || !v.epoch)return false;
     return v.operation!=PROC_ROW || (v.count && nativeValueValid(v.object));
 }
 inline bool nativeValueValid(const EventPacket& v) {
@@ -84,19 +84,43 @@ inline bool nativeValueValid(const WorldPickupPacket& v) {
     if(v.refDropId && v.refDropOwnerId>=MAX_PLAYERS)return false;
     return true;
 }
+inline bool nativeCanonicalText(const char* text,unsigned size) {
+    const char* end=(const char*)memchr(text,0,size);
+    if (!end) return false;
+    for (const char* p=end+1;p<text+size;++p) if (*p) return false;
+    return true;
+}
 inline bool nativeValueValid(const InvXferPacket& v) {
     if(!memchr(v.stringID,0,sizeof(v.stringID)))return false;
     if(!memchr(v.manufacturer,0,sizeof(v.manufacturer)))return false;
     if(!memchr(v.material,0,sizeof(v.material)))return false;
-    if(v.operation>INV_OP_EXTRACT)return false;
+    if(v.operation>INV_OP_WORLD_PICKUP)return false;
     if(v.operation!=INV_OP_TRANSFER && (!v.xferId || !v.quantity || !v.sourceRevision || !v.stringID[0]))return false;
     if((v.operation==INV_OP_BUY || v.operation==INV_OP_SELL) &&
        (v.quotedTotal<0 || !v.actorRevision))return false;
-    return true;
+    if(v.operation==INV_OP_WORLD_PICKUP)
+        return v.worldToken && v.worldObjectId && v.worldLoadId && v.worldScopeId &&
+            v.worldDigest && v.worldActorDigest && v.actorRevision && !v.quotedTotal &&
+            !v.contentsPresent && !v.contentsCount &&
+            !(v.sType|v.sContainer|v.sContainerSerial|v.sIndex|v.sSerial) &&
+            v.dType==1 && (v.dIndex|v.dSerial) && v.itemType==4 &&
+            v.worldRegionX>=0 && v.worldRegionX<64 && v.worldRegionZ>=0 && v.worldRegionZ<64 &&
+            nativeCanonicalText(v.stringID,sizeof(v.stringID)) &&
+            nativeCanonicalText(v.manufacturer,sizeof(v.manufacturer)) &&
+            nativeCanonicalText(v.material,sizeof(v.material));
+    return !v.worldToken && !v.worldObjectId && !v.worldLoadId && !v.worldScopeId &&
+        !v.worldDigest && !v.worldActorDigest && !v.worldRegionX && !v.worldRegionZ;
 }
 inline bool nativeValueValid(const InvXferAckPacket& v) {
     if(v.xferOwnerId>=MAX_PLAYERS || v.verdict>XFER_ACK_PARTIAL || v.applied>v.requested)return false;
-    if(v.operation>INV_OP_EXTRACT || v.wallet< -1)return false;
+    if(v.operation>INV_OP_WORLD_PICKUP || v.wallet< -1)return false;
+    if(v.operation==INV_OP_WORLD_PICKUP)
+        return v.wallet==-1 && v.xferId && v.requested && v.worldToken && v.worldLoadId &&
+            !v.contentsPresent && !v.contentsCount &&
+            (v.applied==0 ? v.verdict==XFER_ACK_REJECT && !v.worldCheckpoint && !v.worldEpoch && !v.worldDigest :
+                v.applied==v.requested && v.verdict==XFER_ACK_ACCEPT &&
+                v.worldCheckpoint && v.worldEpoch && v.worldDigest);
+    if(v.worldCheckpoint || v.worldEpoch || v.worldDigest || v.worldToken || v.worldLoadId)return false;
     return true;
 }
 inline bool nativeValueValid(const MedPartEntry& v) {
@@ -174,12 +198,15 @@ inline bool nativeValueValid(const FixturePacket& v) {
     if(!nativeFinite(v.heading) || !nativeFinite(v.townX) || !nativeFinite(v.townY) || !nativeFinite(v.townZ) ||
        !nativeFinite(v.insideX) || !nativeFinite(v.insideY) || !nativeFinite(v.insideZ))return false;
     if(v.poseFlags & ~(POSE_FIXTURE_VALID | POSE_FIXTURE_OWNER_PRESENT | POSE_FIXTURE_OUTSIDE))return false;
+    // Fixture town anchors use native TownBase identity, not actor index/serial.
+    const bool townPresent=(v.town.type|v.town.container|v.town.containerSerial|v.town.index|v.town.serial)!=0;
+    if(townPresent && v.town.type!=13 && v.town.type!=85)return false; // TOWN / NEST
     if(!v.poseFlags) return (!v.poseActor.resolvable() || v.sid[0]) &&
-        !v.ownerSid[0] && !v.town.resolvable() && !v.townSid[0] &&
+        !v.ownerSid[0] && !townPresent && !v.townSid[0] &&
         !v.inside.resolvable() && !v.insideSid[0];
     if(!(v.poseFlags & POSE_FIXTURE_VALID) || !v.poseActor.resolvable() || !v.sid[0])return false;
     if(((v.poseFlags & POSE_FIXTURE_OWNER_PRESENT)!=0) != (v.ownerSid[0]!=0))return false;
-    return v.town.resolvable() == (v.townSid[0]!=0) && v.inside.resolvable() == (v.insideSid[0]!=0);
+    return townPresent == (v.townSid[0]!=0) && v.inside.resolvable() == (v.insideSid[0]!=0);
 }
 inline bool nativeValueValid(const BuildPlacePacket& v) {
     if(!memchr(v.sid,0,sizeof(v.sid)))return false;

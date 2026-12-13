@@ -242,7 +242,8 @@ std::vector<u8>  g_recvSeen;           // fileIdx touched at least once
 unsigned long    g_recvStartTick = 0;
 
 // Scenario gate accessors' backing state.
-u32 g_lastSentXferId  = 0;
+SentSave g_lastSent;
+std::string g_lastCommitName;
 int g_lastCommitResult = -1;
 u32 g_commitSeq        = 0; // bumps on every DONE handled (protocol 32 latch)
 
@@ -367,7 +368,7 @@ void armWatch(const std::string& name) {
 bool watching() { return g_watchArmed; }
 
 int tickWatch(unsigned int* outFiles, unsigned __int64* outBytes,
-              unsigned long* outWaitedMs) {
+              unsigned long* outWaitedMs,SaveWatchProof proof) {
     if (!g_watchArmed) return -1;
     unsigned long now = GetTickCount();
     if (outWaitedMs) *outWaitedMs = now - g_watchArmTick;
@@ -388,10 +389,10 @@ int tickWatch(unsigned int* outFiles, unsigned __int64* outBytes,
                            (bytes != g_watchBaseBytes) ||
                            (latest > g_watchBaseWrite);
     if (!g_watchChangeSeen) {
-        if (differsFromBase) {
+        if (differsFromBase || proof==WATCH_NATIVE_COMPLETE) {
             g_watchChangeSeen = true;
             g_watchLastChange = now;
-            // Track "still changing" from this new state onward.
+            // A completed native copy may preserve the entire baseline.
             g_watchBaseFiles = files;
             g_watchBaseBytes = bytes;
             g_watchBaseWrite = latest;
@@ -410,7 +411,7 @@ int tickWatch(unsigned int* outFiles, unsigned __int64* outBytes,
     }
     // Stable since the last change: complete once the settle window elapses
     // AND the folder holds a loadable core (quick.save).
-    if (now - g_watchLastChange >= WATCH_SETTLE_MS) {
+    if (proof!=WATCH_WAIT_NATIVE && now - g_watchLastChange >= WATCH_SETTLE_MS) {
         DWORD qs = GetFileAttributesW(widePath(pathJoin(g_watchFolder, "quick.save")).c_str());
         if (qs != INVALID_FILE_ATTRIBUTES) {
             // Portrait gate (protocol 36): the atlas is written late; hold a
@@ -562,7 +563,7 @@ bool tickSend(NetLink& net, u32 localId) {
                   g_sendXferId, (unsigned)g_sendFiles.size(), g_sendSentBytes,
                   GetTickCount() - g_sendStartTick);
         b[sizeof(b) - 1] = '\0'; coop::logLine(b);
-        g_lastSentXferId = g_sendXferId;
+        g_lastSent.sent(g_sendXferId, g_sendName);
         g_sendActive = false;
         g_sendFiles.clear();
         return true;
@@ -572,10 +573,11 @@ bool tickSend(NetLink& net, u32 localId) {
 
 #endif // !KENSHICOOP_PROTOTEST (sender)
 
-u32 lastSentXferId()  { return g_lastSentXferId; }
+const SentSave& lastSentSave() { return g_lastSent; }
+u32 lastSentXferId()  { return g_lastSent.id; }
 int lastCommitResult() { return g_lastCommitResult; }
 u32 commitSeq()        { return g_commitSeq; }
-std::string lastCommitName() { return g_recvName; }
+std::string lastCommitName() { return g_lastCommitName; }
 
 // Receive progress (join, for the F2 loading indicator).
 bool             receiving()      { return g_recvActive; }
@@ -583,11 +585,7 @@ unsigned __int64 recvBytes()      { return g_recvBytes; }
 unsigned __int64 recvTotalBytes() { return g_recvTotalBytes; }
 u16              recvFileCount()  { return g_recvFileCount; }
 
-static u32 g_lastAckXferId = 0;
-static int g_lastAckOk     = -1;
-void noteAck(u32 xferId, int ok) { g_lastAckXferId = xferId; g_lastAckOk = ok; }
-u32  lastAckXferId() { return g_lastAckXferId; }
-int  lastAckOk()     { return g_lastAckOk; }
+void noteAck(u32 xferId, int ok) { g_lastSent.acknowledge(xferId, ok); }
 
 #ifndef KENSHICOOP_PROTOTEST
 void abortAll() {
@@ -751,6 +749,7 @@ int onSaveDone(const SaveDoneHeader& d, const u32* crcs,
     b[sizeof(b) - 1] = '\0';
     if (ok) coop::logLine(b); else coop::logErrLine(b);
     g_lastCommitResult = ok ? 1 : 0;
+    g_lastCommitName = g_recvName;
     ++g_commitSeq;
     return ok ? 1 : 0;
 }

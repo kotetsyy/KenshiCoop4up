@@ -36,6 +36,18 @@ try {
     if($env:KENSHICOOP_CELL_AUTH -ne '0'){throw 'Scripted baseline not pinned'}
     [void](Set-CoopDiagEnv @{DiagEnv=@{KENSHICOOP_CELL_AUTH='1'}})
     if($env:KENSHICOOP_CELL_AUTH -ne '1'){throw 'Explicit manifest lost priority'}
+    foreach ($next in @(@{},$null)) {
+        [void](Set-CoopDiagEnv @{DiagEnv=@{
+            KENSHICOOP_OUTSIDE_NATIVE_TOWN='1'
+            KENSHICOOP_OUTSIDE_NATIVE_BED_DESCRIPTOR=(Join-Path $root 'prepared-bed.bin')
+            KENSHICOOP_NATIVE_WORK_TRACE='1'
+        }})
+        if($env:KENSHICOOP_NATIVE_WORK_TRACE -cne '1'){throw 'Explicit native work trace was not applied'}
+        [void](Set-CoopDiagEnv $next)
+        if($null -ne [Environment]::GetEnvironmentVariable('KENSHICOOP_OUTSIDE_NATIVE_TOWN')){throw 'Outside town fixture selection leaked into the next scenario or free play'}
+        if($null -ne [Environment]::GetEnvironmentVariable('KENSHICOOP_OUTSIDE_NATIVE_BED_DESCRIPTOR')){throw 'A previous prepared bed target leaked into another scenario or free play'}
+        if($null -ne [Environment]::GetEnvironmentVariable('KENSHICOOP_NATIVE_WORK_TRACE')){throw 'Native work trace leaked into the next scenario or free play'}
+    }
     $environmentState=@{Environment=@{KENSHICOOP_SPIKE='401'}}
     foreach ($none in @(@{Value=$null},@{Value=@()})) {
         $env:KENSHICOOP_MODE='stale'

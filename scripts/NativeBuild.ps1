@@ -43,7 +43,15 @@ function Assert-CoopReceiptFiles($Receipt,[string[]]$Names) {
 function Get-CoopDigest([string]$Kind) {
     $repo=$script:NativeRepo
     $files=Get-CoopInputFiles $Kind
-    $lines=@($files | ForEach-Object { $_.FullName.Substring($repo.Length+1).Replace('\','/')+':'+(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant() })
+    $fileHash=[Security.Cryptography.SHA256]::Create()
+    try {
+        $lines=@(foreach($file in $files){
+            $stream=[IO.File]::OpenRead($file.FullName)
+            try { $digest=[BitConverter]::ToString($fileHash.ComputeHash($stream)).Replace('-','').ToLowerInvariant() }
+            finally { $stream.Dispose() }
+            $file.FullName.Substring($repo.Length+1).Replace('\','/')+':'+$digest
+        })
+    } finally { $fileHash.Dispose() }
     $hash=[Security.Cryptography.SHA256]::Create()
     try { return [BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes(($lines -join "`n")))).Replace('-','').ToLowerInvariant() }
     finally { $hash.Dispose() }

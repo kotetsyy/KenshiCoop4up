@@ -44,7 +44,7 @@ void netLog(const char* msg) {
     OutputDebugStringA("[KenshiCoop/net] ");
     OutputDebugStringA(msg ? msg : "");
     OutputDebugStringA("\n");
-    char buf[256];
+    char buf[1152]; // Same bounded records are used for nonfatal close boundaries.
     _snprintf(buf, sizeof(buf) - 1, "[net] %s", msg ? msg : "");
     buf[sizeof(buf) - 1] = '\0';
     coop::logLine(buf);
@@ -53,7 +53,7 @@ void netErr(const char* msg) {
     OutputDebugStringA("[KenshiCoop/net] ERROR: ");
     OutputDebugStringA(msg ? msg : "");
     OutputDebugStringA("\n");
-    char buf[256];
+    char buf[1152]; // Keep the bounded first-cause record intact in the file log.
     _snprintf(buf, sizeof(buf) - 1, "[net] %s", msg ? msg : "");
     buf[sizeof(buf) - 1] = '\0';
     coop::logErrLine(buf);
@@ -88,7 +88,7 @@ NetStartOptions::NetStartOptions():isHost(true),transport(NET_TRANSPORT_UDP),por
 NetLink::NetLink():isHost_(false),steamMode_(false),port_(0),inbound_(0),providerModule_(0),context_(0),mainThreadId_(0),
     sessionGeneration_(0),providerGeneration_(0),incarnation_(0),sessionToken_(0),worldToken_(0),latestLoadId_(0),latestLoadWorld_(0),localReady_(false),serverConnection_(0),
     outOwner_(0),outStampMs_(0),outEpoch_(0),captureSequence_(0),outSequence_(0),haveOut_(false),publicationBytes_(0),thread_(0),running_(0),stopFlag_(0),myId_(0),sendEpoch_(0),
-    simDelayMs_(0),simJitterMs_(0),simLossPct_(0),receivedBytes_(0),receivedPackets_(0),sentBytes_(0),sentPackets_(0),lastStatsTick_(0) {
+    simDelayMs_(0),simJitterMs_(0),simLossPct_(0),receivedBytes_(0),receivedPackets_(0),sentBytes_(0),sentPackets_(0),lastStatsTick_(0),dropTraceCount_(0),terminalDropTraced_(false) {
     InitializeCriticalSection(&outCs_); InitializeCriticalSection(&nameCs_); InitializeCriticalSection(&debugCs_); InitializeCriticalSection(&statusCs_); InitializeCriticalSection(&pumpCs_);
     memset(ownerIncarnation_,0,sizeof(ownerIncarnation_)); memset(&api_,0,sizeof(api_)); memset(&status_,0,sizeof(status_)); memset(&debugStats_,0,sizeof(debugStats_));
     memset(localName_,0,sizeof(localName_)); memset(peerName_,0,sizeof(peerName_)); memset(pendingBytes_,0,sizeof(pendingBytes_));
@@ -102,6 +102,7 @@ bool NetLink::start(const NetStartOptions& o,Inbound* inbound) {
     mainThreadId_=GetCurrentThreadId(); sessionGeneration_=freshToken(); providerGeneration_=0; incarnation_=freshToken();
     sessionToken_=isHost_?freshToken():0; worldToken_=isHost_?freshToken():0; localReady_=isHost_;
     latestLoadId_=0; latestLoadWorld_=0; InterlockedExchange(&myId_,0);
+    dropTraceCount_=0;terminalDropTraced_=false;
     if ((o.transport!=NET_TRANSPORT_STEAM && o.transport!=NET_TRANSPORT_UDP) || o.port<1 || o.port>65535) {
         setError(NET_ERR_PROVIDER_START,COOP_NET_INVALID,"invalid native start options"); setPhase(NET_FAILED); return false;
     }
@@ -117,6 +118,7 @@ bool NetLink::launchThread() {
     return true;
 }
 void NetLink::stop() {
+    if(thread_ && running_ && !stopFlag_)traceNativeDrop("stop-request",0,1000,"local NetLink::stop");
     if(thread_) { InterlockedExchange(&stopFlag_,1); WaitForSingleObject(thread_,INFINITE); CloseHandle(thread_); thread_=0; }
     InterlockedExchange(&running_,0);
     NativeLock nativeLock102_outCs_(&outCs_); publications_.clear(); publicationBytes_=0; out_.clear(); haveOut_=false;
@@ -195,25 +197,132 @@ void NetLink::closeProvider() {
     if(providerModule_) { FreeLibrary(providerModule_); providerModule_=0; }
     memset(&api_,0,sizeof(api_)); nativeLock161_pumpCs_.unlock();
 }
-void NetLink::failQueue() {setError(NET_ERR_QUEUE_FULL,0,"native gameplay queue exhausted; session failed instead of silently dropping reliable events");InterlockedExchange(&stopFlag_,1);setPhase(NET_FAILED);}
+void NetLink::traceNativeDrop(const char* path,u32 connection,int reason,const char* detail,unsigned lane,unsigned type,unsigned bytes,bool terminal) {
+    NativeLock lock(&outCs_);
+    // At most 32 boundary records per start, plus the first terminal failure
+    // even if rejected connections consumed that budget. Never log payloads,
+    // session/invite tokens, or peer-supplied native debug text.
+    if(terminal) {if(terminalDropTraced_)return;terminalDropTraced_=true;}
+    else if(dropTraceCount_>=32)return;
+    const unsigned serial=++dropTraceCount_;
+    if(!connection)connection=serverConnection_;
+    std::map<u32,Peer>::const_iterator found=peers_.find(connection);
+    const Peer* peer=found==peers_.end()?0:&found->second;
+    NetStatus status;copyStatus(&status);
+    char record[1024];
+    _snprintf(record,sizeof(record)-1,
+        "NATIVE_DROP n=%u path=%s conn=%u player=%u reason=%d lane=%u type=%u bytes=%u role=%s phase=%u members=%u "
+        "world=%I64u load=%u epoch=%u localReady=%u peerReady=%u admitted=%u closed=%u ageMs=%lu expectedWorld=%I64u expectedLoad=%u "
+        "pub=%u/%u pending=%u,%u,%u states=%u delayed=%u detail=%.255s",
+        serial,path,connection,peer?peer->playerId:OWNER_ID_ALL,reason,lane,type,bytes,isHost_?"host":"join",(unsigned)status.phase,status.memberMask,
+        worldToken_,latestLoadId_,(u32)sendEpoch_,localReady_?1:0,peer && peer->ready?1:0,peer && peer->admitted?1:0,peer && peer->closed?1:0,
+        peer?GetTickCount()-peer->connectedAt:0,peer?peer->expectedWorld:0,peer?peer->expectedLoadId:0,
+        (unsigned)publications_.size(),publicationBytes_,pendingBytes_[0],pendingBytes_[1],pendingBytes_[2],(unsigned)stateSeen_.size(),(unsigned)delayed_.size(),detail?detail:"none");
+    record[sizeof(record)-1]=0;
+    lock.unlock();
+    if(terminal)netErr(record);else netLog(record);
+    if(terminal && strcmp(path,"pending-lane-limit")==0)tracePendingComposition(serial);
+}
+void NetLink::tracePendingComposition(unsigned serial) {
+    // Failure-only scan: no maintained histogram, payload copies, or heap storage.
+    // The pending-limit caller still owns outCs_; recursive acquisition keeps the
+    // snapshot coherent through logging without provider calls or queue mutation.
+    NativeLock lock(&outCs_);
+    char record[1024];
+    _snprintf(record,sizeof(record)-1,
+        "NATIVE_QUEUE n=%u scope=application-pending units=framed-bytes excludes=incoming,provider,publications "
+        "epoch=%u world=%I64u load=%u localReady=%u typeFormat=type:sessionCount/sessionBytes:worldCount/worldBytes shortType=256",
+        serial,(u32)sendEpoch_,worldToken_,latestLoadId_,localReady_?1:0);
+    record[sizeof(record)-1]=0;netErr(record);
+    for(unsigned lane=0;lane<3;++lane) {
+        u64 laneCount=0,laneBytes=0,omittedCount=0,omittedBytes=0;
+        unsigned detailedPeers=0;
+        for(std::map<u32,std::deque<Pending> >::const_iterator i=pending_[lane].begin();i!=pending_[lane].end();++i) {
+            const std::deque<Pending>& q=i->second;
+            if(q.empty())continue;
+            // Admission bounds live recipients to MAX_JOINS. Keep an explicit
+            // output bound even if that invariant ever breaks; totals stay exact.
+            const bool detail=detailedPeers<MAX_JOINS;
+            struct TypeTotal { unsigned count[2];u64 bytes[2]; };
+            TypeTotal types[257];if(detail)memset(types,0,sizeof(types));
+            u64 peerBytes=0,scopeBytes[2]={0,0},oldEpochBytes=0,otherWorldBytes=0,shortBytes=0;
+            unsigned scopeCount[2]={0,0},oldEpochCount=0,otherWorldCount=0,shortCount=0;
+            u32 epochMin=q.front().epoch,epochMax=epochMin;
+            for(std::deque<Pending>::const_iterator p=q.begin();p!=q.end();++p) {
+                const u64 bytes=(u64)p->bytes.size();peerBytes+=bytes;
+                if(!detail)continue;
+                const unsigned scope=p->world?1:0;
+                ++scopeCount[scope];scopeBytes[scope]+=bytes;
+                if(p->epoch<epochMin)epochMin=p->epoch;if(p->epoch>epochMax)epochMax=p->epoch;
+                if(p->epoch!=(u32)sendEpoch_){++oldEpochCount;oldEpochBytes+=bytes;}
+                unsigned type=256;
+                if(p->bytes.size()>sizeof(NativeFrame)) {
+                    type=p->bytes[sizeof(NativeFrame)];
+                    u64 world;memcpy(&world,&p->bytes[offsetof(NativeFrame,world)],sizeof(world));
+                    if(world!=(p->world?worldToken_:0)){++otherWorldCount;otherWorldBytes+=bytes;}
+                }else {++shortCount;shortBytes+=bytes;}
+                ++types[type].count[scope];types[type].bytes[scope]+=bytes;
+            }
+            laneCount+=(u64)q.size();laneBytes+=peerBytes;
+            if(!detail){omittedCount+=(u64)q.size();omittedBytes+=peerBytes;continue;}
+            ++detailedPeers;
+            const std::map<u32,Peer>::const_iterator found=peers_.find(i->first);
+            const Peer* peer=found==peers_.end()?0:&found->second;
+            _snprintf(record,sizeof(record)-1,
+                "NATIVE_QUEUE_PEER n=%u lane=%u conn=%u player=%u count=%I64u bytes=%I64u "
+                "session=%u/%I64u world=%u/%I64u epochRange=%u,%u otherEpoch=%u/%I64u otherWorld=%u/%I64u short=%u/%I64u "
+                "peerPresent=%u peerReady=%u admitted=%u closed=%u expectedWorld=%I64u expectedLoad=%u",
+                serial,lane,i->first,peer?peer->playerId:OWNER_ID_ALL,(u64)q.size(),peerBytes,
+                scopeCount[0],scopeBytes[0],scopeCount[1],scopeBytes[1],epochMin,epochMax,oldEpochCount,oldEpochBytes,
+                otherWorldCount,otherWorldBytes,shortCount,shortBytes,peer?1:0,peer && peer->ready?1:0,
+                peer && peer->admitted?1:0,peer && peer->closed?1:0,peer?peer->expectedWorld:0,peer?peer->expectedLoadId:0);
+            record[sizeof(record)-1]=0;netErr(record);
+            // Eight nonempty types per bounded record, including a short-frame
+            // bucket. All 256 wire tags are accounted, not just the incoming tag.
+            unsigned entries=0,used=0;
+            for(unsigned type=0;type<257;++type) {
+                if(!types[type].count[0] && !types[type].count[1])continue;
+                if(!entries)used=(unsigned)_snprintf(record,sizeof(record)-1,"NATIVE_QUEUE_TYPES n=%u lane=%u conn=%u",serial,lane,i->first);
+                const int written=_snprintf(record+used,sizeof(record)-1-used," %u:%u/%I64u:%u/%I64u",
+                    type,types[type].count[0],types[type].bytes[0],types[type].count[1],types[type].bytes[1]);
+                // Prefix + eight entries fit even with full-width u64 totals.
+                if(written<0){record[sizeof(record)-1]=0;netErr(record);break;}
+                used+=(unsigned)written;
+                if(++entries==8){record[used]=0;netErr(record);entries=0;}
+            }
+            if(entries){record[used]=0;netErr(record);}
+        }
+        const unsigned cap=lane==SAVE_BULK?4*1024*1024:2*1024*1024;
+        _snprintf(record,sizeof(record)-1,
+            "NATIVE_QUEUE_LANE n=%u lane=%u count=%I64u bytes=%I64u accountedBytes=%u bytesMatch=%u cap=%u "
+            "detailedPeers=%u omittedCount=%I64u omittedBytes=%I64u",
+            serial,lane,laneCount,laneBytes,pendingBytes_[lane],laneBytes==(u64)pendingBytes_[lane]?1:0,cap,detailedPeers,omittedCount,omittedBytes);
+        record[sizeof(record)-1]=0;netErr(record);
+    }
+}
+void NetLink::failQueue(const char* path,u32 connection,unsigned lane,unsigned type,unsigned bytes) {
+    traceNativeDrop(path,connection,NET_ERR_QUEUE_FULL,"fail closed; reliable data not discarded",lane,type,bytes,true);
+    setError(NET_ERR_QUEUE_FULL,0,"native gameplay queue exhausted; session failed instead of silently dropping reliable events");
+    InterlockedExchange(&stopFlag_,1);setPhase(NET_FAILED);
+}
 bool NetLink::queuePayload(const void* data,unsigned size) {
     if(!data || !size || size>COOP_NET_MAX_MESSAGE-sizeof(NativeFrame))return false;
     NativeLock nativeLock169_outCs_(&outCs_);
-    if(publications_.size()>=4096 || size>4*1024*1024-publicationBytes_) { nativeLock169_outCs_.unlock(); failQueue();return false; }
+    if(publications_.size()>=4096 || size>4*1024*1024-publicationBytes_) { failQueue("publication-limit",0,nativeLane(*(const u8*)data),*(const u8*)data,size);nativeLock169_outCs_.unlock();return false; }
     publications_.push_back(Publication());Publication& p=publications_.back();p.epoch=(u32)sendEpoch_;p.stampMs=monoMs();p.sequence=++captureSequence_;p.bytes.assign((const u8*)data,(const u8*)data+size);publicationBytes_+=size;
     nativeLock169_outCs_.unlock(); return true;
 }
 bool NetLink::queuePayload(std::vector<u8>& bytes) {
     if(bytes.empty() || bytes.size()>COOP_NET_MAX_MESSAGE-sizeof(NativeFrame))return false;
     NativeLock nativeLock176_outCs_(&outCs_);
-    if(publications_.size()>=4096 || bytes.size()>4*1024*1024-publicationBytes_) {nativeLock176_outCs_.unlock();failQueue();return false;}
+    if(publications_.size()>=4096 || bytes.size()>4*1024*1024-publicationBytes_) {failQueue("publication-limit",0,nativeLane(bytes[0]),bytes[0],(unsigned)bytes.size());nativeLock176_outCs_.unlock();return false;}
     publications_.push_back(Publication());
     Publication& p=publications_.back();p.epoch=(u32)sendEpoch_;p.stampMs=monoMs();p.sequence=++captureSequence_;
     p.bytes.swap(bytes);publicationBytes_+=(unsigned)p.bytes.size();
     nativeLock176_outCs_.unlock();return true;
 }
 void NetLink::setOwnedEntities(u32 owner,const EntityState* arr,unsigned count) {
-    NativeLock nativeLock184_outCs_(&outCs_); if(count>8192) { nativeLock184_outCs_.unlock();failQueue();return; }
+    NativeLock nativeLock184_outCs_(&outCs_); if(count>8192) {failQueue("owned-entity-limit",0,GAME_STATE,PKT_ENTITY_BATCH,count*sizeof(EntityState));nativeLock184_outCs_.unlock();return; }
     outOwner_=owner;if(arr && count)out_.assign(arr,arr+count);else out_.clear();outStampMs_=monoMs();outEpoch_=(u32)sendEpoch_;outSequence_=++captureSequence_;haveOut_=true;nativeLock184_outCs_.unlock();
 }
 void NetLink::clearWorldPublication() {
@@ -377,6 +486,27 @@ bool NetLink::currentEnvironment(const EnvironmentItemPacket& p,const Peer* peer
         (p.ownerId==0 ? p.targetId==(u32)myId_ :
          p.ownerId==(u32)myId_ && p.targetId==0);
 }
+bool NetLink::currentEnvironmentInventory(const void* data,unsigned size,u32 origin,const Peer* peer) const {
+    if (!data || !size || !peer || !peer->admitted || !worldToken_) return false;
+    const u32 load=isHost_?peer->expectedLoadId:latestLoadId_;
+    const u64 world=isHost_?peer->expectedWorld:latestLoadWorld_;
+    const u32 recipient=isHost_?peer->playerId:(u32)myId_;
+    if (!load || world!=worldToken_ || !recipient || recipient>=MAX_PLAYERS) return false;
+    const u8 type=*(const u8*)data;
+    if (type==PKT_INV_XFER) {
+        InvXferPacket p;
+        return nativeRead(data,size,p) && p.worldToken==world && p.worldLoadId==load &&
+            p.ownerId==recipient && (!origin || origin==recipient);
+    }
+    if (type==PKT_INV_XFER_ACK) {
+        InvXferAckPacket p;
+        return !origin && nativeRead(data,size,p) && p.worldToken==world &&
+            p.worldLoadId==load && p.xferOwnerId==recipient;
+    }
+    // Snapshot headers have no load/scope. Only the current, authenticated ENV
+    // actor checkpoint/grant may assemble/apply these chunks at the consumer.
+    return type==PKT_INV_SNAPSHOT && (!origin || origin==recipient);
+}
 bool NetLink::queueEnvironment(const EnvironmentItemPacket& pkt) {
     NativeLock lock(&outCs_);
     const u32 origin=isHost_?0:(u32)myId_;
@@ -405,13 +535,13 @@ void NetLink::queueInvSnapshot(u32 owner,u8 kind,const u32 key[5],const InvItemE
     InvSnapshotHeader h;memset(&h,0,sizeof(h));h.type=PKT_INV_SNAPSHOT;h.ownerId=owner;h.keyKind=kind;
     h.flags=flags & ~INV_FLAG_COMPLETE;h.revision=revision;
     h.cType=key[0];h.cContainer=key[1];h.cContainerSerial=key[2];h.cIndex=key[3];h.cSerial=key[4];
-    if(count && !items){failQueue();return;}
+    if(count && !items){failQueue("inventory-missing-items",0,GAME_RELIABLE,PKT_INV_SNAPSHOT);return;}
     if(flags & INV_FLAG_CHECKPOINT_ACK) {
-        if(count || flags!=INV_FLAG_CHECKPOINT_ACK || !revision){failQueue();return;}
+        if(count || flags!=INV_FLAG_CHECKPOINT_ACK || !revision){failQueue("inventory-checkpoint-invalid",0,GAME_RELIABLE,PKT_INV_SNAPSHOT);return;}
         queuePayload(&h,sizeof(h));return;
     }
     if(count>INV_SNAPSHOT_ITEMS_MAX){count=INV_SNAPSHOT_ITEMS_MAX;h.flags|=INV_FLAG_TRUNCATED;}
-    if(!nativeInventoryValid(items,count)){failQueue();return;}
+    if(!nativeInventoryValid(items,count)){failQueue("inventory-items-invalid",0,GAME_RELIABLE,PKT_INV_SNAPSHOT);return;}
     h.totalCount=count;h.digest=inventorySnapshotDigest(items,count);
     NativeLock batch(&outCs_);
     do {
@@ -423,38 +553,41 @@ void NetLink::queueInvSnapshot(u32 owner,u8 kind,const u32 key[5],const InvItemE
     } while(h.offset<count);
 }
 void NetLink::queueInvXfer(const InvXferPacket& pkt,std::vector<InvItemEntry>& contents) {
-    if(contents.size()>INV_ITEMS_MAX){failQueue();return;}InvXferPacket p=pkt;p.contentsCount=(u8)contents.size();
+    if(contents.size()>INV_ITEMS_MAX){failQueue("inventory-xfer-limit",0,GAME_RELIABLE,PKT_INV_XFER);return;}InvXferPacket p=pkt;p.contentsCount=(u8)contents.size();
     std::vector<u8> v=payloadTail(p,contents.empty()?0:&contents[0],(unsigned)contents.size());queuePayload(v);contents.clear();
 }
 void NetLink::queueInvXferAck(const InvXferAckPacket& pkt,const std::vector<InvItemEntry>& contents,const InvSnapshotHeader& snapshot,const InvItemEntry* items) {
-    if(contents.size()>INV_ITEMS_MAX){failQueue();return;}NativeLock nativeLock385_outCs_(&outCs_);
+    if(contents.size()>INV_ITEMS_MAX){failQueue("inventory-ack-limit",0,GAME_RELIABLE,PKT_INV_XFER_ACK);return;}NativeLock nativeLock385_outCs_(&outCs_);
     u32 key[5]={snapshot.cType,snapshot.cContainer,snapshot.cContainerSerial,snapshot.cIndex,snapshot.cSerial};
     queueInvSnapshot(snapshot.ownerId,snapshot.keyKind,key,items,snapshot.count,snapshot.flags,snapshot.revision);
     InvXferAckPacket p=pkt;p.contentsCount=(u8)contents.size();std::vector<u8> v=payloadTail(p,contents.empty()?0:&contents[0],(unsigned)contents.size());queuePayload(v);nativeLock385_outCs_.unlock();
 }
+void NetLink::queueInvXferAck(const InvXferAckPacket& pkt) {
+    queuePayload(&pkt,sizeof(pkt));
+}
 void NetLink::queueWorldItems(u32 owner,const WorldItemEntry* items,unsigned count) {
-    if(count>WORLD_ITEMS_MAX)count=WORLD_ITEMS_MAX;if(count && !items){failQueue();return;}
+    if(count>WORLD_ITEMS_MAX)count=WORLD_ITEMS_MAX;if(count && !items){failQueue("world-items-missing",0,GAME_RELIABLE,PKT_WORLD_ITEM);return;}
     WorldItemSnapshotHeader h;h.type=PKT_WORLD_ITEM;h.ownerId=owner;h.count=(u8)count;std::vector<u8> v=payloadTail(h,items,count);queuePayload(v);
 }
 void NetLink::queueWorldRemove(u32 owner,const u32* ids,unsigned count) {
-    if(count>255)count=255;if(count && !ids){failQueue();return;}WorldItemRemoveHeader h;h.type=PKT_WORLD_ITEM_REMOVE;h.ownerId=owner;h.count=(u8)count;
+    if(count>255)count=255;if(count && !ids){failQueue("world-remove-missing",0,GAME_RELIABLE,PKT_WORLD_ITEM_REMOVE);return;}WorldItemRemoveHeader h;h.type=PKT_WORLD_ITEM_REMOVE;h.ownerId=owner;h.count=(u8)count;
     std::vector<u8> v=payloadTail(h,ids,count);queuePayload(v);
 }
 void NetLink::queueWorldClaim(u32 owner,u32 author,const u32* ids,unsigned count) {
-    if(count>255)count=255;if(count && !ids){failQueue();return;}WorldItemClaimHeader h;h.type=PKT_WORLD_ITEM_CLAIM;h.ownerId=owner;h.authorId=author;h.count=(u8)count;
+    if(count>255)count=255;if(count && !ids){failQueue("world-claim-missing",0,GAME_RELIABLE,PKT_WORLD_ITEM_CLAIM);return;}WorldItemClaimHeader h;h.type=PKT_WORLD_ITEM_CLAIM;h.ownerId=owner;h.authorId=author;h.count=(u8)count;
     std::vector<u8> v=payloadTail(h,ids,count);queuePayload(v);
 }
 void NetLink::queueNpcCensus(u32 owner,const u32* hands,const float* pos,unsigned count) {
-    if(count>NPC_CENSUS_MAX)count=NPC_CENSUS_MAX;if(count && !hands){failQueue();return;}
+    if(count>NPC_CENSUS_MAX)count=NPC_CENSUS_MAX;if(count && !hands){failQueue("npc-census-missing",0,GAME_RELIABLE,PKT_NPC_CENSUS);return;}
     NpcCensusHeader h;h.type=PKT_NPC_CENSUS;h.ownerId=owner;h.count=(u16)count;std::vector<u8> v(sizeof(h)+count*32,0);memcpy(&v[0],&h,sizeof(h));
     if(count){memcpy(&v[sizeof(h)],hands,count*20);if(pos)memcpy(&v[sizeof(h)+count*20],pos,count*12);}queuePayload(v);
 }
 void NetLink::queueSaveFile(const SaveFileHeader& hdr,const char* path,const unsigned char* data,unsigned count) {
-    if(!path || !hdr.pathLen || hdr.pathLen>SAVE_PATH_MAX || count!=hdr.dataLen || count>SAVE_CHUNK_MAX || (count && !data)){failQueue();return;}
+    if(!path || !hdr.pathLen || hdr.pathLen>SAVE_PATH_MAX || count!=hdr.dataLen || count>SAVE_CHUNK_MAX || (count && !data)){failQueue("save-file-invalid",0,SAVE_BULK,PKT_SAVE_FILE,count);return;}
     std::vector<u8> v(sizeof(hdr)+hdr.pathLen+count);memcpy(&v[0],&hdr,sizeof(hdr));memcpy(&v[sizeof(hdr)],path,hdr.pathLen);if(count)memcpy(&v[sizeof(hdr)+hdr.pathLen],data,count);queuePayload(v);
 }
 void NetLink::queueSaveDone(const SaveDoneHeader& hdr,const u32* crcs,unsigned count) {
-    if(count!=hdr.fileCount || (count && !crcs)){failQueue();return;}std::vector<u8> v=payloadTail(hdr,crcs,count);queuePayload(v);
+    if(count!=hdr.fileCount || (count && !crcs)){failQueue("save-done-invalid",0,SAVE_BULK,PKT_SAVE_DONE);return;}std::vector<u8> v=payloadTail(hdr,crcs,count);queuePayload(v);
 }
 void NetLink::queueLoadGo(const LoadGoPacket& pkt) {
     NativeLock nativeLock415_outCs_(&outCs_);LoadGoPacket p=pkt;p.worldToken=worldToken_;queuePayload(&p,sizeof(p));nativeLock415_outCs_.unlock();
@@ -467,13 +600,13 @@ void NetLink::queueWorldReady(u32 completedLoadId) {
     nativeLock418_outCs_.unlock();
 }
 void NetLink::setNetSim(unsigned delay,unsigned jitter,unsigned loss) {simDelayMs_=delay;simJitterMs_=jitter;simLossPct_=loss>100?100:loss;}
-void NetLink::deliverEntity(u32 owner,u32 stamp,u64 sequence,const EntityState& e) {
+void NetLink::deliverEntity(u32 owner,u32 stamp,const EntityState& e,const SourceCapture& source) {
     if(!inbound_)return;
-    if(!simDelayMs_ && !simJitterMs_ && !simLossPct_) {inbound_->pushEntity(owner,stamp,e);return;}
+    if(!simDelayMs_ && !simJitterMs_ && !simLossPct_) {inbound_->pushEntity(owner,stamp,e,source);return;}
     if(simLossPct_ && (unsigned)(rand()%100)<simLossPct_)return;
     int jitter=simJitterMs_?(rand()%(int)(2*simJitterMs_+1))-(int)simJitterMs_:0;int delay=(int)simDelayMs_+jitter;if(delay<0)delay=0;
-    if(delayed_.size()>=8192){failQueue();return;}
-    Delayed d;d.ownerId=owner;d.sendMs=stamp;d.sequence=sequence;d.incarnation=ownerIncarnation_[owner];d.e=e;d.releaseTick=GetTickCount()+delay;d.epoch=(u32)sendEpoch_;d.inboundGeneration=inbound_->sessionGeneration();delayed_.push_back(d);
+    if(delayed_.size()>=8192){failQueue("delayed-entity-limit",0,GAME_STATE,PKT_ENTITY_BATCH);return;}
+    Delayed d;d.ownerId=owner;d.sendMs=stamp;d.source=source;d.e=e;d.releaseTick=GetTickCount()+delay;d.epoch=(u32)sendEpoch_;d.inboundGeneration=inbound_->sessionGeneration();delayed_.push_back(d);
 }
 void NetLink::flushDelayed() {
     NativeLock nativeLock434_outCs_(&outCs_);DWORD now=GetTickCount();
@@ -481,12 +614,12 @@ void NetLink::flushDelayed() {
         StateKey key;memset(&key,0,sizeof(key));key.owner=i->ownerId;key.type=PKT_ENTITY_BATCH+256u;memcpy(key.hand,&i->e,sizeof(key.hand));
         const std::map<StateKey,u64>::iterator latest=stateSeen_.find(key);
         if(i->epoch!=(u32)sendEpoch_ || !inbound_ || i->inboundGeneration!=inbound_->sessionGeneration() ||
-           i->incarnation!=ownerIncarnation_[i->ownerId] || (latest!=stateSeen_.end() && latest->second>=i->sequence))i=delayed_.erase(i);
+           i->source.incarnation!=ownerIncarnation_[i->ownerId] || (latest!=stateSeen_.end() && latest->second>=i->source.sequence))i=delayed_.erase(i);
         else if((long)(now-i->releaseTick)>=0) {
             Inbound::WorldEnqueueLock worldLock(inbound_,i->inboundGeneration,true);
             if(worldLock.locked()) {
-                if(stateSeen_.size()>=32768 && latest==stateSeen_.end())failQueue();
-                else {inbound_->pushEntity(i->ownerId,i->sendMs,i->e);stateSeen_[key]=i->sequence;}
+                if(stateSeen_.size()>=32768 && latest==stateSeen_.end())failQueue("delayed-state-history-limit",0,GAME_STATE,PKT_ENTITY_BATCH);
+                else {inbound_->pushEntity(i->ownerId,i->sendMs,i->e,i->source);stateSeen_[key]=i->source.sequence;}
                 worldLock.unlock();
             }
             i=delayed_.erase(i);
@@ -496,8 +629,10 @@ void NetLink::flushDelayed() {
 }
 
 void NetLink::disconnectNative(u32 connection,int reason,const char* text) {
+    traceNativeDrop("close-request",connection,reason,text);
     const int r=api_.disconnect(context_,connection,reason,text);
     if(r!=COOP_NET_OK && r!=COOP_NET_CLOSED) {
+        traceNativeDrop("disconnect-error",connection,r,text,3,0,0,true);
         setError(NET_ERR_PROVIDER_POLL,r,"native peer disconnect failed");
         InterlockedExchange(&stopFlag_,1);setPhase(NET_FAILED);return;
     }
@@ -514,24 +649,35 @@ int NetLink::sendFrame(Peer& peer,unsigned lane,std::vector<u8>& bytes) {
         peer.sendSequence[lane]=sequence;sentBytes_+=(u32)bytes.size();++sentPackets_;
         if(bytes[sizeof(NativeFrame)]==PKT_WORLD_READY && !isHost_)peer.ready=true;
     }else if(r==COOP_NET_CLOSED) {
+        if(!peer.closed)traceNativeDrop("send-closed",peer.connection,r,"provider send returned CLOSED; await native end reason",lane,bytes[sizeof(NativeFrame)],(unsigned)bytes.size());
         // Defer retirement until polling has released its current event loan
         // and fanout/drain iterations have finished using their peer references.
         peer.closed=true;
     }else if(r!=COOP_NET_BACKPRESSURE) {
+        traceNativeDrop("send-error",peer.connection,r,"native provider send failed",lane,bytes[sizeof(NativeFrame)],(unsigned)bytes.size(),true);
         setError(NET_ERR_PROVIDER_POLL,r,"native send failed");
         InterlockedExchange(&stopFlag_,1);setPhase(NET_FAILED);
     }
     return r;
 }
 bool NetLink::sendNative(u32 connection,unsigned lane,const void* data,unsigned size,u32 origin,const NativeFrame* provenance) {
-    if(!data || !size || lane>2 || size>COOP_NET_MAX_MESSAGE-sizeof(NativeFrame)) {failQueue();return false;}
+    if(!data || !size || lane>2 || size>COOP_NET_MAX_MESSAGE-sizeof(NativeFrame)) {failQueue("send-arguments-invalid",connection,lane,data && size?*(const u8*)data:0,size);return false;}
     std::map<u32,Peer>::iterator it=peers_.find(connection);if(it==peers_.end() || it->second.closed)return false;Peer& peer=it->second;
     const u8 type=*(const u8*)data;const bool world=!nativeSessionType(type);
     if(type!=PKT_HELLO && type!=PKT_WELCOME && !peer.admitted)return false;
     if(type==PKT_WORLD_READY) {WorldReadyPacket p;memcpy(&p,data,sizeof(p));if(!currentReady(p))return false;}
-    const bool worldBlocked=world && (!localReady_ || !peer.ready || (isHost_ && peer.expectedWorld!=worldToken_));
-    if(world && (!worldToken_ || (worldBlocked && lane==GAME_STATE)))return false;
     if(origin==OWNER_ID_ALL)origin=isHost_?0:(type==PKT_HELLO?1:(u32)myId_);
+    const bool inventoryControl=nativeEnvironmentInventoryControl(data,size,!isHost_,origin);
+    if(inventoryControl && !currentEnvironmentInventory(data,size,origin,&peer))return false;
+    const bool worldBlocked=world && !inventoryControl &&
+        (!localReady_ || !peer.ready || (isHost_ && peer.expectedWorld!=worldToken_));
+    if(world && (!worldToken_ || (worldBlocked && lane==GAME_STATE)))return false;
+    if (isHost_ && !origin && type==PKT_INV_XFER) {
+        InvXferPacket packet;
+        if (!nativeRead(data,size,packet) ||
+            !nativeWorldPickupTargetCurrent(packet,origin,peer.playerId,
+                peer.expectedWorld,peer.expectedLoadId,worldToken_)) return false;
+    }
     if(type==PKT_PROCEDURAL) {
         ProceduralPacket p;
         if(!nativeRead(data,size,p) || size!=sizeof(p) ||
@@ -549,7 +695,7 @@ bool NetLink::sendNative(u32 connection,unsigned lane,const void* data,unsigned 
     f.originEpoch=provenance?provenance->originEpoch:(u32)sendEpoch_;
     std::vector<u8>& bytes=frameBytes_;bytes.resize(sizeof(f)+size);memcpy(&bytes[0],&f,sizeof(f));memcpy(&bytes[sizeof(f)],data,size);
     if(lane==GAME_STATE) {
-        if(bytes.size()>COOP_NET_MAX_STATE_MESSAGE){failQueue();return false;}
+        if(bytes.size()>COOP_NET_MAX_STATE_MESSAGE){failQueue("state-frame-limit",connection,lane,type,(unsigned)bytes.size());return false;}
         return sendFrame(peer,lane,bytes)==COOP_NET_OK;
     }
     // Every recipient has its own per-lane FIFO. Accepted recipients never receive a retry twice.
@@ -560,7 +706,7 @@ bool NetLink::sendNative(u32 connection,unsigned lane,const void* data,unsigned 
         if(r!=COOP_NET_BACKPRESSURE)return false;
     }
     const unsigned cap=lane==SAVE_BULK?4*1024*1024:2*1024*1024;
-    if(q.size()>=4096 || bytes.size()>cap-pendingBytes_[lane]){failQueue();return false;}
+    if(q.size()>=4096 || bytes.size()>cap-pendingBytes_[lane]){failQueue("pending-lane-limit",connection,lane,type,(unsigned)bytes.size());return false;}
     q.push_back(Pending());Pending& p=q.back();p.epoch=(u32)sendEpoch_;p.world=world;p.bytes.swap(bytes);pendingBytes_[lane]+=(unsigned)p.bytes.size();return true;
 }
 void NetLink::broadcastNative(unsigned lane,const void* p,unsigned n,u32 except,u32 origin,const NativeFrame* provenance) {
@@ -593,6 +739,12 @@ void NetLink::drainPending() {
                 staleReady=p->epoch!=(u32)sendEpoch_ ||
                     !currentEnvironment(packet,peerIt==peers_.end()?0:&peerIt->second);
             }
+            const void* payload=&p->bytes[sizeof(NativeFrame)];
+            const unsigned payloadSize=(unsigned)p->bytes.size()-sizeof(NativeFrame);
+            if(nativeEnvironmentInventoryControl(payload,payloadSize,!isHost_,f.origin))
+                staleReady=p->epoch!=(u32)sendEpoch_ ||
+                    !currentEnvironmentInventory(payload,payloadSize,f.origin,
+                        peerIt==peers_.end()?0:&peerIt->second);
             if(peerIt==peers_.end() || peerIt->second.closed || staleReady || (p->world && (p->epoch!=(u32)sendEpoch_ || f.world!=worldToken_))) {
                 pendingBytes_[lane]-=(unsigned)p->bytes.size();p=q.erase(p);
             }else ++p;
@@ -604,9 +756,16 @@ void NetLink::drainPending() {
             const bool worldBlocked=!localReady_ || !peer.ready || (isHost_ && peer.expectedWorld!=worldToken_);
             if(p->world && worldBlocked) {
                 if(lane!=GAME_RELIABLE)break;
-                // Only session controls bypass blocked world data; FIFO is
-                // preserved within each class and every bulk/save lane.
-                while(p!=q.end() && p->world)++p;
+                // Current scoped inventory controls may join session controls;
+                // ordinary world traffic still waits. Preserve control FIFO.
+                while(p!=q.end() && p->world) {
+                    NativeFrame frame;memcpy(&frame,&p->bytes[0],sizeof(frame));
+                    const void* payload=&p->bytes[sizeof(frame)];
+                    const unsigned size=(unsigned)p->bytes.size()-sizeof(frame);
+                    if(nativeEnvironmentInventoryControl(payload,size,!isHost_,frame.origin) &&
+                        currentEnvironmentInventory(payload,size,frame.origin,&peer))break;
+                    ++p;
+                }
                 if(p==q.end())break;
             }
             const int r=sendFrame(peer,lane,p->bytes);
@@ -622,7 +781,7 @@ bool NetLink::acceptState(u32 owner,u8 type,u64 sequence,const void* data,unsign
     else if(type==PKT_STEALTH && size==sizeof(StealthPacket))memcpy(key.hand,(const u8*)data+5,sizeof(key.hand));
     std::map<StateKey,u64>::iterator i=stateSeen_.find(key);
     if(i!=stateSeen_.end() && sequence<=i->second)return false;
-    if(i==stateSeen_.end() && stateSeen_.size()>=32768){failQueue();return false;}stateSeen_[key]=sequence;return true;
+    if(i==stateSeen_.end() && stateSeen_.size()>=32768){failQueue("state-history-limit",0,GAME_STATE,type,size);return false;}stateSeen_[key]=sequence;return true;
 }
 bool NetLink::acceptEvent(const NativeFrame& frame,const EventPacket& event) {
     StateKey key;memset(&key,0,sizeof(key));key.owner=event.ownerId;key.type=PKT_EVENT;
@@ -630,7 +789,7 @@ bool NetLink::acceptEvent(const NativeFrame& frame,const EventPacket& event) {
     memcpy(key.hand+2,&frame.world,sizeof(frame.world));key.hand[4]=frame.originEpoch;
     std::map<StateKey,u64>::iterator previous=stateSeen_.find(key);
     if(previous!=stateSeen_.end() && event.eventId<=previous->second)return false;
-    if(previous==stateSeen_.end() && stateSeen_.size()>=32768){failQueue();return false;}
+    if(previous==stateSeen_.end() && stateSeen_.size()>=32768){failQueue("event-history-limit",0,GAME_RELIABLE,PKT_EVENT,sizeof(event));return false;}
     stateSeen_[key]=event.eventId;return true;
 }
 void NetLink::sendRoster() {
@@ -675,7 +834,7 @@ bool NetLink::shouldRelayType(u8 type, const void* payload, unsigned int size) {
         InvSnapshotHeader packet;
         if (size<sizeof(packet)) return false;
         memcpy(&packet,payload,sizeof(packet));
-        return (packet.flags & INV_FLAG_CHECKPOINT_ACK)==0;
+        return (packet.flags & (INV_FLAG_CHECKPOINT_ACK|INV_FLAG_WORLD_BEFORE))==0;
     }
     if (type==PKT_INV_XFER) {
         InvXferPacket packet;
@@ -713,12 +872,13 @@ bool NetLink::shouldRelayType(u8 type, const void* payload, unsigned int size) {
 DWORD WINAPI NetLink::threadEntry(LPVOID self) {
     NetLink* link=(NetLink*)self;
     try {link->threadLoop();}
-    catch(...) {link->failQueue();link->closeProvider();link->setActiveTransport(NET_TRANSPORT_NONE);link->clearDebugStats();InterlockedExchange(&link->running_,0);}
+    catch(...) {link->failQueue("worker-exception");link->closeProvider();link->setActiveTransport(NET_TRANSPORT_NONE);link->clearDebugStats();InterlockedExchange(&link->running_,0);}
     return 0;
 }
 void NetLink::threadLoop() {
     if(!loadProvider() || !startProvider()) {setPhase(NET_FAILED);closeProvider();InterlockedExchange(&running_,0);return;}
     u32 connectAttempts=isHost_?0:1;bool linkUp=false,linkWelcomed=false,everWelcomed=false;
+    bool hostAdmissionConfirmed=false;
     DWORD lastConnectAttempt=GetTickCount(),attemptEndedAt=0;
     bool nativeAttemptActive=!isHost_;
     DWORD lastTimePing=0,lastClockLog=0;u32 pingNonce=1;unsigned long bestRttMs=0xfffffffful;long bestOffsetMs=0;unsigned syncSamples=0;
@@ -750,7 +910,7 @@ void NetLink::threadLoop() {
         CoopNetEvent ev;int polled=0;
         for(unsigned eventCount=0;eventCount<256 && !stopFlag_;++eventCount) {
             memset(&ev,0,sizeof(ev));ev.size=sizeof(ev);const u32 inboundGeneration=inbound_?inbound_->sessionGeneration():0;
-            polled=api_.poll(context_,&ev);if(polled<0){setError(NET_ERR_PROVIDER_POLL,0,"native provider poll failed");setPhase(NET_FAILED);InterlockedExchange(&stopFlag_,1);break;}if(!polled)break;
+            polled=api_.poll(context_,&ev);if(polled<0){traceNativeDrop("poll-error",ev.connection,polled,ev.detail,ev.traffic,0,ev.dataSize,true);setError(NET_ERR_PROVIDER_POLL,0,"native provider poll failed");setPhase(NET_FAILED);InterlockedExchange(&stopFlag_,1);break;}if(!polled)break;
             NativeEventScope eventScope(api_,context_,ev);
             if(ev.generation!=providerGeneration_){eventScope.release();continue;}
             if(ev.type==COOP_NET_EVENT_CONNECTED) {
@@ -766,7 +926,7 @@ void NetLink::threadLoop() {
                     Peer p;p.connection=ev.connection;p.steamId=ev.remoteSteamId;p.connectedAt=GetTickCount();peers_[ev.connection]=p;
                     forceEntitySend=true;
                     if(!isHost_) {
-                        serverConnection_=ev.connection;nativeAttemptActive=false;linkUp=true;linkWelcomed=false;setPhase(NET_HANDSHAKING);
+                        serverConnection_=ev.connection;nativeAttemptActive=false;linkUp=true;linkWelcomed=hostAdmissionConfirmed=false;setPhase(NET_HANDSHAKING);
                         HelloPacket h;h.type=PKT_HELLO;h.version=PROTOCOL_VERSION;char buf[sizeof(h)+HELLO_NAME_MAX];
                         NativeLock nativeLock618_nameCs_(&nameCs_);unsigned n=0;while(localName_[n] && n<HELLO_NAME_MAX)++n;h.nameLen=(u8)n;memcpy(buf,&h,sizeof(h));if(n)memcpy(buf+sizeof(h),localName_,n);nativeLock618_nameCs_.unlock();
                         sendNative(ev.connection,GAME_RELIABLE,buf,sizeof(h)+n);
@@ -783,7 +943,7 @@ void NetLink::threadLoop() {
                 const u8* payload=valid?(const u8*)ev.data+sizeof(frame):0;
                 const unsigned payloadSize=valid?ev.dataSize-(unsigned)sizeof(frame):0;
                 const u8 type=packetType(payload,payloadSize);
-                if(valid)valid=frame.magic==NATIVE_FRAME_MAGIC && frame.version==PROTOCOL_VERSION && !frame.reserved && frame.lane==ev.traffic && ev.traffic<3 &&
+                if(valid)valid=nativeFrameProtocolValid(frame) && frame.lane==ev.traffic && ev.traffic<3 &&
                     frame.payloadBytes==payloadSize && frame.incarnation && frame.originIncarnation && frame.originSequence && frame.sequence &&
                     ev.dataSize<=COOP_NET_MAX_MESSAGE && (ev.traffic!=GAME_STATE || ev.dataSize<=COOP_NET_MAX_STATE_MESSAGE);
                 if(valid)valid=nativeSessionType(type)?frame.world==0:frame.world!=0;
@@ -811,6 +971,7 @@ void NetLink::threadLoop() {
                         "invalid native gameplay frame: type=%u lane=%u origin=%u bytes=%u receiver=%s",
                         (unsigned)type,(unsigned)ev.traffic,haveHeader?(unsigned)frame.origin:OWNER_ID_ALL,
                         payloadSize,isHost_?"host":"client");detail[sizeof(detail)-1]=0;netErr(detail);
+                    traceNativeDrop("frame-reject",ev.connection,NATIVE_REJECT_PROTOCOL,detail,ev.traffic,type,ev.dataSize);
                     setError(isHost_ && haveHeader && remoteVersion!=PROTOCOL_VERSION?NET_ERR_PEER_VERSION:NET_ERR_PROTOCOL,remoteVersion,detail);
                     if(!isHost_){setPhase(NET_FAILED);InterlockedExchange(&stopFlag_,1);}
                     disconnectNative(ev.connection,NATIVE_REJECT_PROTOCOL,"invalid authenticated gameplay frame");
@@ -828,17 +989,24 @@ void NetLink::threadLoop() {
                         EnvironmentItemPacket packet;memcpy(&packet,payload,sizeof(packet));
                         proceduralCurrent=currentEnvironment(packet,&peer);
                     }
-                    const bool scopedControl=type==PKT_PROCEDURAL || type==PKT_ENVIRONMENT_ITEMS;
-                    const bool worldCurrent=proceduralCurrent && (!world || (frame.world==worldToken_ && localReady_ && peer.ready && (!isHost_ || peer.expectedWorld==worldToken_)));
+                    const bool inventoryControl=nativeEnvironmentInventoryControl(payload,payloadSize,isHost_,frame.origin);
+                    if(inventoryControl)proceduralCurrent=proceduralCurrent &&
+                        currentEnvironmentInventory(payload,payloadSize,frame.origin,&peer);
+                    const bool scopedControl=type==PKT_PROCEDURAL || type==PKT_ENVIRONMENT_ITEMS || inventoryControl;
+                    const bool worldCurrent=proceduralCurrent && (!world ||
+                        (frame.world==worldToken_ && (inventoryControl || (localReady_ && peer.ready)) &&
+                         (!isHost_ || peer.expectedWorld==worldToken_)));
                     Inbound::WorldEnqueueLock worldLock(inbound_,inboundGeneration,(world || scopedControl) && worldCurrent);
                     const bool inboundLocked=worldLock.locked();
                     if(worldCurrent && (!(world || scopedControl) || inboundLocked)) {
+                        const SourceCapture source(frame.origin,frame.world,frame.originIncarnation,
+                                                   frame.originSequence,frame.originEpoch,frame.captureMs);
                         if(type==PKT_EVENT) {
                             EventPacket event;memcpy(&event,payload,sizeof(event));
                             if(!acceptEvent(frame,event))continue;
                         }
                         if(inbound_ && !inbound_->canAcceptNative()) {
-                            failQueue();
+                            failQueue("inbound-capacity",ev.connection,ev.traffic,type,ev.dataSize);
                             worldLock.unlock();
                             nativeLock624_outCs_.unlock();
                             eventScope.release();
@@ -947,9 +1115,6 @@ void NetLink::threadLoop() {
                                 peer.admitted=true;peer.ready=true;peer.playerId=0;ownerIncarnation_[0]=peer.incarnation;ownerIncarnation_[w.playerId]=incarnation_;
                                 SessionAckPacket ack;ack.type=PKT_SESSION_ACK;ack.ownerId=w.playerId;
                                 sendNative(ev.connection,GAME_RELIABLE,&ack,sizeof(ack));
-#ifdef KENSHICOOP_NET_DIAG
-                                coop::logMirrorCapture(true);
-#endif
                                 {
                                     char nm[64];
                                     if (copyWelcomeName(payload,
@@ -1017,7 +1182,7 @@ void NetLink::threadLoop() {
                                 for (unsigned i = 0; i < hdr.count; ++i) {
                                     EntityState e;
                                     std::memcpy(&e, p + i * sizeof(EntityState), sizeof(e));
-                                    if(acceptState(hdr.ownerId,PKT_ENTITY_BATCH,frame.originSequence,&e,sizeof(e)))deliverEntity(hdr.ownerId,hdr.sendMs,frame.originSequence,e);
+                                    if(acceptState(hdr.ownerId,PKT_ENTITY_BATCH,frame.originSequence,&e,sizeof(e)))deliverEntity(hdr.ownerId,hdr.sendMs,e,source);
                                 }
                             }
                         }
@@ -1104,7 +1269,7 @@ void NetLink::threadLoop() {
                                     ? reinterpret_cast<const float*>(
                                           p + (unsigned)hdr.count * 5 * sizeof(u32))
                                     : 0;
-                                inbound_->pushNpcCensus(hdr.ownerId, hands, pos, hdr.count);
+                                inbound_->pushNpcCensus(hdr.ownerId, hands, pos, hdr.count, source);
                             }
                         }
                     } else if (type == PKT_WORLD_DROP) {
@@ -1129,7 +1294,7 @@ void NetLink::threadLoop() {
                             && inbound_) {
                             const InvItemEntry* contents = reinterpret_cast<const InvItemEntry*>(
                                 payload + sizeof(ixp));
-                            inbound_->pushInvXfer(ixp.ownerId, ixp, contents, ixp.contentsCount);
+                            inbound_->pushInvXfer(frame.origin, ixp, contents, ixp.contentsCount);
                         }
                     } else if (type == PKT_INV_XFER_ACK) {
                         InvXferAckPacket iap;
@@ -1226,16 +1391,25 @@ void NetLink::threadLoop() {
                         if (readPacket(payload, (unsigned)payloadSize, &rp)) {
                             u32 me = (u32)InterlockedCompareExchange(&myId_, 0, 0);
                             u64 rosterInc[MAX_PLAYERS];memcpy(rosterInc,payload+sizeof(RosterPacket)+1,sizeof(rosterInc));
+                            const u32 members = payload[sizeof(RosterPacket)];
+                            // WELCOME assigns a slot, but only the host's roster after
+                            // SESSION_ACK proves it admitted this JOIN incarnation.
+                            if (!linkWelcomed || ev.connection != serverConnection_ ||
+                                frame.originIncarnation != peer.incarnation || rosterInc[0] != peer.incarnation ||
+                                !me || me >= MAX_PLAYERS || !(members & 1u) || !(members & (1u << me)) ||
+                                rosterInc[me] != incarnation_) continue;
+                            if (!hostAdmissionConfirmed) {
+                                hostAdmissionConfirmed = true;
+#ifdef KENSHICOOP_NET_DIAG
+                                coop::logMirrorCapture(true);
+#endif
+                            }
                             for(u32 oi=0;oi<MAX_PLAYERS;++oi)if(ownerIncarnation_[oi]!=rosterInc[oi]) {
                                 for(std::map<StateKey,u64>::iterator si=stateSeen_.begin();si!=stateSeen_.end();) {if(si->first.owner==oi)stateSeen_.erase(si++);else ++si;}
                                 ownerIncarnation_[oi]=rosterInc[oi];
                                 if(inbound_)inbound_->flushOwnerWorld(oi);
                                 for(std::deque<Delayed>::iterator di=delayed_.begin();di!=delayed_.end();) {if(di->ownerId==oi)di=delayed_.erase(di);else ++di;}
                             }
-                            const bool hasMembers = payloadSize > sizeof(RosterPacket);
-                            const u32 members = hasMembers
-                                ? payload[sizeof(RosterPacket)] & ((1u << MAX_PLAYERS) - 1u)
-                                : 0;
                             for (u32 i = 0; i < MAX_PLAYERS; ++i) {
                                 if (i == me) continue;
                                 rp.name[i][HELLO_NAME_MAX] = '\0';
@@ -1247,8 +1421,7 @@ void NetLink::threadLoop() {
                                 memset(peerName_[i], 0, sizeof(peerName_[i]));
                                 if (ok) memcpy(peerName_[i], parsed.c_str(), parsed.size());
                                 nativeLock1064_nameCs_.unlock();
-                                if (i != 0 && linkWelcomed)
-                                    setMemberBit(i, hasMembers ? (members & (1u << i)) != 0 : ok);
+                                if (i != 0) setMemberBit(i, (members & (1u << i)) != 0);
                                 if (changed && ok) {
                                     char lb[96];
                                     _snprintf(lb, sizeof(lb) - 1, "roster id=%u '%s'",
@@ -1311,7 +1484,7 @@ void NetLink::threadLoop() {
                         if (readPacket(payload, (unsigned)payloadSize, &sip)
                             && inbound_ && sip.requestorId == (u32)InterlockedCompareExchange(&myId_, 0, 0)) {
                             sip.shopSquadSid[sizeof(sip.shopSquadSid)-1]=0;
-                            inbound_->pushSpawnInfo(sip.ownerId, sip);
+                            inbound_->pushSpawnInfo(sip.ownerId, sip, source);
                         }
                     } else if (type == PKT_SAVE_REQ) {
                         SaveReqPacket sq;
@@ -1428,6 +1601,7 @@ void NetLink::threadLoop() {
                 nativeLock624_outCs_.unlock();
             }else if(ev.type==COOP_NET_EVENT_DISCONNECTED) {
                 NativeLock nativeLock1244_outCs_(&outCs_);std::map<u32,Peer>::iterator i=peers_.find(ev.connection);
+                traceNativeDrop("provider-disconnected",ev.connection,ev.reason,ev.detail,ev.traffic,0,ev.dataSize);
                 if(i!=peers_.end())i->second.closed=true;
                 else if(!isHost_ && !serverConnection_ && nativeAttemptActive) {
                     nativeAttemptActive=false;attemptEndedAt=GetTickCount();
@@ -1435,6 +1609,7 @@ void NetLink::threadLoop() {
                 }
                 nativeLock1244_outCs_.unlock();
             }else if(ev.type==COOP_NET_EVENT_ERROR) {
+                traceNativeDrop("provider-error",ev.connection,ev.reason,ev.detail,ev.traffic,0,ev.dataSize,true);
                 setError(ev.reason==COOP_NET_AUTH_FAILED?NET_ERR_PROVIDER_AUTH:NET_ERR_PROVIDER_POLL,ev.reason,"native provider stopped the session");
                 setPhase(NET_FAILED);InterlockedExchange(&stopFlag_,1);
             }
@@ -1467,7 +1642,7 @@ void NetLink::threadLoop() {
                 NativeLock nativeLock1263_nameCs_(&nameCs_);memset(peerName_,0,sizeof(peerName_));nativeLock1263_nameCs_.unlock();
                 if(inbound_)inbound_->pushLeave(OWNER_ID_ALL);
                 if(!linkWelcomed)setError(linkUp?NET_ERR_HANDSHAKE_DROPPED:NET_ERR_NO_RESPONSE,connectAttempts,"native connection ended before game welcome");
-                linkUp=linkWelcomed=false;nativeAttemptActive=false;attemptEndedAt=GetTickCount();
+                linkUp=linkWelcomed=hostAdmissionConfirmed=false;nativeAttemptActive=false;attemptEndedAt=GetTickCount();
                 setMembers(0);setPhase(everWelcomed?NET_RECONNECTING:NET_CONNECTING);
 #ifdef KENSHICOOP_NET_DIAG
                 coop::logMirrorCapture(false);
@@ -1477,6 +1652,9 @@ void NetLink::threadLoop() {
         nativeLock1278_outCs_.unlock();
         if(stopFlag_)break;
         sampleNativeStats();flushDelayed();
+        // Bulk and state can overtake the reliable ACK. Leave publications queued
+        // until admission; polling and pending handshake retries still run above.
+        if(linkWelcomed && !hostAdmissionConfirmed) {Sleep(TICK_MS);continue;}
 
         // Native probes retain the existing wall-clock minimum-RTT filter.
         if(!isHost_ && serverConnection_) {

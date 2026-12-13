@@ -752,6 +752,17 @@
             Advisory = @('smoothness', 'anim_truth', 'march', 'combat_snap_rate', 'lifecycle', 'mint_dist')
             Tier = 'full'; WanVariant = $false
         }
+        # One real post-admission JOIN reconnect; scope-loss rejection is not
+        # evidence of positive combat parity or a general NPC-desync fix.
+        mint_aggro_scope_loss = @{
+            Save = 'sync'; Setup = ''; Tolerance = 0.01
+            PrimaryGate = 'mint_aggro_scope_loss'
+            Gating = @('mint_aggro_scope_loss','engine_integrity')
+            Advisory = @(); Tier = 'none'; WanVariant = $false; Seconds = 200
+            ShotAnchorHost = 'SCENARIO AGGRO_SCOPE_LOSS .*event=native_probe .*ok=1'
+            ShotAnchorJoin = 'SCENARIO AGGRO_SCOPE_LOSS .*event=native_probe .*ok=1'
+            ShotDelaySec = 0; ShotWaitSec = 90
+        }
         # player_ko: players as VICTIMS both directions - scaffold KO + revive on
         # each side's OWN member; edges must cross as reliable EVT_KNOCKOUT/EVT_REVIVE
         # and the peer's driven copy must lie down / stand up.
@@ -842,6 +853,12 @@
         }
 
         # Native procedural Hub fixture from the local user-report save.
+        # Route coverage only: never a native root/full-graph or bed-parity verdict.
+        native_nest_regions = @{
+            Save = 'bedreport20261015'; Setup = ''; Tolerance = 0.01
+            PrimaryGate = 'native_nest_regions'; Gating = @('native_nest_regions','clock_sync')
+            Advisory = @(); Tier = 'none'; WanVariant = $false; Seconds = 360
+        }
         procedural_beds = @{
             Save = 'bedreport20261015'; Setup = ''; Tolerance = 0.01
             PrimaryGate = 'procedural_beds'
@@ -852,6 +869,17 @@
             ShotAnchorHost = 'SCENARIO PROCBEDUSE .*ok=1'
             ShotAnchorJoin = 'SCENARIO PROCBEDUSE .*ok=1'
             ShotDelaySec = 1; ShotWaitSec = 90
+        }
+        procedural_region_demand = @{
+            Save = 'bedreport20261015'; Setup = ''; Tolerance = 0.01
+            PrimaryGate = 'procedural_region_demand'
+            Gating = @('procedural_region_demand', 'procedural_beds', 'clock_sync')
+            Advisory = @()
+            Tier = 'none'; WanVariant = $false
+            Seconds = 180
+            ShotAnchorHost = 'SCENARIO PROCBEDUSE .*ok=1'
+            ShotAnchorJoin = 'SCENARIO PROCBEDUSE .*ok=1'
+            ShotDelaySec = 1; ShotWaitSec = 120
         }
         procedural_beds_lifecycle = @{
             Save = 'bedreport20261015'; Setup = ''; Tolerance = 0.01
@@ -865,12 +893,21 @@
             ShotDelaySec = 1; ShotWaitSec = 420
         }
         procedural_beds_outside_lifecycle = @{
-            Save = 'bedreport20261015'; Setup = ''; Tolerance = 0.01
+            Save = ''; Setup = ''; Tolerance = 0.01 # explicit, independently reloaded outsidecamp fixture only
             PrimaryGate = 'procedural_beds_outside_lifecycle'; Gating = @('procedural_beds_outside_lifecycle','clock_sync')
             Advisory = @(); Tier = 'none'; WanVariant = $false; Seconds = 460
             ShotAnchorHost = 'SCENARIO PROCLIFE .*phase=post_reconnect_use .*ok=1'
             ShotAnchorJoin = 'SCENARIO PROCLIFE .*phase=post_reconnect_use .*ok=1'
             ShotDelaySec = 1; ShotWaitSec = 420
+        }
+        procedural_parent_identity_lifecycle = @{
+            Save = ''; Setup = ''; Tolerance = 0.01 # independent outsidecamp parent-identity diagnostic
+            PrimaryGate = 'procedural_parent_identity_lifecycle'
+            Gating = @('procedural_parent_identity_lifecycle','clock_sync')
+            Advisory = @(); Tier = 'none'; WanVariant = $false; Seconds = 420
+            ShotAnchorHost = 'SCENARIO PARENTLIFE .*phase=reentered .*ok=1'
+            ShotAnchorJoin = 'SCENARIO PARENTLIFE .*phase=reentered .*ok=1'
+            ShotDelaySec = 1; ShotWaitSec = 390
         }
         carry_bed = @{
             Save = 'bedcage1'; Setup = ''; Tolerance = 0.05
@@ -918,17 +955,136 @@
             PrimaryGate = 'native_extraction_race_watch'; Gating = @('native_extraction_race_watch','engine_integrity')
             Advisory = @(); Tier = 'probe'; WanVariant = $false; Seconds = 360
         }
-        # Requires real native category provenance plus a saved unknown ground sentinel.
-        # The saved ItemGroup fixture is unverified; missing provenance MUST fail.
+        # Separate native SDK root/child proof, never network ENV acceptance.
+        # Original sync only; BED_TASK_TRACE installs the typed source observer,
+        # not source replay. Normal paired readiness/45s admission stays intact.
+        environment_group_native_contract = @{
+            DiagEnv = @{ KENSHICOOP_ENVIRONMENT_ITEMS = '0'
+                         KENSHICOOP_ENV_TRACE_SID = '42309-changes_otto.mod'
+                         KENSHICOOP_BED_TASK_TRACE = '1' }
+            Save = 'sync'; Setup = ''; Tolerance = 0.01
+            PrimaryGate = 'environment_group_native_contract'
+            Gating = @('environment_group_native_contract','engine_integrity')
+            Advisory = @(); Tier = 'none'; WanVariant = $false; Seconds = 120
+            ShotAnchorHost = 'SCENARIO ENVGROUP TERMINAL role=HOST pass=1 sdkOnly=1 networkAcceptance=0'
+            ShotAnchorJoin = 'SCENARIO ENVGROUP TERMINAL role=JOIN pass=1 sdkOnly=1 networkAcceptance=0'
+            ShotDelaySec = 1; ShotWaitSec = 110
+        }
+        # Separate real native SDK pickup; this gate does not assert network ENV parity.
+        environment_group_native_pickup = @{
+            DiagEnv = @{ KENSHICOOP_ENVIRONMENT_ITEMS = '0'
+                         KENSHICOOP_ENV_TRACE_SID = '42309-changes_otto.mod'
+                         KENSHICOOP_BED_TASK_TRACE = '1' }
+            Save = 'sync'; Setup = ''; Tolerance = 0.01
+            PrimaryGate = 'environment_group_native_pickup'
+            Gating = @('environment_group_native_pickup','engine_integrity')
+            Advisory = @(); Tier = 'none'; WanVariant = $false; Seconds = 120
+            ShotAnchorHost = 'SCENARIO ENVGROUP_PICKUP TERMINAL role=HOST pass=1 sdkOnly=1 networkAcceptance=0'
+            ShotAnchorJoin = 'SCENARIO ENVGROUP_PICKUP TERMINAL role=JOIN pass=1 sdkOnly=1 networkAcceptance=0'
+            ShotDelaySec = 1; ShotWaitSec = 110
+        }
+        # No mutation: all native physical items in the reported Hub-bar native
+        # table's exact parent building, all floors; actors may remain outside.
+        # Original manual HOST/JOIN identify table 0,2069,11111,502,3265991168
+        # (3472-otto.mod at x/z -51177.2,2624.7). Require its typed indoor parent,
+        # exact nonplayer native trader-home/shell readback; never select another
+        # table/merchant, walk/teleport actors, use stock UI, or substitute a save.
+        # Exactly 16 complete 1s samples; paired admission/45s arming unchanged.
+        environment_items_full_room = @{
+            DiagEnv = @{ KENSHICOOP_ENVIRONMENT_ITEMS = '1'; KENSHICOOP_INV_SYNC = '1'
+                         KENSHICOOP_WORLD_SYNC = '1'; KENSHICOOP_CELL_AUTH = '1' }
+            Save = 'autosave2'; Setup = ''; Tolerance = 0.01
+            PrimaryGate = 'environment_items_full_room'
+            Gating = @('environment_items_full_room','engine_integrity')
+            Advisory = @(); Tier = 'none'; WanVariant = $false; Seconds = 60
+            ShotAnchorHost = 'SCENARIO ENVROOM TERMINAL side=HOST pass=1 '
+            ShotAnchorJoin = 'SCENARIO ENVROOM TERMINAL side=JOIN pass=1 '
+            ShotDelaySec = 1; ShotWaitSec = 55
+        }
+        # Separate normal player-order precursor. The original full-room case
+        # above stays observe-only; this case walks actual owned actors without
+        # teleporting, rewriting a fixture, changing speed, or forcing generation.
+        # It then delegates to the same sixteen-sample physical room observer.
+        environment_items_full_room_visit = @{
+            DiagEnv = @{ KENSHICOOP_ENVIRONMENT_ITEMS = '1'; KENSHICOOP_INV_SYNC = '1'
+                         KENSHICOOP_WORLD_SYNC = '1'; KENSHICOOP_CELL_AUTH = '1' }
+            Save = 'autosave2'; Setup = ''; Tolerance = 0.01
+            PrimaryGate = 'environment_items_full_room_visit'
+            Gating = @('environment_items_full_room_visit','engine_integrity')
+            Advisory = @(); Tier = 'none'; WanVariant = $false; Seconds = 90
+            ShotAnchorHost = 'SCENARIO ENVROOM TERMINAL side=HOST pass=1 '
+            ShotAnchorJoin = 'SCENARIO ENVROOM TERMINAL side=JOIN pass=1 '
+            ShotDelaySec = 1; ShotWaitSec = 85
+        }
+        # Opt-in streamed-city acceptance; never aliases the saved Hub PASS.
+        # The visit starts the real two-owner roster in Hub20,32, sends native
+        # Character::addOrder(MOVE_CUS_ORDERED) orders to the user-observed Squin ground
+        # point, then resolves a real loaded merchant room/furnishing by stable
+        # UID/SID/pose, walks its native door/waypoint, and observes all props.
+        # Use the current autosave2 without a saved18.35 zone for a fresh stream.
+        environment_items_squin_full_room_visit = @{
+            DiagEnv = @{ KENSHICOOP_ENVIRONMENT_ITEMS = '1'; KENSHICOOP_INV_SYNC = '1'
+                         KENSHICOOP_WORLD_SYNC = '1'; KENSHICOOP_CELL_AUTH = '1' }
+            Save = 'autosave2'; Setup = ''; Tolerance = 0.01
+            PrimaryGate = 'environment_items_squin_full_room_visit'
+            Gating = @('environment_items_squin_full_room_visit','engine_integrity')
+            Advisory = @(); Tier = 'none'; WanVariant = $false; Seconds = 300
+            ShotAnchorHost = 'SCENARIO ENVSQUIN TERMINAL side=HOST .*pass=1 '
+            ShotAnchorJoin = 'SCENARIO ENVSQUIN TERMINAL side=JOIN .*pass=1 '
+            ShotDelaySec = 1; ShotWaitSec = 295
+        }
+        pose_fixture_outdoor_owner = @{
+            DiagEnv = @{ KENSHICOOP_ENVIRONMENT_ITEMS = '1'; KENSHICOOP_INV_SYNC = '1'
+                         KENSHICOOP_WORLD_SYNC = '1'; KENSHICOOP_CELL_AUTH = '1' }
+            Save = 'autosave2'; Setup = ''; Tolerance = 0.01
+            PrimaryGate = 'pose_fixture_outdoor_owner'
+            Gating = @('pose_fixture_outdoor_owner','engine_integrity')
+            Advisory = @(); Tier = 'none'; WanVariant = $false; Seconds = 60
+            ShotAnchorHost = 'SCENARIO POSE_OUTDOOR result role=HOST pass=1 '
+            ShotAnchorJoin = 'SCENARIO POSE_OUTDOOR result role=JOIN pass=1 '
+            ShotDelaySec = 0; ShotWaitSec = 55
+        }
+        # Observer only: both complete claimed rosters must already be inside
+        # the selected real Squin room. A positive first-time placement root is
+        # mandatory, so a static saved Hub (or saved Squin) fixture cannot pass.
+        environment_items_squin_full_room = @{
+            DiagEnv = @{ KENSHICOOP_ENVIRONMENT_ITEMS = '1'; KENSHICOOP_INV_SYNC = '1'
+                         KENSHICOOP_WORLD_SYNC = '1'; KENSHICOOP_CELL_AUTH = '1' }
+            Save = 'autosave2'; Setup = ''; Tolerance = 0.01
+            PrimaryGate = 'environment_items_squin_full_room'
+            Gating = @('environment_items_squin_full_room','engine_integrity')
+            Advisory = @(); Tier = 'none'; WanVariant = $false; Seconds = 60
+            ShotAnchorHost = 'SCENARIO ENVROOM BEGIN side=HOST .*target=streamed_squin_merchant_room '
+            ShotAnchorJoin = 'SCENARIO ENVROOM BEGIN side=JOIN .*target=streamed_squin_merchant_room '
+            ShotDelaySec = 1; ShotWaitSec = 55
+        }
+        # Original world items only: real owned-actor pickup and complete native/inventory proof.
+        # The saved unknown ground sentinel remains mandatory; no commerce or fabricated fixture.
         environment_items = @{
             DiagEnv = @{ KENSHICOOP_ENVIRONMENT_ITEMS = '1' }
-            Save = 'bedreport20261015'; Setup = ''; Tolerance = 0.01
+            Save = 'sync'; Setup = ''; Tolerance = 0.01
+            ShotAnchorHost = 'SCENARIO ENVIRONMENT SAMPLE side=HOST .*ready=1 '
+            ShotAnchorJoin = 'SCENARIO ENVIRONMENT SAMPLE side=JOIN .*ready=1 '
+            ShotDelaySec = 1; ShotWaitSec = 90
             PrimaryGate = 'environment_items'; Gating = @('environment_items')
+            Advisory = @(); Tier = 'none'; WanVariant = $false; Seconds = 90
+        }
+        environment_items_join_pickup = @{
+            DiagEnv = @{ KENSHICOOP_ENVIRONMENT_ITEMS = '1'; KENSHICOOP_INV_SYNC = '1'
+                         KENSHICOOP_WORLD_SYNC = '1'; KENSHICOOP_CELL_AUTH = '1' }
+            Save = 'sync'; Setup = ''; Tolerance = 0.01
+            ShotAnchorHost = 'SCENARIO ENVIRONMENT SAMPLE side=HOST .*ready=1 '
+            ShotAnchorJoin = 'SCENARIO ENVIRONMENT SAMPLE side=JOIN .*ready=1 '
+            ShotDelaySec = 1; ShotWaitSec = 90
+            PrimaryGate = 'environment_items_join_pickup'; Gating = @('environment_items_join_pickup')
             Advisory = @(); Tier = 'none'; WanVariant = $false; Seconds = 90
         }
         environment_items_lifecycle = @{
             DiagEnv = @{ KENSHICOOP_ENVIRONMENT_ITEMS = '1' }
-            Save = 'bedreport20261015'; Setup = ''; Tolerance = 0.01
+            Save = 'sync'; Setup = ''; Tolerance = 0.01
+            ShotAnchorHost = 'SCENARIO ENVIRONMENT SAMPLE side=HOST .*ready=1 '
+            ShotAnchorJoin = 'SCENARIO ENVIRONMENT SAMPLE side=JOIN .*ready=1 '
+            ShotDelaySec = 1; ShotWaitSec = 90
             PrimaryGate = 'environment_items_lifecycle'; Gating = @('environment_items_lifecycle')
             Advisory = @(); Tier = 'none'; WanVariant = $false; Seconds = 230
         }
@@ -1357,9 +1513,23 @@
             DiagEnv = @{ KENSHICOOP_INV_SYNC = '1'; KENSHICOOP_XFER_SYNC = '1' }
             Save = 'sync'; Setup = ''; Tolerance = 3.0
             PrimaryGate = 'chest_lock_native'; Gating = @('chest_lock_native', 'engine_integrity')
-            Advisory = @(); Tier = 'none'; WanVariant = $false; Seconds = 150
-            ShotAnchorHost = 'CRIT LOCK host=1 t='; ShotAnchorJoin = 'CRIT LOCK host=0 t='
+            # Native progression: two <=180s picks plus setup/holds; driver hard
+            # deadline 500s, with runner margin for terminal native evidence.
+            Advisory = @(); Tier = 'none'; WanVariant = $false; Seconds = 540
+            ShotAnchorHost = 'CRIT LOCK host=1 t=\d+ locked=0 epoch=3 phase=final'; ShotAnchorJoin = 'CRIT LOCK host=0 t=\d+ locked=0 epoch=3 phase=final'
             ShotDelaySec = 10
+        }
+        # Actual two-pick baseline, whole-roster unload/reload, real reconnect,
+        # fresh native identity/descriptor readbacks and sustained unlocked hold.
+        chest_lock_lifecycle = @{
+            DiagEnv = @{ KENSHICOOP_INV_SYNC = '1'; KENSHICOOP_XFER_SYNC = '1' }
+            Save = 'sync'; Setup = ''; Tolerance = 0.01
+            PrimaryGate = 'chest_lock_native_lifecycle'
+            Gating = @('chest_lock_native_lifecycle','engine_integrity')
+            Advisory = @(); Tier = 'none'; WanVariant = $false; Seconds = 900
+            ShotAnchorHost = 'CRIT LOCKLIFE READ .*role=HOST .*phase=final .*ok=1'
+            ShotAnchorJoin = 'CRIT LOCKLIFE READ .*role=JOIN .*phase=final .*ok=1'
+            ShotDelaySec = 1; ShotWaitSec = 850
         }
 
         # build_probe: placed-building phase-0 diagnostic (protocol 27 -
@@ -2613,10 +2783,9 @@
             Advisory = @('smoothness', 'anim_truth', 'march')
             Tier = 'smoke'; WanVariant = $false
         }
-        # The author FORGETS its ground track (KENSHICOOP_WD_FORGET_TRACK), so the peer's pickup
-        # names a drop it cannot match. Answering "untracked" and standing still is what left a
-        # picked-up item lying on the other side's ground; the run must instead converge through
-        # the site-anchored recovery. Smoke tier: this is the duplicate players actually hit.
+        # Lose the author's live ground track before applying the peer's pickup.
+        # Require the exact native instance from the original drop receipt, never
+        # a nearby item of the same template.
         inv_regear_forget = @{
             DiagEnv = @{ KENSHICOOP_INV_SYNC = '1'; KENSHICOOP_WORLD_SYNC = '1'; KENSHICOOP_INV_DUMP = '1'
                          KENSHICOOP_WD_FORGET_TRACK = '1' }

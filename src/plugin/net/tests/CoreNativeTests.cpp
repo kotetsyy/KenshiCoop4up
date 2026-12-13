@@ -16,6 +16,7 @@
 #include <map>
 #include <stdexcept>
 #include "../NetLink.h"
+#include "../../CoopLog.h"
 #include "../../../transport/TransportApi.h"
 #include "../../sync/SpeedAdmission.h"
 #pragma comment(lib, "advapi32.lib")
@@ -29,7 +30,9 @@ const unsigned ENTITY_COUNT = 64, SAVE_CHUNKS = 512;
 const u32 SAVE_ID = 701, LOAD_ID = 702;
 enum Op { START = 1, STATUS, PUBLISH, EVENTS, SAVE, SAMPLE,
           STOP, RESET_WORLD, READY_WORLD, SIM, EXIT_ACTOR, LOAD_WORLD, BUILD_REPLAY, INVALID_EVENT, CENSUS, SPAWN_LOOKUP, SPAWN_REPLY,
-          SPEED_CLICK, SPEED_EFFECTIVE, SPEED_HEARTBEAT, INVENTORY_CONTROLS, DEBUG_STATS };
+          SPEED_CLICK, SPEED_EFFECTIVE, SPEED_HEARTBEAT, INVENTORY_CONTROLS, DEBUG_STATS,
+          SAMPLE_NO_TIME, CLOCK_BURST, CLOCK_MARKER, CLOCK_DRAIN, TRACE_LOG, ENTITY_LIMIT,
+          ENV_INVENTORY_CONTROL, SAVE_REQUEST };
 void require(bool value, const char* error) {
     if (!value) throw std::runtime_error(error);
 }
@@ -139,6 +142,7 @@ struct Child {
     Bytes rpc(Op op, const Bytes& payload = Bytes()) { beginRpc(op, payload); return finishRpc(); }
     NetStatus status() { Bytes b = rpc(STATUS); Reader r(b); NetStatus s = r.get<NetStatus>(); r.done(); return s; }
     NetDebugStats debugStats(u32* playerId = 0) { Bytes b = rpc(DEBUG_STATS); Reader r(b); u32 id = r.get<u32>(); if (playerId) *playerId = id; NetDebugStats s = r.get<NetDebugStats>(); r.done(); return s; }
+    std::string trace() { Bytes b = rpc(TRACE_LOG); Reader r(b); std::string text = r.string(); r.done(); return text; }
     void start(bool host, bool steam, u32 port) {
         Bytes b; put(b, u32(host)); put(b, u32(steam)); put(b, port);
         Bytes reply = rpc(START, b); Reader r(reply); require(r.get<u32>() == 1, "NetLink start not accepted"); r.done();
@@ -148,6 +152,28 @@ struct Child {
     void sim(u32 delay) { Bytes b; put(b, delay); rpc(SIM, b); }
     void finish() { rpc(EXIT_ACTOR); require(WaitForSingleObject(process, 5000) == WAIT_OBJECT_0, "actor shutdown timeout"); DWORD exit = 1; require(GetExitCodeProcess(process, &exit) && exit == 0, "actor shutdown failed"); }
 };
+std::string dropRecord(Child& child, const char* path) {
+    const DWORD begin = GetTickCount();
+    const std::string key = std::string(" path=") + path + " ";
+    for (;;) {
+        const std::string text = child.trace();
+        size_t at = 0;
+        while ((at = text.find("NATIVE_DROP ", at)) != std::string::npos) {
+            const size_t end = text.find('\n', at);
+            const std::string line = text.substr(at, end == std::string::npos ? end : end - at);
+            if (line.find(key) != std::string::npos) return line;
+            ++at;
+        }
+        require(GetTickCount() - begin < NETWORK_MS, "missing actual native drop diagnostic");
+        Sleep(10); // A send-closed observation may precede the provider event.
+    }
+}
+u64 dropField(const std::string& record, const char* field) {
+    const std::string key = std::string(" ") + field + "=";
+    const size_t at = record.find(key);
+    require(at != std::string::npos, "native drop diagnostic omitted context");
+    return _strtoui64(record.c_str() + at + key.size(), 0, 10);
+}
 struct StateKey {
     u32 owner, index;
     bool operator<(const StateKey& other) const { return owner != other.owner ? owner < other.owner : index < other.index; }
@@ -165,25 +191,42 @@ struct Observation {
     u32 speedCommands, speedHeartbeats, speedSets;
     float speedMult;
     bool speedPaused;
-    u32 checkpointAcks, ordinaryInventories, inventoryOperations[4];
+    u32 checkpointAcks, ordinaryInventories, inventoryOperations[5];
+    u32 worldBefore,worldAfter,pickupVerdicts,pickupLoad,verdictLoad,ordinaryRevision;
     Observation() : begins(0), files(0), dones(0), gos(0), readyLoad(0), lastGo(0), buildPlaces(0), buildRemoves(0), bytes(0), lastGoWorld(0), saveGood(true), goOrdered(true), buildGood(true), censusGood(true), spawnReqOwners(0), spawnInfoOwners(0),
         speedCommands(0), speedHeartbeats(0), speedSets(0), speedMult(1.0f), speedPaused(false) {
         std::memset(censusPackets, 0, sizeof(censusPackets)); std::memset(censusRows, 0, sizeof(censusRows));
         checkpointAcks=ordinaryInventories=0;
+        worldBefore=worldAfter=pickupVerdicts=pickupLoad=verdictLoad=ordinaryRevision=0;
         std::memset(inventoryOperations,0,sizeof(inventoryOperations));
     }
 };
-void collect(Inbound& inbound, Observation& result, bool isHost) {
+void collect(Inbound& inbound, Observation& result, bool isHost, bool drainClock = true) {
     std::deque<InboundInv> inventories; std::deque<InboundInvXferAck> verdicts;
     inbound.drainInventory(inventories,verdicts);
     while (!inventories.empty()) {
         if (inventories.front().flags & INV_FLAG_CHECKPOINT_ACK) ++result.checkpointAcks;
-        else ++result.ordinaryInventories;
+        else if(inventories.front().flags & INV_FLAG_WORLD_BEFORE)++result.worldBefore;
+        else if(inventories.front().flags & INV_FLAG_WORLD_AFTER)++result.worldAfter;
+        else { ++result.ordinaryInventories;result.ordinaryRevision=inventories.front().revision; }
         inventories.pop_front();
+    }
+    while(!verdicts.empty()) {
+        if(verdicts.front().pkt.operation==INV_OP_WORLD_PICKUP) {
+            require(!isHost && verdicts.front().ownerId==0 &&
+                verdicts.front().pkt.xferOwnerId==1,"world pickup verdict origin/recipient changed");
+            ++result.pickupVerdicts;result.verdictLoad=verdicts.front().pkt.worldLoadId;
+        }
+        verdicts.pop_front();
     }
     std::deque<InboundInvXfer> transfers; inbound.drainInvXfers(transfers);
     while (!transfers.empty()) {
-        require(transfers.front().pkt.operation<4,"invalid inventory operation delivered");
+        require(transfers.front().pkt.operation<=INV_OP_WORLD_PICKUP,"invalid inventory operation delivered");
+        if(transfers.front().pkt.operation==INV_OP_WORLD_PICKUP) {
+            require(transfers.front().ownerId==(isHost?1:0) &&
+                transfers.front().pkt.ownerId==1,"world pickup transport inferred actor from recipient");
+            result.pickupLoad=transfers.front().pkt.worldLoadId;
+        }
         ++result.inventoryOperations[transfers.front().pkt.operation]; transfers.pop_front();
     }
     std::deque<InboundEntity> entities; inbound.drainEntities(entities);
@@ -251,8 +294,10 @@ void collect(Inbound& inbound, Observation& result, bool isHost) {
             ++result.gos;
         }
         gos.pop_front(); }
-    std::deque<InboundTime> times; inbound.drainTime(times);
-    while (!times.empty()) { if (times.front().pkt.readyLoadId) result.readyLoad = times.front().pkt.readyLoadId; times.pop_front(); }
+    if (drainClock) {
+        std::deque<InboundTime> times; inbound.drainTime(times);
+        while (!times.empty()) { if (times.front().pkt.readyLoadId) result.readyLoad = times.front().pkt.readyLoadId; times.pop_front(); }
+    }
     std::deque<InboundBuildPlace> places; inbound.drainBuildPlace(places);
     while (!places.empty()) {
         const BuildPlacePacket& p = places.front().pkt;
@@ -281,11 +326,13 @@ Bytes serialize(const Observation& result) {
     put(out, u32(result.censusGood)); put(out, result.spawnReqOwners); put(out, result.spawnInfoOwners);
     put(out, result.speedCommands); put(out, result.speedHeartbeats); put(out, result.speedSets);
     put(out,result.checkpointAcks); put(out,result.ordinaryInventories);
-    for (u32 i=0;i<4;++i) put(out,result.inventoryOperations[i]);
+    for (u32 i=0;i<5;++i) put(out,result.inventoryOperations[i]);
+    put(out,result.worldBefore);put(out,result.worldAfter);put(out,result.pickupVerdicts);
+    put(out,result.pickupLoad);put(out,result.verdictLoad);put(out,result.ordinaryRevision);
     put(out, result.speedMult); put(out, u32(result.speedPaused)); return out;
 }
-Observation sample(Child& child) {
-    Bytes b = child.rpc(SAMPLE); Reader r(b); Observation out;
+Observation sample(Child& child, bool drainClock = true) {
+    Bytes b = child.rpc(drainClock ? SAMPLE : SAMPLE_NO_TIME); Reader r(b); Observation out;
     u32 n = r.get<u32>(); require(n <= ENTITY_COUNT * MAX_PLAYERS, "unexpected consumer entity count");
     for (u32 i = 0; i < n; ++i) { StateKey key; key.owner = r.get<u32>(); key.index = r.get<u32>(); out.states[key] = r.get<float>(); }
     n = r.get<u32>(); require(n <= 1024, "unexpected consumer event count"); for (u32 i = 0; i < n; ++i) out.events.push_back(r.get<u64>());
@@ -297,7 +344,9 @@ Observation sample(Child& child) {
     out.censusGood = r.get<u32>() != 0; out.spawnReqOwners = r.get<u32>(); out.spawnInfoOwners = r.get<u32>();
     out.speedCommands = r.get<u32>(); out.speedHeartbeats = r.get<u32>(); out.speedSets = r.get<u32>();
     out.checkpointAcks=r.get<u32>(); out.ordinaryInventories=r.get<u32>();
-    for (u32 i=0;i<4;++i) out.inventoryOperations[i]=r.get<u32>();
+    for (u32 i=0;i<5;++i) out.inventoryOperations[i]=r.get<u32>();
+    out.worldBefore=r.get<u32>();out.worldAfter=r.get<u32>();out.pickupVerdicts=r.get<u32>();
+    out.pickupLoad=r.get<u32>();out.verdictLoad=r.get<u32>();out.ordinaryRevision=r.get<u32>();
     out.speedMult = r.get<float>(); out.speedPaused = r.get<u32>() != 0; r.done(); return out;
 }
 bool hasStates(const Observation& s, u32 owner, u32 base) {
@@ -409,6 +458,8 @@ u32 reservePort() {
 int actor() {
     HANDLE input = GetStdHandle(STD_INPUT_HANDLE), output = GetStdHandle(STD_OUTPUT_HANDLE);
     Inbound inbound; NetLink net; Observation observed; u32 timeSequence = 0, speedSequence = 0;
+    char logName[80]; _snprintf(logName, sizeof(logName) - 1, "core-native-%lu.log", GetCurrentProcessId()); logName[sizeof(logName) - 1] = 0;
+    logInit(logName, "CORE");
     bool isHost = false;
     for (;;) {
         Bytes frame = readFrame(input, false); Reader r(frame); Op op = Op(r.get<u32>()); Bytes result; bool finish = false;
@@ -424,7 +475,22 @@ int actor() {
                 break;
             }
             case STATUS: { r.done(); NetStatus s; net.copyStatus(&s); put(result, s); break; }
+            case SAVE_REQUEST: {
+                r.done(); SaveReqPacket p = { PKT_SAVE_REQ, net.localId(), 42, "admission" };
+                net.queueSaveReq(p); break;
+            }
             case DEBUG_STATS: { r.done(); put(result, net.localId()); NetDebugStats s; net.copyDebugStats(&s); put(result, s); break; }
+            case TRACE_LOG: {
+                r.done(); HANDLE file = CreateFileA(logName, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, 0, OPEN_EXISTING, 0, 0);
+                require(file != INVALID_HANDLE_VALUE, "native diagnostic log unavailable");
+                const DWORD size = GetFileSize(file, 0);
+                if (size == INVALID_FILE_SIZE || size > 1024 * 1024) { CloseHandle(file); throw std::runtime_error("native diagnostic log exceeded test bound"); }
+                std::string text(size, '\0'); DWORD got = 0;
+                const BOOL read = !size || ReadFile(file, &text[0], size, &got, 0);
+                CloseHandle(file); require(read && got == size, "native diagnostic log read failed");
+                putString(result, text); break;
+            }
+            case ENTITY_LIMIT: r.done(); net.setOwnedEntities(net.localId(), 0, 8193); break;
             case PUBLISH: {
                 u32 base = r.get<u32>(); r.done(); EntityState entities[ENTITY_COUNT]; std::memset(entities, 0, sizeof(entities));
                 for (u32 i = 0; i < ENTITY_COUNT; ++i) { entities[i].hType = 1; entities[i].hContainer = 41; entities[i].hContainerSerial = 3;
@@ -487,6 +553,34 @@ int actor() {
                 net.queueInvSnapshot(net.localId(),0,key,0,0,0,2);
                 break;
             }
+            case ENV_INVENTORY_CONTROL: {
+                const u32 kind=r.get<u32>(),load=r.get<u32>(),target=r.get<u32>();r.done();
+                const u32 key[5]={1,41,3,9301,7};
+                if(kind==0 || kind==1 || kind==4) {
+                    const u8 flags=kind==0?INV_FLAG_WORLD_BEFORE:
+                        kind==1?(INV_FLAG_WORLD_AFTER|INV_FLAG_TRANSACTION|INV_FLAG_CHECKPOINT):0;
+                    net.queueInvSnapshot(net.localId(),0,key,0,0,flags,kind==4?load:(kind==0?1:2));
+                } else if(kind==2) {
+                    InvXferPacket p;std::memset(&p,0,sizeof(p));
+                    p.type=PKT_INV_XFER;p.operation=INV_OP_WORLD_PICKUP;
+                    p.ownerId=isHost?target:net.localId();p.xferId=isHost?2:803;
+                    p.sourceRevision=1;p.actorRevision=isHost?2:1;p.quantity=1;p.itemType=4;
+                    p.dType=1;p.dContainer=41;p.dContainerSerial=3;p.dIndex=9301;p.dSerial=7;
+                    p.worldToken=net.currentWorldToken();p.worldLoadId=load;
+                    p.worldScopeId=1;p.worldObjectId=17;p.worldDigest=1;p.worldActorDigest=1;
+                    std::strcpy(p.stringID,"copper");
+                    std::vector<InvItemEntry> contents;net.queueInvXfer(p,contents);
+                } else {
+                    require(kind==3 && isHost,"invalid source verdict fixture");
+                    InvXferAckPacket p;std::memset(&p,0,sizeof(p));
+                    p.type=PKT_INV_XFER_ACK;p.operation=INV_OP_WORLD_PICKUP;
+                    p.xferOwnerId=target;p.xferId=803;p.requested=1;p.wallet=-1;
+                    p.verdict=XFER_ACK_ACCEPT;p.applied=1;p.worldCheckpoint=2;p.worldEpoch=2;p.worldDigest=1;
+                    p.worldToken=net.currentWorldToken();p.worldLoadId=load;
+                    net.queueInvXferAck(p);
+                }
+                break;
+            }
             case SPEED_CLICK:
             case SPEED_EFFECTIVE:
             case SPEED_HEARTBEAT: {
@@ -534,8 +628,9 @@ int actor() {
                 go.type = PKT_LOAD_GO; go.ownerId = net.localId(); go.loadId = loadId;
                 go.fingerprint = 0x34567890; std::strcpy(go.name, "native-test"); net.queueLoadGo(go); break;
             }
-            case SAMPLE: {
-                r.done(); collect(inbound, observed, isHost); result = serialize(observed);
+            case SAMPLE:
+            case SAMPLE_NO_TIME: {
+                r.done(); collect(inbound, observed, isHost, op == SAMPLE); result = serialize(observed);
                 require(GetModuleHandleW(L"steam_api64.dll") == 0, "UDP core consumer loaded Steam API");
                 require(GetModuleHandleW(L"KenshiCoopNetSteam.dll") == 0, "UDP core consumer loaded Steam provider/fallback");
                 break;
@@ -548,6 +643,41 @@ int actor() {
             case READY_WORLD: {
                 u32 load = r.get<u32>(); r.done(); net.queueWorldReady(load);
                 TimePacket p; std::memset(&p, 0, sizeof(p)); p.type = PKT_TIME; p.ownerId = net.localId(); p.seq = ++timeSequence; p.gameHours = 37.5; p.readyLoadId = load; net.queueTime(p); break;
+            }
+            case CLOCK_BURST: {
+                u32 count = r.get<u32>(); std::string marker = r.string(); r.done();
+                require(count <= 160, "oversized clock backlog fixture");
+                for (u32 i = 0; i < count; ++i) {
+                    TimePacket p; std::memset(&p, 0, sizeof(p));
+                    p.type = PKT_TIME; p.ownerId = net.localId(); p.seq = ++timeSequence;
+                    p.gameHours = 1000.0 + p.seq; net.queueTime(p);
+                }
+                NetDebugStats before; net.copyDebugStats(&before);
+                // Wait for a newer worker snapshot with no publications or
+                // pending reliable bytes, then change the roster. Its reliable
+                // lane receipt proves all earlier TIMEs crossed dispatch.
+                DWORD begin = GetTickCount();
+                for (;;) {
+                    NetDebugStats s; net.copyDebugStats(&s); NetStatus status; net.copyStatus(&status);
+                    require(status.phase != NET_FAILED, "clock producer failed while publishing backlog");
+                    if (s.sampleTickMs != before.sampleTickMs && !s.pendingReliableBytes) break;
+                    require(GetTickCount() - begin < NETWORK_MS, "clock backlog publication did not drain");
+                    Sleep(10);
+                }
+                net.setLocalName(marker.c_str()); break;
+            }
+            case CLOCK_MARKER: {
+                r.done(); char name[64] = { 0 }; net.copyPeerName(0, name, sizeof(name));
+                putString(result, name); put(result, net.localId()); put(result, u32(net.isRunning())); break;
+            }
+            case CLOCK_DRAIN: {
+                r.done(); std::deque<InboundTime> times; inbound.drainTime(times);
+                put(result, u32(times.size()));
+                while (!times.empty()) {
+                    put(result, times.front().ownerId); put(result, times.front().pkt);
+                    times.pop_front();
+                }
+                break;
             }
             case SIM: {
                 u32 delay = r.get<u32>(); r.done();
@@ -562,18 +692,297 @@ int actor() {
         } catch (const std::exception& error) { Bytes reply; put(reply, u32(0)); putString(reply, error.what()); writeFrame(output, reply); }
         if (!frame.empty()) SecureZeroMemory(&frame[0], frame.size());
         if (!result.empty()) SecureZeroMemory(&result[0], result.size());
-        if (finish) return 0;
+        if (finish) { logClose(); DeleteFileA(logName); return 0; }
     }
 }
-int controller(const std::wstring& udp, const std::wstring& steam) {
+void waitClockMarker(Child& join, const char* marker, u32 identity) {
+    DWORD begin = GetTickCount();
+    for (;;) {
+        NetStatus s = join.status();
+        require(s.phase == NET_CONNECTED && s.error == NET_ERR_NONE && s.memberMask == 3 && s.connectAttempts == 1,
+                "undrained TIME backlog terminated connection or changed membership");
+        Bytes b = join.rpc(CLOCK_MARKER); Reader r(b); std::string name = r.string();
+        require(r.get<u32>() == identity && r.get<u32>() == 1, "clock backlog lost JOIN identity/worker");
+        r.done();
+        if (name == marker) return;
+        require(GetTickCount() - begin < NETWORK_MS, "TIME reliable-lane receipt barrier missing");
+        Sleep(10);
+    }
+}
+void sendClockBurst(Child& host, Child& join, u32 count, const char* marker, u32 identity) {
+    Bytes b; put(b, count); putString(b, marker); host.rpc(CLOCK_BURST, b);
+    waitClockMarker(join, marker, identity);
+}
+void clockBacklogRegression(const std::wstring& exe, const std::wstring& cwd, HANDLE job) {
+    // No READY_WORLD and no drainTime until all 160 HOST samples have crossed
+    // the real GNS/NetLink receive boundary. SAMPLE_NO_TIME still pumps controls.
+    Child host(exe, cwd, job), join(exe, cwd, job); u32 port = reservePort();
+    host.start(true, false, port); waitPhase(host, NET_LISTENING);
+    join.start(false, false, port); waitPhase(join, NET_CONNECTED);
+    DWORD begin = GetTickCount();
+    while (host.status().memberMask != 3 || join.status().memberMask != 3) {
+        require(GetTickCount() - begin < NETWORK_MS, "clock regression roster incomplete"); Sleep(10);
+    }
+    u32 identity = 0; join.debugStats(&identity); require(identity == 1, "unexpected isolated JOIN identity");
+    // LOAD_GO flushes world queues. Establish the world BEFORE accumulating
+    // clocks, and do not issue another GO until newest-state delivery is read.
+    Bytes initialGo; put(initialGo, u32(500)); host.rpc(LOAD_WORLD, initialGo); begin = GetTickCount();
+    while (sample(join, false).lastGo != 500) {
+        require(GetTickCount() - begin < NETWORK_MS, "initial clock regression LOAD_GO missing"); Sleep(10);
+    }
+    sendClockBurst(host, join, 96, "Clock96", identity);
+    host.beginRpc(SAVE); begin = GetTickCount();
+    for (;;) {
+        Observation s = sample(join, false);
+        require(s.saveGood, "save stream corrupted while clock consumer held");
+        if (s.dones == 1) break;
+        require(GetTickCount() - begin < NETWORK_MS, "save stream blocked by undrained clock"); Sleep(10);
+    }
+    host.finishRpc();
+    sendClockBurst(host, join, 64, "Clock160", identity);
+    // Allow two automatic 2-second TIME_PING/PONG periods with TIME undrained.
+    // There is no public syncSamples counter: this checks survival, not pongs.
+    begin = GetTickCount();
+    do { waitClockMarker(join, "Clock160", identity); Sleep(10); } while (GetTickCount() - begin < 4200);
+    Bytes drained = join.rpc(CLOCK_DRAIN); Reader clocks(drained);
+    require(clocks.get<u32>() == 1, "single clock producer did not retain bounded latest state");
+    require(clocks.get<u32>() == 0, "HOST clock origin changed");
+    require(host.status().memberMask == 3 && host.status().error == NET_ERR_NONE,
+            "HOST lost member identity during slow-load clock backlog");
+    TimePacket latest = clocks.get<TimePacket>(); clocks.done();
+    require(latest.seq == 160 && latest.gameHours == 1160.0, "latest absolute HOST time lost during load");
+    // Only now may the ordered DONE-following-GO reset the sampled clocks.
+    Bytes load; put(load, LOAD_ID); host.rpc(LOAD_WORLD, load); begin = GetTickCount();
+    Observation final;
+    do {
+        final = sample(join, false);
+        require(GetTickCount() - begin < NETWORK_MS, "post-backlog load control blocked"); Sleep(10);
+    } while (final.gos != 1);
+    require(final.saveGood && final.goOrdered && final.begins == 1 && final.files == SAVE_CHUNKS &&
+            final.dones == 1 && final.gos == 1 && final.lastGoWorld != 0,
+            "save/DONE/GO ordering changed during slow-load clock backlog");
+    sendClockBurst(host, join, 160, "Clock320", identity);
+    Bytes reset; put(reset, u32(0)); join.rpc(RESET_WORLD, reset);
+    drained = join.rpc(CLOCK_DRAIN); Reader cleared(drained);
+    require(cleared.get<u32>() == 0, "world reset retained pre-reset clock samples"); cleared.done();
+    waitClockMarker(join, "Clock320", identity);
+    host.finish(); join.finish();
+    std::printf("PASS real NetLink slow-load TIME mailbox, ordered save/load, identity and reset\n");
+
+    // HOST also receives JOIN clocks for its brake. A global last-only slot
+    // would erase quieter owners' readiness and clock state.
+    Inbound inbound; TimePacket p; std::memset(&p, 0, sizeof(p)); p.type = PKT_TIME;
+    for (u32 owner = 1; owner <= MAX_JOINS; ++owner) {
+        p.ownerId = owner; p.seq = owner; p.gameHours = 20.0 + owner; p.readyLoadId = 800 + owner;
+        inbound.pushTime(owner, p);
+    }
+    p.ownerId = MAX_JOINS;
+    for (u32 seq = 1; seq <= 160; ++seq) {
+        p.seq = seq; p.gameHours = 2000.0 + seq; inbound.pushTime(MAX_JOINS, p);
+        require(inbound.canAcceptNative(), "undrained JOIN clocks blocked native control admission");
+    }
+    std::deque<InboundTime> times; inbound.drainTime(times);
+    require(times.size() == MAX_JOINS, "clock mailbox is not bounded latest-state per owner");
+    u32 seen = 0;
+    while (!times.empty()) {
+        const InboundTime& t = times.front(); require(t.ownerId > 0 && t.ownerId <= MAX_JOINS, "invalid clock mailbox owner");
+        require(!(seen & (1u << t.ownerId)), "clock mailbox duplicated owner"); seen |= 1u << t.ownerId;
+        require(t.pkt.ownerId == t.ownerId && t.pkt.readyLoadId == 800 + t.ownerId, "clock mailbox lost owner readiness");
+        require(t.pkt.seq == (t.ownerId == MAX_JOINS ? 160 : t.ownerId) &&
+                t.pkt.gameHours == (t.ownerId == MAX_JOINS ? 2160.0 : 20.0 + t.ownerId),
+                "busy JOIN clock evicted another owner's latest state"); times.pop_front();
+    }
+    p.ownerId = 1; inbound.pushTime(1, p); p.ownerId = 2; inbound.pushTime(2, p);
+    inbound.flushOwnerWorld(1); inbound.drainTime(times);
+    require(times.size() == 1 && times.front().ownerId == 2, "owner retirement cleared unrelated clock state");
+    times.clear(); inbound.pushTime(2, p); inbound.flushWorldState(); inbound.drainTime(times);
+    require(times.empty() && inbound.canAcceptNative(), "world reset failed to clear clock mailbox");
+    std::printf("PASS real Inbound per-JOIN latest clocks, readiness and owner/world retirement\n");
+}
+void environmentInventoryReadinessRegression(const std::wstring& exe,const std::wstring& cwd,HANDLE job) {
+    Child host(exe,cwd,job),join(exe,cwd,job);const u32 port=reservePort();
+    host.start(true,false,port);waitPhase(host,NET_LISTENING);
+    join.start(false,false,port);waitPhase(join,NET_CONNECTED);
+    DWORD begin=GetTickCount();
+    while(host.status().memberMask!=3 || join.status().memberMask!=3) {
+        require(GetTickCount()-begin<NETWORK_MS,"source readiness roster incomplete");Sleep(10);
+    }
+    for(u32 load=720;load<=721;++load) {
+        Bytes go;put(go,load);host.rpc(LOAD_WORLD,go);begin=GetTickCount();
+        while(sample(join).lastGo!=load) {
+            require(GetTickCount()-begin<NETWORK_MS,"source readiness LOAD_GO missing");Sleep(10);
+        }
+        if(load==720) {
+            host.events(980,1);join.events(1990,1);
+            Bytes ordinary;put(ordinary,u32(4));put(ordinary,load);put(ordinary,u32(1));
+            host.rpc(ENV_INVENTORY_CONTROL,ordinary);join.rpc(ENV_INVENTORY_CONTROL,ordinary);
+            Bytes before;put(before,u32(0));put(before,load);put(before,u32(1));
+            host.rpc(ENV_INVENTORY_CONTROL,before);join.rpc(ENV_INVENTORY_CONTROL,before);
+            Bytes after;put(after,u32(1));put(after,load);put(after,u32(1));host.rpc(ENV_INVENTORY_CONTROL,after);
+        } else {
+            // A new GO retires JOIN publications/pending frames from the old
+            // load. Test retention with a fresh JOIN event/snapshot, not those.
+            join.events(1991,1);
+            Bytes ordinary;put(ordinary,u32(4));put(ordinary,load);put(ordinary,u32(1));
+            join.rpc(ENV_INVENTORY_CONTROL,ordinary);
+        }
+        // Stale source commits/verdicts and another peer's commit precede valid
+        // controls on the same reliable lane. None may leak after READY either.
+        for(u32 kind=2;kind<=3;++kind) {
+            Bytes stale;put(stale,kind);put(stale,load-1);put(stale,u32(1));
+            host.rpc(ENV_INVENTORY_CONTROL,stale);
+            if(kind==2) {
+                join.rpc(ENV_INVENTORY_CONTROL,stale);
+                Bytes wrong;put(wrong,kind);put(wrong,load);put(wrong,u32(2));
+                host.rpc(ENV_INVENTORY_CONTROL,wrong);
+            }
+            Bytes current;put(current,kind);put(current,load);put(current,u32(1));
+            host.rpc(ENV_INVENTORY_CONTROL,current);
+            if(kind==2)join.rpc(ENV_INVENTORY_CONTROL,current);
+        }
+        begin=GetTickCount();const u32 expected=load-719;
+        for(;;) {
+            Observation h=sample(host),j=sample(join);
+            require(h.events.empty() && j.events.empty() && !h.ordinaryInventories && !j.ordinaryInventories &&
+                !h.readyLoad && !j.readyLoad,"scoped source control opened ordinary pre-READY gameplay");
+            require(h.inventoryOperations[INV_OP_WORLD_PICKUP]<=expected &&
+                j.inventoryOperations[INV_OP_WORLD_PICKUP]<=expected && j.pickupVerdicts<=expected,
+                "stale-load or wrong-recipient source control delivered");
+            if(h.inventoryOperations[INV_OP_WORLD_PICKUP]==expected &&
+                j.inventoryOperations[INV_OP_WORLD_PICKUP]==expected && j.pickupVerdicts==expected &&
+                h.worldBefore==1 && j.worldBefore==1 && j.worldAfter==1) {
+                require(h.pickupLoad==load && j.pickupLoad==load && j.verdictLoad==load,
+                    "source control lost its specific load");break;
+            }
+            require(GetTickCount()-begin<NETWORK_MS,"source reconciliation deadlocked behind READY");Sleep(10);
+        }
+    }
+    Bytes ready;put(ready,u32(721));join.rpc(READY_WORLD,ready);begin=GetTickCount();
+    for(;;) {
+        Observation h=sample(host),j=sample(join);
+        require(h.inventoryOperations[INV_OP_WORLD_PICKUP]==2 &&
+            j.inventoryOperations[INV_OP_WORLD_PICKUP]==2 && j.pickupVerdicts==2,
+            "retired source control escaped after READY");
+        require(h.events.size()<=1 && j.events.size()<=1 &&
+            h.ordinaryInventories<=1 && j.ordinaryInventories<=1,
+            "retired ordinary publication escaped its load epoch");
+        if(h.events.size()==1 && j.events.size()==1 && h.ordinaryInventories==1 &&
+            j.ordinaryInventories==1 && h.readyLoad==721) {
+            require(h.events[0]==((u64(1)<<32)|1991) && j.events[0]==980 &&
+                h.ordinaryRevision==721 && j.ordinaryRevision==720,
+                "READY resumed stale JOIN events or inventory instead of current-load publications");
+            break;
+        }
+        require(GetTickCount()-begin<NETWORK_MS,"ordinary traffic did not resume after source-ready load");Sleep(10);
+    }
+    join.finish();host.finish();
+    std::printf("PASS actual NetLink scoped source controls before READY, load/recipient fences and ordinary traffic retention\n");
+}
+// Withhold the host's ACK receipt (roster) across a full TIME_PING interval.
+// The real provider transports each lane independently; ACK submission alone
+// cannot be used to order a JOIN's other lanes at the receiver.
+void admissionRegression(const std::wstring& exe, const std::wstring& cwd, HANDLE job, const std::wstring& udp) {
+    HMODULE dll = LoadLibraryExW(udp.c_str(), 0, 0x00000100 | 0x00000800);
+    require(dll != 0, "load admission host provider failed");
+    CoopNetGetApiFn get = (CoopNetGetApiFn)GetProcAddress(dll, "KenshiCoopNet_GetApi");
+    CoopNetApi api = {};
+    require(get && get(COOP_NET_ABI_VERSION, sizeof(api), &api) == COOP_NET_OK, "host ABI failed");
+    char error[COOP_NET_ERROR_CAPACITY] = {};
+    void* ctx = api.create(error, sizeof(error)); require(ctx != 0, error);
+    struct Lease {
+        CoopNetApi& api; void* ctx; HMODULE dll;
+        ~Lease() { api.stop(ctx); api.destroy(ctx); FreeLibrary(dll); }
+    } lease = { api, ctx, dll };
+    CoopNetConfig cfg = {}; cfg.size = sizeof(cfg); cfg.mode = COOP_NET_UDP;
+    cfg.host = 1; cfg.generation = 1; cfg.port = reservePort(); cfg.address = "127.0.0.1";
+    require(api.start(ctx, &cfg, error, sizeof(error)) == COOP_NET_OK, error);
+    Child join(exe, cwd, job); join.start(false, false, cfg.port);
+    NativeFrame host = {}; host.magic = NATIVE_FRAME_MAGIC; host.version = PROTOCOL_VERSION;
+    host.incarnation = host.originIncarnation = 111; host.session = 222; host.lane = GAME_RELIABLE;
+    u32 conn = 0; u64 incarnation = 0; bool ack = false, ping = false, save = false;
+    bool refreshRoster = false;
+#ifdef KENSHICOOP_NET_DIAG
+    std::string mirrored;
+#endif
+    const DWORD begin = GetTickCount(); DWORD ackAt = 0;
+    while (GetTickCount() - begin < 12000) {
+        CoopNetEvent event = {}; event.size = sizeof(event);
+        const int result = api.poll(ctx, &event); require(result >= 0, "admission host poll failed");
+        Bytes body;
+        if (result) {
+            if (event.type == COOP_NET_EVENT_MESSAGE) {
+                const u8* data = (const u8*)event.data;
+                body.assign(data, data + event.dataSize); conn = event.connection;
+            }
+            api.releaseEvent(ctx, &event);
+        }
+        if (!body.empty()) {
+            Reader r(body); NativeFrame frame = r.get<NativeFrame>(); u8 type = r.get<u8>();
+            if (type == PKT_HELLO) {
+                require(!incarnation, "unexpected reconnect"); incarnation = frame.incarnation;
+                WelcomePacket w = { PKT_WELCOME, PROTOCOL_VERSION, 1 };
+                host.sequence = host.originSequence = 1; host.payloadBytes = sizeof(w);
+                Bytes packet; put(packet, host); put(packet, w);
+                require(api.send(ctx, conn, GAME_RELIABLE, &packet[0], u32(packet.size())) == COOP_NET_OK, "WELCOME failed");
+            } else if (type == PKT_SESSION_ACK) {
+                require(!ack && frame.lane == GAME_RELIABLE && frame.origin == 1, "invalid SESSION_ACK");
+                ack = true; ackAt = GetTickCount(); join.rpc(SAVE_REQUEST);
+            } else {
+                if (host.sequence < 4) std::fprintf(stderr, "Early type=%u lane=%u\n", unsigned(type), unsigned(frame.lane));
+                require(host.sequence >= 4, "JOIN application frame preceded matching host admission roster");
+                if (type == PKT_TIME_PING) ping = true;
+                if (type == PKT_SAVE_REQ) {
+                    require(!save && r.get<u32>() == 1 && r.get<u32>() == 42, "lost or duplicate save request");
+                    save = true;
+                }
+#ifdef KENSHICOOP_NET_DIAG
+                if (type == PKT_DEBUG_LOG_FILE) {
+                    require(r.get<u64>() == mirrored.size(), "log mirror did not start at zero or restarted");
+                    const u16 bytes = r.get<u16>();
+                    require(bytes && bytes == body.size() - r.at, "bad log mirror chunk");
+                    mirrored.append((const char*)&body[r.at], bytes);
+                    refreshRoster = host.sequence == 4;
+                }
+                if (ping && save && mirrored.find("UpdatedHost") != std::string::npos) break;
+#else
+                if (ping && save) break;
+#endif
+            }
+        }
+        if (refreshRoster || (ack && host.sequence < 4 && GetTickCount() - ackAt >= (host.sequence - 1) * 1150)) {
+            // First omit our member bit, then reuse our slot with a stale incarnation.
+            ++host.sequence; host.originSequence = host.sequence;
+            RosterPacket roster = {}; roster.type = PKT_PLAYER_ROSTER;
+            // A second valid roster should append new log bytes, not rewind the mirror.
+            if (refreshRoster) { std::strcpy(roster.name[0], "UpdatedHost"); refreshRoster = false; }
+            host.payloadBytes = sizeof(roster) + 1 + MAX_PLAYERS * sizeof(u64);
+            Bytes packet; put(packet, host); put(packet, roster); put(packet, u8(host.sequence == 2 ? 1 : 3));
+            put(packet, host.incarnation); put(packet, host.sequence == 3 ? incarnation + 1 : incarnation);
+            packet.resize(sizeof(host) + host.payloadBytes);
+            require(api.send(ctx, conn, GAME_RELIABLE, &packet[0], u32(packet.size())) == COOP_NET_OK, "roster failed");
+        }
+        if (!result) Sleep(1);
+    }
+    join.finish();
+    require(ack && ping && save, "JOIN did not resume clock and queued bulk after admission");
+#ifdef KENSHICOOP_NET_DIAG
+    require(mirrored.find("UpdatedHost") != std::string::npos, "missing admitted mirror bytes after roster refresh");
+#endif
+    std::printf("PASS actual NetLink JOIN lanes wait for matching host admission roster\n");
+}
+int controller(const std::wstring& udp, const std::wstring& steam, bool admissionOnly = false) {
     PrivateRuntime runtime; const std::wstring exe = runtime.path + L"\\core_native_tests.exe";
     require(CopyFileW(executablePath().c_str(), exe.c_str(), TRUE) != FALSE, "copy exact core consumer failed");
     require(CopyFileW(udp.c_str(), (runtime.path + L"\\KenshiCoopNetUDP.dll").c_str(), TRUE) != FALSE, "copy exact UDP provider failed");
-    require(CopyFileW(steam.c_str(), (runtime.path + L"\\KenshiCoopNetSteam.dll").c_str(), TRUE) != FALSE, "copy exact Steam provider failed");
+    if (!admissionOnly) require(CopyFileW(steam.c_str(), (runtime.path + L"\\KenshiCoopNetSteam.dll").c_str(), TRUE) != FALSE, "copy exact Steam provider failed");
     HANDLE job = CreateJobObjectW(0, 0); require(job != 0, "core consumer cleanup job unavailable");
     struct JobLease { HANDLE h; ~JobLease() { CloseHandle(h); } } lease = { job };
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits; std::memset(&limits, 0, sizeof(limits)); limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     require(SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits)) != FALSE, "core consumer cleanup job configuration failed");
+    admissionRegression(exe, runtime.path, job, udp);
+    if (admissionOnly) return 0;
+    environmentInventoryReadinessRegression(exe,runtime.path,job);
+    clockBacklogRegression(exe, runtime.path, job);
     Child host(exe, runtime.path, job); const u32 port = reservePort();
     host.start(true, false, port); waitPhase(host, NET_LISTENING);
     Child first(exe, runtime.path, job), second(exe, runtime.path, job), third(exe, runtime.path, job);
@@ -827,6 +1236,10 @@ int controller(const std::wstring& udp, const std::wstring& steam) {
     require(host.status().phase == NET_LISTENING && second.status().phase == NET_CONNECTED && third.status().phase == NET_CONNECTED,
             "native remaining-peer lifecycle failed after departure during save");
     std::printf("PASS departure during bulk preserves healthy guests' exact data and reliable gameplay\n");
+    // Observe the real provider event, not a fabricated peer-left notification.
+    const std::string departed = dropRecord(host, "provider-disconnected");
+    require(dropField(departed, "reason") == 1000 && dropField(departed, "conn") != 0 &&
+            dropField(departed, "world") != 0, "native remote close lost its original provider reason/context");
     first.start(false, false, port); waitPhase(first, NET_CONNECTED);
     DWORD rejectionStarted = GetTickCount(); waitHostAdmission(host, first, 0, 705, rejectionStarted);
     Bytes rejectionWorld; put(rejectionWorld, u32(705)); host.rpc(LOAD_WORLD, rejectionWorld);
@@ -842,6 +1255,11 @@ int controller(const std::wstring& udp, const std::wstring& steam) {
         if (rejected.error == NET_ERR_PROTOCOL && !(rejected.memberMask & 2)) break;
         Sleep(10);
     }
+    const std::string rejected = dropRecord(host, "close-request");
+    require(dropField(rejected, "conn") != 0 && dropField(rejected, "player") == 1 &&
+            dropField(rejected, "reason") == 2002 && dropField(rejected, "admitted") == 1 &&
+            dropField(rejected, "peerReady") == 1 && dropField(rejected, "expectedLoad") == 705 &&
+            dropField(rejected, "world") != 0, "native protocol rejection lost pre-retirement first-cause context");
     first.rpc(STOP); host.events(7, 3);
     expectEvents(second, 0, 1, 9); expectEvents(third, 0, 1, 9);
     require(second.status().phase == NET_CONNECTED && third.status().phase == NET_CONNECTED,
@@ -861,6 +1279,17 @@ int controller(const std::wstring& udp, const std::wstring& steam) {
     require(observedConnecting, "real pending native connection attempt was not observed");
     awaiting.finish();
     std::printf("PASS real native connection attempt remains live beyond the old two-second restart boundary\n");
+    Child bounds(exe, runtime.path, job); bounds.start(true, false, reservePort()); waitPhase(bounds, NET_LISTENING);
+    bounds.rpc(ENTITY_LIMIT); waitPhase(bounds, NET_FAILED);
+    const std::string exhausted = dropRecord(bounds, "owned-entity-limit");
+    require(bounds.status().error == NET_ERR_QUEUE_FULL && dropField(exhausted, "bytes") == 8193 * sizeof(EntityState) &&
+            dropField(exhausted, "localReady") == 1, "native queue/bounds failure lost its first actual boundary");
+    bounds.rpc(ENTITY_LIMIT);
+    const std::string bounded = bounds.trace(); const size_t firstDrop = bounded.find("NATIVE_DROP ");
+    require(firstDrop != std::string::npos && bounded.find("NATIVE_DROP ", firstDrop + 1) == std::string::npos,
+            "repeated terminal boundary obscured the bounded first cause");
+    bounds.finish();
+    std::printf("PASS actual native provider close, protocol rejection and fail-closed boundary diagnostics\n");
     first.finish(); second.finish(); third.finish(); host.finish();
     Child unavailable(exe, runtime.path, job); unavailable.start(true, true, port);
     begin = GetTickCount(); while (unavailable.status().phase != NET_FAILED) { require(GetTickCount() - begin < RPC_MS, "unavailable Steam did not fail explicitly"); Sleep(10); }
@@ -872,8 +1301,10 @@ int controller(const std::wstring& udp, const std::wstring& steam) {
 int wmain(int argc, wchar_t** argv) {
     try {
         if (argc == 2 && std::wcscmp(argv[1], L"--actor") == 0) return actor();
+        if (argc == 4 && std::wcscmp(argv[1], L"--admission") == 0 && std::wcscmp(argv[2], L"--udp") == 0)
+            return controller(argv[3], L"", true);
         if (argc == 6 && std::wcscmp(argv[1], L"--controller") == 0 && std::wcscmp(argv[2], L"--udp") == 0 && std::wcscmp(argv[4], L"--steam") == 0)
             return controller(argv[3], argv[5]);
-        std::fprintf(stderr, "usage: core_native_tests --controller --udp <exact DLL> --steam <exact DLL>\n"); return 2;
+        std::fprintf(stderr, "usage: core_native_tests --controller --udp <exact DLL> --steam <exact DLL> | --admission --udp <exact DLL>\n"); return 2;
     } catch (const std::exception& error) { std::fprintf(stderr, "Core native consumer FAIL: %s\n", error.what()); return 1; }
 }

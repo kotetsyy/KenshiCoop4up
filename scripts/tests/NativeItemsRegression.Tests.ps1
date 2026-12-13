@@ -8,8 +8,30 @@ try {
     @'
 #include <cassert>
 #include "src/plugin/game/EngineScenario.h"
+#include "src/plugin/test/ScenarioTimed.h"
 using namespace coop::engine;
+struct EvidenceScenario : coop::TimedScenario {
+    explicit EvidenceScenario(unsigned long cadence) : TimedScenario("evidence_regression",cadence) {}
+    using TimedScenario::evidenceDue;
+    virtual void onStart(const coop::ScenarioContext&) {}
+    virtual bool onTick(const coop::ScenarioContext&) { return false; }
+};
 int main() {
+    // Zero is a real sample timestamp, not an uninitialized gate.
+    EvidenceScenario evidence(500);
+    assert(evidence.evidenceDue(0));
+    assert(!evidence.evidenceDue(0));
+    assert(!evidence.evidenceDue(0));
+    assert(!evidence.evidenceDue(15));
+    assert(!evidence.evidenceDue(499));
+    assert(evidence.evidenceDue(500));
+    assert(!evidence.evidenceDue(500));
+    assert(!evidence.evidenceDue(999));
+    assert(evidence.evidenceDue(1000));
+    EvidenceScenario late(500);
+    assert(late.evidenceDue(15));
+    assert(!late.evidenceDue(500));
+    assert(late.evidenceDue(515));
     ScenarioItemSample s = {};
     s.bag=4; s.source=2; s.ground=7; s.location=1; s.itemHand[3]=9; s.itemHand[4]=12;
     ScenarioItemStability stable;

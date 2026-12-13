@@ -11,10 +11,205 @@
 // (see resources/CODE_MAP.md).
 
 #include "EngineInternal.h"
+#include "../../netproto/EnvironmentItems.h"
 #include <mygui/MyGUI_InputManager.h>
 
 namespace coop {
 namespace engine {
+
+namespace {
+// separateIntoMyOwnSquad changes native platoon/member identity, not the
+// character's origin. Retain only identities actually read on this machine
+// immediately before our detach, guarded by its post-call full native hand.
+struct DetachedActorIdentity {
+    EnvironmentAnchor source;
+    unsigned int local[5];
+    Faction* faction;
+};
+std::map<Character*,DetachedActorIdentity> detachedActorIdentities;
+GameWorld* detachedActorWorld=0;
+unsigned int detachedActorGeneration=0;
+void scopeDetachedActorIdentities(GameWorld* world) {
+    const unsigned int generation=groundItemIdentityGeneration();
+    if (world!=detachedActorWorld || generation!=detachedActorGeneration) {
+        detachedActorIdentities.clear();
+        detachedActorWorld=world;detachedActorGeneration=generation;
+    }
+}
+// Saved platoon identity plus member ID identifies the character within its
+// faction. Require a unique current native match; template SID alone is not an
+// actor identity.
+bool environmentActorCandidate(GameWorld* world,Character* c,EnvironmentAnchor* out,
+                               unsigned int hand[5],bool preserveSource=true) {
+    if (!world || !c || !out || !hand) return false;
+    __try {
+        RootObject* root=reinterpret_cast<RootObject*>(c);
+        if (world->getIsInKillList(root) || isPlayerSquad(world,root) ||
+            (root->owner && root->owner->isPlayer) ||
+            !readObjectHand(root,hand) || hand[0]!=(unsigned int)CHARACTER ||
+            resolveCharByHand(hand[3],hand[4],hand[0],hand[1],hand[2])!=c) return false;
+        GameData* data=root->getGameData();
+        ActivePlatoon* active=c->getPlatoon();
+        Platoon* platoon=active?active->me:0;
+        GameData* faction=root->owner?root->owner->getData():0;
+        if (!data || data->stringID.empty() || data->stringID.size()>=sizeof(out->sid) ||
+            !faction || faction->stringID.empty() || !platoon ||
+            platoon->stringID.empty() || c->squadMemberID<0) return false;
+        scopeDetachedActorIdentities(world);
+        if (preserveSource) {
+            std::map<Character*,DetachedActorIdentity>::iterator saved=detachedActorIdentities.find(c);
+            if (saved!=detachedActorIdentities.end()) {
+                if (saved->second.faction==root->owner &&
+                    !memcmp(saved->second.local,hand,sizeof(saved->second.local)) &&
+                    !strcmp(saved->second.source.sid,data->stringID.c_str())) {
+                    *out=saved->second.source;
+                    return true;
+                }
+                detachedActorIdentities.erase(saved);
+            }
+        }
+        if (strlen(data->stringID.c_str())!=data->stringID.size() ||
+            strlen(faction->stringID.c_str())!=faction->stringID.size() ||
+            strlen(platoon->stringID.c_str())!=platoon->stringID.size()) return false;
+        memset(out,0,sizeof(*out));
+        out->present=1;out->type=(u32)CHARACTER;
+        strcpy(out->sid,data->stringID.c_str());
+        const int n=_snprintf(out->instance,sizeof(out->instance)-1,"%u:%s:%u:%s:%d",
+            (unsigned)faction->stringID.size(),faction->stringID.c_str(),
+            (unsigned)platoon->stringID.size(),platoon->stringID.c_str(),c->squadMemberID);
+        out->instance[sizeof(out->instance)-1]=0;
+        return n>0 && n<(int)sizeof(out->instance);
+    } __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+bool sameEnvironmentActorIdentity(const EnvironmentAnchor& a,const EnvironmentAnchor& b) {
+    return a.present==1 && b.present==1 && a.type==(u32)CHARACTER &&
+        b.type==(u32)CHARACTER && a.instance[0] &&
+        !strcmp(a.instance,b.instance) && !strcmp(a.sid,b.sid);
+}
+// Suppression removes update-list membership, not native platoon membership.
+// Scan the typed roster as well, sharing the active/dead match so a hidden
+// duplicate still makes the saved identity ambiguous. Never restore the NPC.
+bool findEnvironmentActorInPlatoons(GameWorld* world,const EnvironmentAnchor& identity,
+                                    Character*& found,unsigned int outHand[5]) {
+    __try {
+        if (!world->factionMgr) return false;
+        const lektor<Faction*>& factions=world->factionMgr->participants;
+        if (factions.size()>factions.capacity() || (factions.size() && !factions.valid())) return false;
+        for (unsigned int f=0;f<factions.size();++f) {
+            Faction* faction=factions[f];
+            if (!faction) continue;
+            const lektor<Platoon*>& platoons=faction->activePlatoons;
+            if (platoons.size()>platoons.capacity() || (platoons.size() && !platoons.valid())) return false;
+            for (unsigned int p=0;p<platoons.size();++p) {
+                Platoon* platoon=platoons[p];
+                ActivePlatoon* active=platoon?platoon->getActivePlatoon():0;
+                if (!active) continue;
+                if (active->me!=platoon || active->selfType!=DataObjectContainer::TYPE_PLATOON) return false;
+                const lektor<RootObject*>& members=active->things;
+                if (members.size()>members.capacity() || (members.size() && !members.valid())) return false;
+                for (unsigned int m=0;m<members.size();++m) {
+                    RootObject* root=members[m];
+                    unsigned int current[5];EnvironmentAnchor descriptor;
+                    if (!root || !readObjectHand(root,current) || current[0]!=(unsigned int)CHARACTER) continue;
+                    Character* c=resolveCharByHand(current[3],current[4],current[0],current[1],current[2]);
+                    if (!c || static_cast<RootObject*>(c)!=root) continue;
+                    if (!environmentActorCandidate(world,c,&descriptor,current) ||
+                        !sameEnvironmentActorIdentity(identity,descriptor)) continue;
+                    if (found && found!=c) return false;
+                    found=c;memcpy(outHand,current,sizeof(current));
+                }
+            }
+        }
+        return true;
+    } __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+bool separateNativeActor(Character* c,Faction** before,Faction** after) {
+    __try {
+        *before=static_cast<RootObject*>(c)->owner;
+        g_separateSquadFn(c,true);
+        *after=static_cast<RootObject*>(c)->owner;
+        return true;
+    } __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+}
+
+bool findEnvironmentActorByIdentity(GameWorld* world,const EnvironmentAnchor& identity,
+                                    unsigned int outHand[5]) {
+    if (!world || !outHand || identity.present!=1 || identity.type!=(u32)CHARACTER ||
+        !identity.sid[0] || !identity.instance[0] ||
+        !memchr(identity.sid,0,sizeof(identity.sid)) ||
+        !memchr(identity.instance,0,sizeof(identity.instance))) return false;
+    Character* found=0;
+    unsigned int current[5];EnvironmentAnchor descriptor;
+    const ogre_unordered_set<Character*>::type& live=world->charUpdateListMain;
+    for (ogre_unordered_set<Character*>::type::const_iterator it=live.begin();it!=live.end();++it) {
+        if (!environmentActorCandidate(world,*it,&descriptor,current) ||
+            !sameEnvironmentActorIdentity(identity,descriptor)) continue;
+        if (found && found!=*it) return false;
+        found=*it;memcpy(outHand,current,sizeof(current));
+    }
+    const ogre_unordered_map<hand,Character*>::type& dead=world->deathParade;
+    for (ogre_unordered_map<hand,Character*>::type::const_iterator it=dead.begin();it!=dead.end();++it) {
+        if (!environmentActorCandidate(world,it->second,&descriptor,current) ||
+            !sameEnvironmentActorIdentity(identity,descriptor)) continue;
+        if (found && found!=it->second) return false;
+        found=it->second;memcpy(outHand,current,sizeof(current));
+    }
+    return findEnvironmentActorInPlatoons(world,identity,found,outHand) && found!=0;
+}
+
+bool readEnvironmentActorIdentity(GameWorld* world,const unsigned int localHand[5],
+                                  EnvironmentAnchor* out) {
+    if (!world || !localHand || !out || localHand[0]!=(unsigned int)CHARACTER) return false;
+    Character* c=resolveCharByHand(localHand[3],localHand[4],localHand[0],localHand[1],localHand[2]);
+    unsigned int current[5];
+    if (!environmentActorCandidate(world,c,out,current) ||
+        memcmp(localHand,current,sizeof(current))) return false;
+    unsigned int unique[5];
+    return findEnvironmentActorByIdentity(world,*out,unique) &&
+        !memcmp(localHand,unique,sizeof(unique));
+}
+// Preserve native source identity across our own replication-only re-platooning.
+// Player squad operations keep their existing native semantics and are not
+// admitted to the nonplayer identity registry.
+bool detachFromTownAI(GameWorld* world,Character* c) {
+    if (!world || !c || !g_separateSquadFn) return false;
+    EnvironmentAnchor source;unsigned int before[5];
+    const bool captured=environmentActorCandidate(world,c,&source,before);
+    const unsigned int generation=groundItemIdentityGeneration();
+    Faction* oldFaction=0;Faction* newFaction=0;
+    if (!separateNativeActor(c,&oldFaction,&newFaction)) return false;
+    EnvironmentAnchor current;unsigned int after[5];
+    if (!captured || !generation || generation!=groundItemIdentityGeneration() ||
+        oldFaction!=newFaction ||
+        !environmentActorCandidate(world,c,&current,after,false) ||
+        strcmp(source.sid,current.sid)) return true;
+    if (detachedActorIdentities.size()>=16384 && !detachedActorIdentities.count(c)) {
+        for (std::map<Character*,DetachedActorIdentity>::iterator it=detachedActorIdentities.begin();
+             it!=detachedActorIdentities.end();) {
+            const unsigned int* h=it->second.local;
+            if (resolveCharByHand(h[3],h[4],h[0],h[1],h[2])!=it->first)
+                detachedActorIdentities.erase(it++);
+            else ++it;
+        }
+        if (detachedActorIdentities.size()>=16384) return true;
+    }
+    const bool first=detachedActorIdentities.find(c)==detachedActorIdentities.end();
+    DetachedActorIdentity& saved=detachedActorIdentities[c];
+    saved.source=source;saved.faction=newFaction;
+    memcpy(saved.local,after,sizeof(saved.local));
+#ifdef KENSHICOOP_HARNESS
+    if (first) {
+        char line[1024];_snprintf(line,sizeof(line)-1,
+            "[environment-native] ACTOR-DETACH-IDENTITY localOrigin=1 generation=%u sid='%.127s' source='%.127s' current='%.127s' before=%u,%u,%u,%u,%u after=%u,%u,%u,%u,%u",
+            generation,source.sid,source.instance,current.instance,
+            before[0],before[1],before[2],before[3],before[4],
+            after[0],after[1],after[2],after[3],after[4]);
+        line[sizeof(line)-1]=0;coop::logLine(line);
+    }
+#endif
+    return true;
+}
 
 // ---- Protocol 17: character stats sync --------------------------------------
 
@@ -680,8 +875,25 @@ bool writeGameSpeed(GameWorld* gw, float mult, bool paused) {
     }
 }
 
+#ifdef KENSHICOOP_HARNESS
+namespace {
+GameWorld* lastQuietSpeedWorld=0;
+unsigned int lastQuietSpeedGeneration=0;
+float lastQuietSpeedMult=0;
+bool lastQuietSpeedPaused=true;
+}
+bool readLastQuietGameSpeedWrite(GameWorld* gw,float* mult,bool* paused) {
+    if (!gw || !mult || !paused || gw!=lastQuietSpeedWorld ||
+        lastQuietSpeedGeneration!=groundItemIdentityGeneration()) return false;
+    *mult=lastQuietSpeedMult;*paused=lastQuietSpeedPaused;return true;
+}
+#endif
+
 bool writeGameSpeedQuiet(GameWorld* gw, float mult, bool paused) {
     if (!gw || !g_setFrameSpeedMultFn || !g_userPauseFn) return false;
+#ifdef KENSHICOOP_HARNESS
+    const bool requestedPaused=paused;
+#endif
     if (mult <= 0.0f) paused = true; // wire convention: speed 0 == paused
     g_speedGuardWrite = true; // our own write: the intent hooks must not see it
     bool ok;
@@ -701,6 +913,12 @@ bool writeGameSpeedQuiet(GameWorld* gw, float mult, bool paused) {
         g_quietHave   = true;
         g_quietPaused = paused;
         if (!paused && mult > 0.0f) g_quietMult = mult;
+#ifdef KENSHICOOP_HARNESS
+        lastQuietSpeedWorld=gw;
+        lastQuietSpeedGeneration=groundItemIdentityGeneration();
+        lastQuietSpeedMult=mult;
+        lastQuietSpeedPaused=requestedPaused;
+#endif
     }
     // userPause re-highlights the buttons from the EFFECTIVE state (spike
     // finding); put the player's VOTE highlight back.

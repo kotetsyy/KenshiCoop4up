@@ -15,9 +15,395 @@
 #include "EngineInternal.h"
 #include <float.h>
 #include "EngineLockScenario.h"
+#include "EngineProcedural.h"
+#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
+#include "NativeWorldItemCensus.h"
+#endif
 
 namespace coop {
 namespace engine {
+
+namespace {
+// Main-game-thread only; the serial distinguishes disable/re-enable of an
+// otherwise identical owner while a native callback is on the stack.
+struct NativeBootstrapWorldWorkScope {
+    GameWorld* world;
+    unsigned int generation,threadId;
+    u64 serial;
+    bool completed;
+};
+NativeBootstrapWorldWorkScope nativeBootstrapWorldWorkScope={0};
+typedef void (__fastcall* NativeBootstrapPausedFn)(GameWorld*);
+NativeBootstrapPausedFn nativeBootstrapPausedOriginal=0;
+int nativeBootstrapPausedInstallState=0; // 0 unattempted, 1 ready, 2 unavailable
+bool nativeBootstrapPausedDispatching=false;
+// This producer runs on the native render-time worker, outside the main-thread
+// paused callback. Hold new population simulation, not loading/queued factories.
+typedef void (__fastcall* NativeBootstrapPopulationFn)(ZoneManager*,int);
+NativeBootstrapPopulationFn nativeBootstrapPopulationOriginal=0;
+volatile LONG nativeBootstrapPopulationHold=0;
+volatile LONG nativeBootstrapPopulationActive=0;
+volatile LONG nativeBootstrapPopulationSkipped=0;
+struct NativeBootstrapPopulationFlight {
+    NativeBootstrapPopulationFlight() { InterlockedIncrement(&nativeBootstrapPopulationActive); }
+    ~NativeBootstrapPopulationFlight() { InterlockedDecrement(&nativeBootstrapPopulationActive); }
+};
+void __fastcall nativeBootstrapPopulationHook(ZoneManager* zones,int area) {
+    NativeBootstrapPopulationFlight flight;
+    if (InterlockedCompareExchange(&nativeBootstrapPopulationHold,0,0)) {
+        InterlockedIncrement(&nativeBootstrapPopulationSkipped);
+        return;
+    }
+    nativeBootstrapPopulationOriginal(zones,area);
+}
+struct NativeBootstrapDispatchGuard {
+    NativeBootstrapDispatchGuard() { nativeBootstrapPausedDispatching=true; }
+    ~NativeBootstrapDispatchGuard() { nativeBootstrapPausedDispatching=false; }
+};
+
+bool nativeBootstrapScopeMatches(GameWorld* world,const NativeBootstrapWorldWorkScope& scope) {
+    return world && scope.world==world && scope.threadId==GetCurrentThreadId() &&
+        scope.serial==nativeBootstrapWorldWorkScope.serial &&
+        scope.world==nativeBootstrapWorldWorkScope.world &&
+        scope.threadId==nativeBootstrapWorldWorkScope.threadId &&
+        scope.generation==nativeBootstrapWorldWorkScope.generation &&
+        scope.generation==groundItemIdentityGeneration();
+}
+
+void __fastcall nativeBootstrapPausedHook(GameWorld* world) {
+    const NativeBootstrapWorldWorkScope scope=nativeBootstrapWorldWorkScope;
+    const bool run=!nativeBootstrapPausedDispatching &&
+        nativeBootstrapScopeMatches(world,scope) && world->paused;
+    if (!run) {
+        nativeBootstrapPausedOriginal(world);
+        return;
+    }
+    nativeBootstrapWorldWorkScope.completed=false;
+    {
+        NativeBootstrapDispatchGuard dispatch;
+        // Enter through the SDK so real consumer observers remain in the chain.
+        // No exception is swallowed and no normal AI/clock tick is invoked.
+        world->processSysMessages();
+        // The engine's separate delayed-generation consumer gates its own work
+        // on actual zone/navmesh readiness. Its return is NOT an idle proof.
+        // Never run the containing ordinary AI/clock update to reach this work.
+        TownBase::delayedSpawningChecks();
+        nativeBootstrapPausedOriginal(world);
+    }
+    if (run && nativeBootstrapScopeMatches(world,scope))
+        nativeBootstrapWorldWorkScope.completed=true;
+}
+} // namespace
+
+bool setNativeBootstrapWorldWork(GameWorld* world,bool enabled) {
+    // Install before the first world starts: otherwise an already-entered
+    // original producer would be invisible to the in-flight counter.
+    if (nativeBootstrapPausedInstallState!=1) {
+        if (nativeBootstrapPausedInstallState) return false;
+        nativeBootstrapPausedInstallState=2;
+        typedef void (GameWorld::*PausedMemberFn)();
+        const intptr_t paused=KenshiLib::GetRealAddress(
+            static_cast<PausedMemberFn>(&GameWorld::charsUpdatePaused));
+        const intptr_t population=nativeBootstrapPopulationEntry();
+        if (!paused || !population || !KenshiLib::GetRealAddress(&GameWorld::processSysMessages) ||
+            !KenshiLib::GetRealAddress(&TownBase::delayedSpawningChecks) ||
+            KenshiLib::AddHook(paused,(void*)&nativeBootstrapPausedHook,
+                (void**)&nativeBootstrapPausedOriginal)!=KenshiLib::SUCCESS ||
+            !nativeBootstrapPausedOriginal ||
+            KenshiLib::AddHook(population,(void*)&nativeBootstrapPopulationHook,
+                (void**)&nativeBootstrapPopulationOriginal)!=KenshiLib::SUCCESS ||
+            !nativeBootstrapPopulationOriginal)
+            return false;
+        nativeBootstrapPausedInstallState=1;
+    }
+    if (!enabled) {
+        InterlockedExchange(&nativeBootstrapPopulationHold,0);
+        ++nativeBootstrapWorldWorkScope.serial;
+        nativeBootstrapWorldWorkScope.world=0;
+        nativeBootstrapWorldWorkScope.generation=0;
+        nativeBootstrapWorldWorkScope.threadId=0;
+        nativeBootstrapWorldWorkScope.completed=false;
+        return true;
+    }
+    const unsigned int generation=groundItemIdentityGeneration();
+    if (!world || !generation || !proceduralWorldHooksReady() ||
+        !KenshiLib::GetRealAddress(&TownBase::delayedSpawningChecks)) return false;
+    InterlockedExchange(&nativeBootstrapPopulationHold,1);
+    if (nativeBootstrapScopeMatches(world,nativeBootstrapWorldWorkScope)) return true;
+    ++nativeBootstrapWorldWorkScope.serial;
+    nativeBootstrapWorldWorkScope.world=world;
+    nativeBootstrapWorldWorkScope.generation=generation;
+    nativeBootstrapWorldWorkScope.threadId=GetCurrentThreadId();
+    nativeBootstrapWorldWorkScope.completed=false;
+    return true;
+}
+
+bool nativeBootstrapWorldWorkCompleted(GameWorld* world) {
+    if (!nativeBootstrapWorldWorkScope.completed ||
+        !nativeBootstrapScopeMatches(world,nativeBootstrapWorldWorkScope)) return false;
+    if (!InterlockedCompareExchange(&nativeBootstrapPopulationHold,0,0) ||
+        InterlockedCompareExchange(&nativeBootstrapPopulationActive,0,0)) return false;
+    unsigned int pending=~0u;
+    const bool idle=proceduralBootstrapGenerationIdle(world,&pending) &&
+        !InterlockedCompareExchange(&nativeBootstrapPopulationActive,0,0);
+#ifdef KENSHICOOP_HARNESS
+    static unsigned int reports=0;
+    if (reports<32) {
+        ++reports;char line[240];
+        _snprintf(line,sizeof(line)-1,
+            "[boot] NATIVE-GENERATION-CUT idle=%u deferred=%u paused=%u ordinaryAiTick=0 clockStep=0 populationActive=%ld populationSkipped=%ld",
+            idle?1u:0u,pending,world->paused?1u:0u,
+            InterlockedCompareExchange(&nativeBootstrapPopulationActive,0,0),
+            InterlockedCompareExchange(&nativeBootstrapPopulationSkipped,0,0));
+        line[sizeof(line)-1]=0;coop::logLine(line);
+    }
+#endif
+    return idle;
+}
+
+#ifdef KENSHICOOP_HARNESS
+namespace {
+SRWLOCK proceduralMessageLock=SRWLOCK_INIT;
+ProceduralMessageHookObservation proceduralMessageObservation={0};
+// x64: RCX is this; RDX is the borrowed const-reference address, not a value copy.
+typedef void (__fastcall* ProceduralMessageProducerFn)(GameWorld*,const GameWorld::SysMessage&);
+typedef void (__fastcall* ProceduralMessageConsumerFn)(GameWorld*);
+ProceduralMessageProducerFn proceduralMessageOriginal=0;
+ProceduralMessageProducerFn proceduralMessageUrgentOriginal=0;
+ProceduralMessageProducerFn proceduralMessageNoDuplicatesOriginal=0;
+ProceduralMessageConsumerFn proceduralMessageConsumerOriginal=0;
+typedef void* (__fastcall* ProceduralMessageNodeBirthFn)(
+    void*,void*,void*,const GameWorld::SysMessage&);
+ProceduralMessageNodeBirthFn proceduralMessageNodeBirthOriginal=0;
+
+ProceduralMessageSnapshotState readProceduralMessageArgument(
+    const GameWorld::SysMessage& m,ProceduralMessageArgument* out) {
+    // Borrowed invocation storage only; no native constructors, hand helpers,
+    // payload/pointee reads, GameWorld access, or queue traversal.
+    __try {
+        out->message=(int)m.msg;
+        out->target[0]=(unsigned int)m.target.type;
+        out->target[1]=m.target.container;
+        out->target[2]=m.target.containerSerial;
+        out->target[3]=m.target.index;
+        out->target[4]=m.target.serial;
+        out->from[0]=(unsigned int)m.from.type;
+        out->from[1]=m.from.container;
+        out->from[2]=m.from.containerSerial;
+        out->from[3]=m.from.index;
+        out->from[4]=m.from.serial;
+        out->on=m.on;
+        out->number=m.number;
+        out->dataPresent=m.data!=0;
+        return PROC_MESSAGE_COMPLETE;
+    } __except(EXCEPTION_EXECUTE_HANDLER) {
+        memset(out,0,sizeof(*out));
+        return PROC_MESSAGE_FAULT;
+    }
+}
+
+bool proceduralMessageBody(const unsigned char* code,size_t size,u64 expected) {
+    MEMORY_BASIC_INFORMATION page={0};
+    if (!code || !size ||
+        VirtualQuery(code,&page,sizeof(page))!=sizeof(page) ||
+        page.State!=MEM_COMMIT || page.AllocationBase!=GetModuleHandleW(0) ||
+        (page.Protect&(PAGE_GUARD|PAGE_NOACCESS)) ||
+        !(page.Protect&(PAGE_EXECUTE|PAGE_EXECUTE_READ|
+                        PAGE_EXECUTE_READWRITE|PAGE_EXECUTE_WRITECOPY)) ||
+        size>page.RegionSize ||
+        (uintptr_t)code-(uintptr_t)page.BaseAddress>page.RegionSize-size)
+        return false;
+    __try {
+        u64 hash=14695981039346656037ui64;
+        for (size_t i=0;i<size;++i) {
+            hash^=code[i]; hash*=1099511628211ui64;
+        }
+        return hash==expected;
+    } __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+const unsigned char* proceduralMessageRelative(const unsigned char* instruction) {
+    int displacement=0;
+    memcpy(&displacement,instruction+1,sizeof(displacement));
+    return instruction+5+displacement;
+}
+
+intptr_t proceduralMessageNodeBirthAddress(intptr_t normal,intptr_t urgent) {
+    // Resolve only exact reference bodies/edges from SDK entry points, before
+    // installing their detours. Never chase foreign detours or guessed RVAs.
+    const unsigned char* back=reinterpret_cast<const unsigned char*>(normal);
+    const unsigned char* front=reinterpret_cast<const unsigned char*>(urgent);
+    if (!proceduralMessageBody(back,12,0x12b511cbc7d49f49ui64) ||
+        !proceduralMessageBody(front,12,0x031693a77cf90325ui64)) return 0;
+    const unsigned char* backThunk=proceduralMessageRelative(back+7);
+    const unsigned char* frontThunk=proceduralMessageRelative(front+7);
+    if (!proceduralMessageBody(backThunk,5,0xd91254c5d4c0fcb6ui64) ||
+        !proceduralMessageBody(frontThunk,5,0x07afd297896ce984ui64)) return 0;
+    back=proceduralMessageRelative(backThunk);
+    front=proceduralMessageRelative(frontThunk);
+    if (!proceduralMessageBody(back,110,0xf3c7701c7fb4c7b4ui64) ||
+        !proceduralMessageBody(front,113,0x112df6c72a10cb14ui64)) return 0;
+    const unsigned char* nodeThunk=proceduralMessageRelative(back+0x1f);
+    if (nodeThunk!=proceduralMessageRelative(front+0x22) ||
+        !proceduralMessageBody(nodeThunk,5,0x212453a7e2fd2761ui64)) return 0;
+    const unsigned char* node=proceduralMessageRelative(nodeThunk);
+    if (!proceduralMessageBody(node,113,0xf5a4326540d5dca2ui64)) return 0;
+    // The common builder forwards its borrowed R9 as source R8 to this exact
+    // adapter, which copies all native SysMessage primitive fields and hand
+    // storage. This pins the source layout for bypassing callers too.
+    const unsigned char* constructThunk=proceduralMessageRelative(node+0x54);
+    if (!proceduralMessageBody(constructThunk,5,0x6aa4c4d7be974260ui64) ||
+        !proceduralMessageBody(proceduralMessageRelative(constructThunk),
+            120,0x47fa593830b356b7ui64)) return 0;
+    return reinterpret_cast<intptr_t>(node);
+}
+
+void* __fastcall proceduralMessageNodeBirthHook(void* list,void* next,void* previous,
+                                                const GameWorld::SysMessage& m) {
+    ProceduralMessageNodeBirthSnapshot snapshot={0};
+    snapshot.nativeList=list;
+    snapshot.threadId=GetCurrentThreadId();
+    snapshot.uptimeMs=GetTickCount64();
+    snapshot.state=readProceduralMessageArgument(m,&snapshot.argument);
+    snapshot.callerCount=CaptureStackBackTrace(1,8,snapshot.callers,0);
+    AcquireSRWLockExclusive(&proceduralMessageLock);
+    ++proceduralMessageObservation.nodeBirthHookCalls;
+    proceduralMessageObservation.lastNodeBirth=snapshot;
+    ReleaseSRWLockExclusive(&proceduralMessageLock);
+    // Allocation/construction can throw; linking/count publication happens in
+    // the caller later. Preserve all arguments, pointer result and exceptions.
+    return proceduralMessageNodeBirthOriginal(list,next,previous,m);
+}
+
+void recordProceduralMessageProducer(GameWorld* gw,const GameWorld::SysMessage& m,
+                                     unsigned int method) {
+    ProceduralMessageProducerSnapshot snapshot={0};
+    snapshot.method=method;
+    snapshot.threadId=GetCurrentThreadId();
+    snapshot.nativeWorld=gw;
+    snapshot.uptimeMs=GetTickCount64();
+    snapshot.state=readProceduralMessageArgument(m,&snapshot.argument);
+    AcquireSRWLockExclusive(&proceduralMessageLock);
+    ++proceduralMessageObservation.producerHookCalls[method-1];
+    // Publish one whole POD snapshot (or explicit fault), never partial fields.
+    // Last means publication order, not native queue/admission order.
+    proceduralMessageObservation.lastProducer=snapshot;
+    ReleaseSRWLockExclusive(&proceduralMessageLock);
+}
+
+void __fastcall proceduralMessageHook(GameWorld* gw,const GameWorld::SysMessage& m) {
+    recordProceduralMessageProducer(gw,m,1);
+    proceduralMessageOriginal(gw,m);
+}
+void __fastcall proceduralMessageUrgentHook(GameWorld* gw,const GameWorld::SysMessage& m) {
+    recordProceduralMessageProducer(gw,m,2);
+    proceduralMessageUrgentOriginal(gw,m);
+}
+void __fastcall proceduralMessageNoDuplicatesHook(GameWorld* gw,const GameWorld::SysMessage& m) {
+    recordProceduralMessageProducer(gw,m,3);
+    proceduralMessageNoDuplicatesOriginal(gw,m);
+}
+
+void recordProceduralMessageConsumer(GameWorld* gw,bool returned) {
+    const unsigned int threadId=GetCurrentThreadId();
+    AcquireSRWLockExclusive(&proceduralMessageLock);
+    if (returned) {
+        ++proceduralMessageObservation.consumerNormalReturnHookCalls;
+        proceduralMessageObservation.consumerReturnThreadId=threadId;
+        proceduralMessageObservation.consumerReturnWorld=gw;
+    } else {
+        ++proceduralMessageObservation.consumerEntryHookCalls;
+        proceduralMessageObservation.consumerEntryThreadId=threadId;
+        proceduralMessageObservation.consumerEntryWorld=gw;
+    }
+    ReleaseSRWLockExclusive(&proceduralMessageLock);
+}
+void __fastcall proceduralMessageConsumerHook(GameWorld* gw) {
+    recordProceduralMessageConsumer(gw,false);
+    // Originals are outside every observation lock and exception fence. Never
+    // manufacture processing, catch native exceptions, or infer queue drainage.
+    proceduralMessageConsumerOriginal(gw);
+    recordProceduralMessageConsumer(gw,true);
+}
+} // namespace
+
+unsigned int installProceduralMessageDiagnosticHooks() {
+    AcquireSRWLockExclusive(&proceduralMessageLock);
+    if (proceduralMessageObservation.installAttempted) {
+        const unsigned int mask=proceduralMessageObservation.installedMask;
+        ReleaseSRWLockExclusive(&proceduralMessageLock);
+        return mask;
+    }
+    proceduralMessageObservation.installAttempted=true;
+    ReleaseSRWLockExclusive(&proceduralMessageLock);
+    const intptr_t addresses[4]={
+        KenshiLib::GetRealAddress(&GameWorld::sysMessage),
+        KenshiLib::GetRealAddress(&GameWorld::sysMessageUrgent),
+        KenshiLib::GetRealAddress(&GameWorld::sysMessage_noDuplicates),
+        KenshiLib::GetRealAddress(&GameWorld::processSysMessages)
+    };
+    const intptr_t nodeBirth=proceduralMessageNodeBirthAddress(addresses[0],addresses[1]);
+    void* detours[4]={(void*)&proceduralMessageHook,(void*)&proceduralMessageUrgentHook,
+        (void*)&proceduralMessageNoDuplicatesHook,(void*)&proceduralMessageConsumerHook};
+    void** originals[4]={(void**)&proceduralMessageOriginal,(void**)&proceduralMessageUrgentOriginal,
+        (void**)&proceduralMessageNoDuplicatesOriginal,(void**)&proceduralMessageConsumerOriginal};
+    for (unsigned int i=0;i<4;++i) {
+        if (addresses[i] &&
+            KenshiLib::AddHook(addresses[i],detours[i],originals[i])==KenshiLib::SUCCESS) {
+            AcquireSRWLockExclusive(&proceduralMessageLock);
+            proceduralMessageObservation.installedMask|=1u<<i;
+            ReleaseSRWLockExclusive(&proceduralMessageLock);
+        }
+    }
+    if (nodeBirth &&
+        KenshiLib::AddHook(nodeBirth,(void*)&proceduralMessageNodeBirthHook,
+            (void**)&proceduralMessageNodeBirthOriginal)==KenshiLib::SUCCESS &&
+        proceduralMessageNodeBirthOriginal) {
+        AcquireSRWLockExclusive(&proceduralMessageLock);
+        proceduralMessageObservation.installedMask|=16;
+        ReleaseSRWLockExclusive(&proceduralMessageLock);
+    }
+    AcquireSRWLockExclusive(&proceduralMessageLock);
+    proceduralMessageObservation.installFinished=true;
+    const unsigned int mask=proceduralMessageObservation.installedMask;
+    ReleaseSRWLockExclusive(&proceduralMessageLock);
+    return mask;
+}
+
+void observeProceduralMessageHooks(ProceduralMessageHookObservation* out) {
+    if (!out) return;
+    AcquireSRWLockExclusive(&proceduralMessageLock);
+    *out=proceduralMessageObservation;
+    ReleaseSRWLockExclusive(&proceduralMessageLock);
+}
+
+void observeProceduralQueue(GameWorld* gw, ProceduralQueueObservation* out) {
+    if (!out) return;
+    memset(out,0,sizeof(*out));
+    if (!gw) { out->fault=true; return; }
+    // Installed native processSysMessages uses head [world+0x5c8] and count
+    // [world+0x5d0]. Read those slots only; never follow the head or a node.
+    // This checks scalar SDK layout, not concurrent ownership or row safety.
+    const unsigned char* bytes=reinterpret_cast<const unsigned char*>(gw);
+    __try {
+        out->sdkListOffset=(unsigned int)(
+            reinterpret_cast<const unsigned char*>(&gw->sysMessageList)-bytes);
+        out->sdkListBytes=(unsigned int)sizeof(gw->sysMessageList);
+        out->sdkMessageBytes=(unsigned int)sizeof(GameWorld::SysMessage);
+        out->countBefore=(u64)gw->sysMessageList.size();
+        out->nativeHeadSlot=*reinterpret_cast<void* const*>(bytes+0x5c8);
+        out->nativeCountSlot=*reinterpret_cast<const u64*>(bytes+0x5d0);
+        out->frameSpeed=gw->frameSpeedMult;
+        out->paused=gw->paused;
+        out->countAfter=(u64)gw->sysMessageList.size();
+        out->unstable=out->countBefore!=out->countAfter;
+        out->overflow=out->countBefore>0xffffffffULL || out->countAfter>0xffffffffULL;
+        out->scalarLayoutConsistent=out->sdkListOffset==0x5c8 &&
+            out->nativeHeadSlot!=0 && out->nativeCountSlot==out->countBefore &&
+            out->nativeCountSlot==out->countAfter;
+    } __except(EXCEPTION_EXECUTE_HANDLER) { out->fault=true; }
+}
+#endif
 
 // ---- Money + vendor trading (protocol 52 pool) -------------------------------
 
@@ -560,11 +946,16 @@ bool writeDoorByHand(const unsigned int dHand[5], int wantOpen, int wantLocked,
         DoorState st = d->state;
         int curOpen = (st == DOORSTATE_OPEN || st == DOORSTATE_OPENING) ? 1 : 0;
         if (wantOpen >= 0 && wantOpen != curOpen) {
-            // Polite path first (animation + navmesh + sound - what a local
-            // click does); the blunt UT force paths only when it refuses.
+            // The native open action accepts CLOSED, not CLOSING. Its force-open
+            // fallback changes only the amount: resetting it while CLOSING
+            // prevents native update from ever finishing. Complete that close
+            // through the native API, then start an ordinary opening.
             bool ok = wantOpen ? g_doorOpenFn(d) : g_doorCloseFn(d);
             if (!ok) {
-                if (wantOpen && g_doorForceOpenFn)       g_doorForceOpenFn(d);
+                if (wantOpen && st == DOORSTATE_CLOSING) {
+                    if (g_doorForceCloseFn && g_doorForceCloseFn(d))
+                        g_doorOpenFn(d);
+                } else if (wantOpen && g_doorForceOpenFn) g_doorForceOpenFn(d);
                 else if (!wantOpen && g_doorForceCloseFn) g_doorForceCloseFn(d);
             }
         }
@@ -1243,7 +1634,14 @@ bool destroyBuildingByHand(GameWorld* gw, const unsigned int bHand[5]) {
     RootObject* ro = resolveObjectByHand(bHand);
     if (!ro) return false;
     __try {
+#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
+        const char* previousOrigin=beginNativeWorldItemWorkOrigin("building_destroy_by_hand");
+        __try {
+#endif
         return g_destroyObjFn(gw, ro, /*justUnloaded*/false, "coop-build-remove");
+#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
+        } __finally { endNativeWorldItemWorkOrigin(previousOrigin); }
+#endif
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         coop::logLine("[build] destroy FAULTED");
         return false;
@@ -1815,17 +2213,48 @@ unsigned int enumFixturesNear(GameWorld* gw, float radius, ContRead* out,
                               unsigned int maxOut) {
     return enumFixturesOrContainersNear(gw, radius, out, maxOut, true);
 }
+#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
+// Keep SEH out of the caller's native-function lookup initialization (VC100).
+static void initializeLootTraderStockObserved(ActivePlatoon* ap) {
+    const char* previousOrigin=beginNativeWorldItemWorkOrigin("platoon_stock_initialize");
+    __try { g_platoonRefreshInvFn(ap, true); }
+    __finally { endNativeWorldItemWorkOrigin(previousOrigin); }
+}
+#endif
+typedef bool (__fastcall* TraderCheckFn)(const Character*);
+static bool isTraderCharacterSeh(Character* ch, TraderCheckFn isTrader) {
+    __try { return isTrader(ch); } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+bool isTraderCharacter(Character* ch) {
+    if (!ch) return false;
+    static TraderCheckFn isTrader = (TraderCheckFn)KenshiLib::GetRealAddress(&Character::isATrader);
+    return isTrader && isTraderCharacterSeh(ch, isTrader);
+}
+
+bool isLivingNonPlayerCharacter(GameWorld* gw, const unsigned int cHand[5]) {
+    if (!gw || !cHand || cHand[0] != (unsigned int)CHARACTER) return false;
+    RootObject* actor = resolveObjectByHand(cHand);
+    if (!actor || isPlayerSquad(gw, actor)) return false;
+    __try {
+        return !bodyIsDown(readBodyState(static_cast<Character*>(actor)));
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
 static bool initializeLootTrader(Character* ch, bool initializeStock) {
-    typedef bool (__fastcall* IsTraderFn)(const Character*);
     typedef bool (__fastcall* IsUnsetFn)(const TimeOfDay*);
-    static IsTraderFn isTrader = (IsTraderFn)KenshiLib::GetRealAddress(&Character::isATrader);
     static IsUnsetFn isUnset = (IsUnsetFn)KenshiLib::GetRealAddress(&TimeOfDay::isUnset);
-    if (!isTrader || !isTrader(ch)) return false;
+    if (!isTraderCharacter(ch)) return false;
     // Native refresh time distinguishes an uninitialized shop from exhausted stock.
     if (initializeStock && isUnset && g_getPlatoonFn && g_platoonRefreshInvFn) {
         ActivePlatoon* ap = g_getPlatoonFn(ch);
-        if (ap && ap->me && isUnset(&ap->me->traderInventoryRefreshTime))
+        if (ap && ap->me && isUnset(&ap->me->traderInventoryRefreshTime)) {
+#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
+            initializeLootTraderStockObserved(ap);
+#else
             g_platoonRefreshInvFn(ap, true);
+#endif
+        }
     }
     return true;
 }
@@ -1861,6 +2290,7 @@ unsigned int enumLootInventoriesNear(GameWorld* gw, float radius,
                 if (dup) continue;
                 fillContReadFromChar(ch, &cand[nCand].r);
                 cand[nCand].r.isTrader = trader ? 1 : 0;
+                cand[nCand].r.isDown = bodyIsDown(bs) ? 1 : 0;
                 if (!cand[nCand].r.hasInv) continue;
                 cand[nCand].d2 = minDist2ToCenters(cand[nCand].r.x, cand[nCand].r.y,
                                                    cand[nCand].r.z, centers, nc);
@@ -1887,11 +2317,31 @@ bool readContainerByHand(const unsigned int cHand[5], ContRead* out) {
 }
 
 namespace {
-bool poseHandSet(const unsigned int h[5]) { return h[3] != 0 || h[4] != 0; }
+bool poseHandSet(const unsigned int h[5]) {
+    return h[0] != (unsigned int)NULL_ITEM && (h[0] | h[1] | h[2] | h[3] | h[4]) != 0;
+}
 
 void copyPoseHand(const hand& h, unsigned int out[5]) {
     out[0] = (unsigned int)h.type; out[1] = h.container;
     out[2] = h.containerSerial; out[3] = h.index; out[4] = h.serial;
+}
+
+RootObject* poseDirectParent(const unsigned int h[5]) {
+    if (!poseHandSet(h)) return 0;
+    RootObject* parent = 0;
+    if (h[0] == (unsigned int)TOWN || h[0] == (unsigned int)NEST) {
+        // Direct TownBase handles can have zero index/serial. Do not use
+        // Building::getTown, which can substitute the nearest town.
+        hand native(h[3], h[4], (itemType)h[0], h[1], h[2]);
+        TownBase* base = native.getTown();
+        if (!base || !base->isValid() || base->isDead()) return 0;
+        parent = base;
+    } else if (h[0] == (unsigned int)BUILDING) {
+        parent = resolveObjectByHand(h);
+    } else return 0;
+    unsigned int actual[5];
+    return parent && (unsigned int)parent->getDataType() == h[0] &&
+        readObjectHand(parent, actual) && memcmp(actual, h, sizeof(actual)) == 0 ? parent : 0;
 }
 
 bool poseAnchorMatches(RootObject* o, unsigned int type, const char* sid,
@@ -1967,7 +2417,7 @@ int findPoseParent(GameWorld* gw, unsigned int type, const char* sid,
         RootObject* unique = 0;
         bool ambiguous = false;
         for (unsigned int i = 0; i < n; ++i) {
-            RootObject* o = resolveObjectByHand(hands[i]);
+            RootObject* o = poseDirectParent(hands[i]);
             if (!o) return -1;
             if (gw->getIsInKillList(o) || !poseAnchorMatches(o, type, sid, x, y, z))
                 continue;
@@ -2012,16 +2462,18 @@ static int readPoseFixtureState(const unsigned int h[5], PoseFixtureRead* out) {
         out->outsideFurniture = b->isOutsideFurniture;
         facSidOf(b->owner, out->ownerSid, sizeof(out->ownerSid));
         if (out->ownerPresent && !out->ownerSid[0]) return -1;
-        if (handSet(b->_town)) {
-            copyPoseHand(b->_town, out->town);
-            if (out->town[0] != (unsigned int)TOWN ||
-                !readPoseAnchor(b->getTown(), out->townSid,
+        unsigned int parent[5];
+        copyPoseHand(b->_town, parent);
+        if (poseHandSet(parent)) {
+            memcpy(out->town, parent, sizeof(parent));
+            if (!readPoseAnchor(poseDirectParent(parent), out->townSid,
                     &out->townX, &out->townY, &out->townZ)) return -1;
         }
-        if (handSet(b->isInsideBuilding)) {
-            copyPoseHand(b->isInsideBuilding, out->inside);
-            if (out->inside[0] != (unsigned int)BUILDING ||
-                !readPoseAnchor(resolveObjectByHand(out->inside), out->insideSid,
+        copyPoseHand(b->isInsideBuilding, parent);
+        if (poseHandSet(parent)) {
+            if (parent[0] != (unsigned int)BUILDING) return -1;
+            memcpy(out->inside, parent, sizeof(parent));
+            if (!readPoseAnchor(poseDirectParent(parent), out->insideSid,
                     &out->insideX, &out->insideY, &out->insideZ)) return -1;
         }
         return out->fixture.sid[0] ? 1 : -1;
@@ -2089,6 +2541,50 @@ static void logPoseMintDescriptor(const char* side, const PoseFixtureRead& d) {
     line[sizeof(line) - 1] = '\0'; coop::logLine(line);
 }
 
+#ifdef KENSHICOOP_HARNESS
+// Evidence only; caller reserves one of 32 process-wide attempt slots.
+// Never a readiness/authority witness: pair and persistent use remain separate.
+static void logPoseOwnerSetter(const char* phase, GameWorld* gw,
+    Building* fresh, Building* parent, const unsigned int local[5],
+    const PoseFixtureRead& want, int state, const PoseFixtureRead& native) {
+    __try {
+        unsigned int actual[5] = { 0 }, parentHand[5] = { 0 };
+        bool handRead = readObjectHand(fresh, actual);
+        bool exact = handRead && memcmp(actual, local, sizeof(actual)) == 0 &&
+            resolveObjectByHand(local) == fresh;
+        bool parentRead = parent && readObjectHand(parent, parentHand);
+        char parentOwner[48] = { 0 };
+        facSidOf(parent ? parent->owner : 0, parentOwner, sizeof(parentOwner));
+        Ogre::Vector3 p = parent ? parent->getPosition() : Ogre::Vector3::ZERO;
+        Ogre::Quaternion q = parent ? parent->getOrientation() : Ogre::Quaternion::IDENTITY;
+        Ogre::Quaternion fq = fresh->getOrientation();
+        GameData* gd = parent ? parent->getGameData() : 0;
+        char line[1536];
+        _snprintf(line, sizeof(line) - 1,
+            "[posefixture] owner-setter phase=%s author=%u wire=%u.%u.%u.%u.%u local=%u.%u.%u.%u.%u actual=%u.%u.%u.%u.%u object=%p exact=%d killed=%d nativeState=%d strict=%d doors=%u ownInterior=%d quat=%.9g,%.9g,%.9g,%.9g parent=%u.%u.%u.%u.%u parentObject=%p parentRead=%d parentKilled=%d parentSid='%s' parentOwnerSet=%d parentOwner='%s' parentPos=%.9g,%.9g,%.9g parentQuat=%.9g,%.9g,%.9g,%.9g",
+            phase, want.sourceOwner, want.fixture.hand[0], want.fixture.hand[1],
+            want.fixture.hand[2], want.fixture.hand[3], want.fixture.hand[4],
+            local[0], local[1], local[2], local[3], local[4],
+            actual[0], actual[1], actual[2], actual[3], actual[4],
+            static_cast<void*>(fresh), exact ? 1 : 0,
+            gw->getIsInKillList(fresh) ? 1 : 0, state,
+            state == 1 && poseDescriptorsMatch(native, want) ? 1 : 0,
+            (unsigned int)fresh->doors.size(), fresh->myInterior ? 1 : 0,
+            fq.w, fq.x, fq.y, fq.z,
+            parentHand[0], parentHand[1], parentHand[2], parentHand[3], parentHand[4],
+            static_cast<void*>(parent), parentRead ? 1 : 0,
+            parent && gw->getIsInKillList(parent) ? 1 : 0, gd ? gd->stringID.c_str() : "",
+            parent && parent->owner ? 1 : 0, parentOwner, p.x, p.y, p.z,
+            q.w, q.x, q.y, q.z);
+        line[sizeof(line) - 1] = '\0'; coop::logLine(line);
+        logPoseMintDescriptor(phase, native);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        // Diagnostic failure must not change the native creation outcome.
+        coop::logLine("[posefixture] owner-setter evidence unreadable");
+    }
+}
+#endif
+
 int findPoseFixtureByDescriptor(GameWorld* gw, const PoseFixtureRead& want,
                                 unsigned int out[5]) {
     if (!gw || !out) return -1;
@@ -2107,7 +2603,32 @@ int findPoseFixtureByDescriptor(GameWorld* gw, const PoseFixtureRead& want,
             PoseFixtureRead got;
             int state = readPoseFixtureState(hands[i], &got);
             if (state < 0) return -1;
-            if (state == 0 || !poseDescriptorsMatch(got, want)) continue;
+            if (state == 0) continue;
+            if (!poseDescriptorsMatch(got, want)) {
+                // A conflicting native root is not proof of absence. As in
+                // procedural bed creation, never cover an existing same-place
+                // fixture with a new copy merely because its metadata differs.
+                if (strcmp(got.fixture.sid, want.fixture.sid) == 0 &&
+                    got.floor == want.floor &&
+                    fabs(got.fixture.x - want.fixture.x) <= 0.005f &&
+                    fabs(got.fixture.y - want.fixture.y) <= 0.005f &&
+                    fabs(got.fixture.z - want.fixture.z) <= 0.005f) {
+                    // Only our same-author/full-wire replica may be replaced
+                    // by materializePoseFixture's owned retirement path.
+                    bool ownedReplacement = false;
+                    for (unsigned int j = 0; j < poseMints.size(); ++j) {
+                        const PoseMint& m = poseMints[j];
+                        if (m.world == gw && m.sourceOwner == want.sourceOwner &&
+                            m.object == o &&
+                            memcmp(m.wire, want.fixture.hand, sizeof(m.wire)) == 0 &&
+                            poseMintStillOurs(m)) {
+                            ownedReplacement = true; break;
+                        }
+                    }
+                    if (!ownedReplacement) return -1;
+                }
+                continue;
+            }
             if (found && memcmp(out, hands[i], sizeof(hands[i])) != 0) return -1;
             memcpy(out, hands[i], sizeof(hands[i])); found = true;
         }
@@ -2140,6 +2661,9 @@ int materializePoseFixture(GameWorld* gw, const PoseFixtureRead& want,
     }
     Faction* owner = want.ownerPresent ? factionBySidC(gw, want.ownerSid) : 0;
     if (want.ownerPresent && !owner) return 0; // unknown != player/default ownership
+    char ownerSid[sizeof(want.ownerSid) + 1];
+    facSidOf(owner, ownerSid, sizeof(ownerSid));
+    if (want.ownerPresent && strcmp(ownerSid, want.ownerSid) != 0) return 0;
     GameData* tmpl = findItemTemplateImpl(gw, want.fixture.sid, (unsigned int)BUILDING);
     if (!tmpl) return 0;
     Building* created = 0;
@@ -2189,6 +2713,37 @@ int materializePoseFixture(GameWorld* gw, const PoseFixtureRead& want,
         bool handRead = readObjectHand(static_cast<RootObject*>(created), h);
         PoseFixtureRead got; memset(&got, 0, sizeof(got));
         int nativeState = handRead ? readPoseFixtureState(h, &got) : -1;
+        __try {
+            // createBuilding can replace the requested faction with a parent's
+            // or nofac, including outdoors. Restore only this same fresh live
+            // childless mint: setFaction propagates to doors and its own interior.
+            if (nativeState == 1 && owner && created->owner != owner &&
+                memcmp(got.fixture.hand, h, sizeof(h)) == 0 &&
+                resolveObjectByHand(h) == created && !gw->getIsInKillList(created) &&
+                !created->imADoor && created->doors.size() == 0 && !created->myInterior) {
+#ifdef KENSHICOOP_HARNESS
+                // Never reset across worlds: repeated failed native mints must
+                // not turn the proof logger into an unbounded retry log.
+                static unsigned int ownerSetterProofAttempts = 0;
+                const bool logOwnerSetter = ownerSetterProofAttempts < 32;
+                if (logOwnerSetter) {
+                    ++ownerSetterProofAttempts;
+                    logPoseMintDescriptor("OWNER_SET_WANT", want);
+                    logPoseOwnerSetter("OWNER_SET_BEFORE", gw, created, inside, h,
+                        want, nativeState, got);
+                }
+#endif
+                created->setFaction(owner, 0);
+                nativeState = readPoseFixtureState(h, &got);
+#ifdef KENSHICOOP_HARNESS
+                if (logOwnerSetter)
+                    logPoseOwnerSetter("OWNER_SET_AFTER", gw, created, inside, h,
+                        want, nativeState, got);
+#endif
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            nativeState = -1; // the existing rejection path removes our failed mint
+        }
         if (nativeState != 1 || !poseDescriptorsMatch(got, want)) {
             __try {
                 char rejection[640];
@@ -2210,8 +2765,16 @@ int materializePoseFixture(GameWorld* gw, const PoseFixtureRead& want,
             }
             logPoseMintDescriptor("WANT", want);
             logPoseMintDescriptor("NATIVE", got);
-            if (g_destroyObjFn)
+            if (g_destroyObjFn) {
+#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
+                const char* previousOrigin=beginNativeWorldItemWorkOrigin("building_rejected_pose_fixture_destroy");
+                __try {
+#endif
                 g_destroyObjFn(gw, static_cast<RootObject*>(created), false, "coop-pose-reject");
+#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
+                } __finally { endNativeWorldItemWorkOrigin(previousOrigin); }
+#endif
+            }
             return 0;
         }
         PoseMint m;
@@ -2358,7 +2921,14 @@ int ensureVendorStock(GameWorld* gw, const unsigned int vHand[5]) {
         if (!trader) { coop::logLine("[shop] ensure-stock trader-null"); return 0; }
         ActivePlatoon* ap = g_getPlatoonFn(trader);
         if (!ap) { coop::logLine("[shop] ensure-stock platoon-null"); return 0; }
+#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
+        const char* previousOrigin=beginNativeWorldItemWorkOrigin("platoon_stock_ensure_vendor");
+        __try {
+#endif
         g_platoonRefreshInvFn(ap, /*firstTime=*/true);
+#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
+        } __finally { endNativeWorldItemWorkOrigin(previousOrigin); }
+#endif
         inv = invOf(ro);
         if (!inv) coop::logLine("[shop] ensure-stock refresh-ran inv-still-null");
         return inv ? 1 : 0;

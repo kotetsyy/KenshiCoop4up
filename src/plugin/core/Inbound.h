@@ -16,6 +16,7 @@
 #include "../net/NativeLock.h"
 #include "InventorySnapshotAssembler.h"
 #include "../../netproto/EnvironmentItems.h"
+#include "SourceCapture.h"
 
 namespace coop {
 
@@ -28,6 +29,7 @@ struct InboundEntity {
     u32         ownerId;
     u32         sendMs;
     EntityState e;
+    SourceCapture source;
 };
 
 // One received reliable event (KO/death/revive transition), owner-tagged like an
@@ -83,6 +85,7 @@ struct InboundNpcCensus {
     u32                ownerId;
     std::vector<u32>   hands; // count*5, readObjectHand layout
     std::vector<float> pos;   // count*3, host position per row (v38 parking)
+    SourceCapture source;
 };
 
 // DROP and PICKUP share one reliable queue: splitting packet families would
@@ -283,6 +286,7 @@ struct InboundSpawnReq {
 struct InboundSpawnInfo {
     u32             ownerId;
     SpawnInfoPacket pkt;
+    SourceCapture source;
 };
 
 // One received join save request (protocol 31, host side): the join's player
@@ -400,12 +404,9 @@ private:
 template<class T>
 class WorldQ : public IClearableQueue {
 public:
-    // cap == 0: unbounded (reliable queues MUST stay unbounded - dropping a
-    // save chunk or an event corrupts the stream). cap > 0: a bounded mailbox
-    // for an UNRELIABLE latest-wins traffic class (entity/stealth/cam), where a
-    // stalled main thread would otherwise let the queue grow without limit; on
-    // overflow the OLDEST entry is dropped, which is exactly "newest wins" for
-    // continuous state (Phase 4d bounded mailboxes).
+    // cap == 0: retain ordered records up to reliableLimit; admission fails
+    // closed instead of dropping events. cap > 0: a bounded drop-oldest mailbox
+    // for continuous latest-wins state (entity/stealth/cam).
     explicit WorldQ(std::vector<IClearableQueue*>& reg, size_t cap = 0, size_t reliableLimit = 128)
       : cap_(cap), reliableLimit_(reliableLimit) { reg.push_back(this); }
     T& push_back(const T& v) {
@@ -448,10 +449,9 @@ public:
     // the init list wires every world-state queue to the structural reset.
     Inbound()
       : sawRemote_(false), generation_(0),
-        // Bounded mailboxes (Phase 4d): the three UNRELIABLE latest-wins queues
-        // carry a drop-oldest cap so a stalled main thread cannot grow them
-        // without bound. ent_ = ~12 s of a 20 Hz * 17-entity stream; stealth/cam
-        // are ~1 Hz refreshes. Every other queue is reliable and stays unbounded.
+        // Continuous mailboxes drop oldest at their explicit caps; ordered
+        // queues fail closed at their reliable bounds. CLOCK instead retains
+        // one current sample per authenticated owner in pushTime().
         ent_(worldReset_, 4096),  evt_(worldReset_),        inv_(worldReset_),
         invFrames_(worldReset_),
         wi_(worldReset_),         wir_(worldReset_),        wic_(worldReset_),
@@ -481,9 +481,10 @@ public:
         NativeLock nativeLock459(&cs_); leave_.push_back(id); nativeLock459.unlock();
     }
     // NET thread: one received entity transform, owner-tagged + send-stamped.
-    void pushEntity(u32 ownerId, u32 sendMs, const EntityState& e) {
-        InboundEntity ie; ie.ownerId = ownerId; ie.sendMs = sendMs; ie.e = e;
-        NativeLock nativeLock464(&cs_); ent_.push_back(ie); sawRemote_ = true;
+    void pushEntity(u32 ownerId, u32 sendMs, const EntityState& e, const SourceCapture& source) {
+        if (!source.valid() || source.ownerId != ownerId) return;
+        InboundEntity ie; ie.ownerId = ownerId; ie.sendMs = sendMs; ie.e = e; ie.source = source;
+        NativeLock nativeLock464(&cs_); recordActorSource(source); ent_.push_back(ie); sawRemote_ = true;
         nativeLock464.unlock();
     }
 
@@ -503,6 +504,13 @@ public:
     u32 sessionGeneration() {
         NativeLock nativeLock482(&cs_); u32 g = generation_; nativeLock482.unlock();
         return g;
+    }
+
+    // MAIN thread: authoritative ingress domains, including retirement since a
+    // queue was drained. Queue-local/cached records must match these domains.
+    void actorSourceSnapshot(SourceCapture out[MAX_PLAYERS]) {
+        NativeLock lock(&cs_);
+        for (unsigned int i = 0; i < MAX_PLAYERS; ++i) out[i] = actorSources_[i];
     }
 
     // NET thread holds this recursive Win32 lock through a validated world
@@ -583,12 +591,13 @@ public:
     }
     // NET thread: one received NPC existence census (protocol 36), owner-tagged.
     void pushNpcCensus(u32 ownerId, const u32* hands, const float* pos,
-                       unsigned int count) {
+                       unsigned int count, const SourceCapture& source) {
+        if (!source.valid() || source.ownerId != ownerId) return;
         InboundNpcCensus nc;
-        nc.ownerId = ownerId;
+        nc.ownerId = ownerId; nc.source = source;
         if (hands && count > 0) nc.hands.assign(hands, hands + count * 5);
         if (pos && count > 0) nc.pos.assign(pos, pos + count * 3);
-        NativeLock nativeLock552(&cs_); npcCensus_.push_back(nc); nativeLock552.unlock();
+        NativeLock nativeLock552(&cs_); recordActorSource(source); npcCensus_.push_back(nc); nativeLock552.unlock();
     }
     // NET thread: one received conservation DROP intent, owner-tagged.
     void pushWorldDrop(u32 ownerId, const WorldDropPacket& pkt) {
@@ -658,10 +667,19 @@ public:
         InboundFaction ifa; ifa.ownerId = ownerId; ifa.pkt = pkt;
         NativeLock nativeLock620(&cs_); faction_.push_back(ifa); nativeLock620.unlock();
     }
-    // NET thread: one received game-clock sample (protocol 25), owner-tagged.
+    // NET thread: absolute clock/readiness state, not an ordered event stream.
     void pushTime(u32 ownerId, const TimePacket& pkt) {
-        InboundTime iti; iti.ownerId = ownerId; iti.pkt = pkt;
-        NativeLock nativeLock625(&cs_); time_.push_back(iti); nativeLock625.unlock();
+        NativeLock nativeLock625(&cs_);
+        std::deque<InboundTime>& pending=time_;
+        for (std::deque<InboundTime>::iterator it=pending.begin();it!=pending.end();++it) {
+            if (it->ownerId!=ownerId) continue;
+            it->pkt=pkt;
+            nativeLock625.unlock();
+            return;
+        }
+        InboundTime iti; iti.ownerId=ownerId; iti.pkt=pkt;
+        time_.push_back(iti);
+        nativeLock625.unlock();
     }
     // NET thread: one received baked-door state row (protocol 26), owner-tagged.
     void pushDoor(u32 ownerId, const DoorPacket& pkt) {
@@ -728,9 +746,10 @@ public:
         NativeLock nativeLock680(&cs_); spawnReq_.push_back(sr); nativeLock680.unlock();
     }
     // NET thread: one received runtime-spawn description (protocol 21), owner-tagged.
-    void pushSpawnInfo(u32 ownerId, const SpawnInfoPacket& pkt) {
-        InboundSpawnInfo si; si.ownerId = ownerId; si.pkt = pkt;
-        NativeLock nativeLock685(&cs_); spawnInfo_.push_back(si); nativeLock685.unlock();
+    void pushSpawnInfo(u32 ownerId, const SpawnInfoPacket& pkt, const SourceCapture& source) {
+        if (!source.valid() || source.ownerId != ownerId) return;
+        InboundSpawnInfo si; si.ownerId = ownerId; si.pkt = pkt; si.source = source;
+        NativeLock nativeLock685(&cs_); recordActorSource(source); spawnInfo_.push_back(si); nativeLock685.unlock();
     }
     // NET thread: coordinated-save packets (protocol 31), owner-tagged.
     void pushSaveReq(u32 ownerId, const SaveReqPacket& pkt) {
@@ -940,6 +959,7 @@ public:
         NativeLock nativeLock889(&cs_);
         for (size_t i = 0; i < worldReset_.size(); ++i)
             worldReset_[i]->clearQueue();
+        for (unsigned int i = 0; i < MAX_PLAYERS; ++i) actorSources_[i] = SourceCapture();
         // Peer-readiness is world-scoped: the owned-entity batch that set
         // sawRemote_ described the OLD world, so a fresh session must
         // re-observe the peer before time-sensitive host actions (e.g. a live
@@ -955,6 +975,7 @@ public:
         NativeLock nativeLock904(&cs_);
         for (size_t i = 0; i < worldReset_.size(); ++i)
             worldReset_[i]->clearOwner(ownerId);
+        if (ownerId < MAX_PLAYERS) actorSources_[ownerId] = SourceCapture();
         nativeLock904.unlock();
     }
 
@@ -973,6 +994,12 @@ public:
     }
 
 private:
+    // Called only under cs_, after authenticated source validation.
+    void recordActorSource(const SourceCapture& source) {
+        SourceCapture& current = actorSources_[source.ownerId];
+        if (!current.sameSource(source) || source.sequence > current.sequence) current = source;
+    }
+    SourceCapture             actorSources_[MAX_PLAYERS];
     CRITICAL_SECTION          cs_;
     bool                      sawRemote_;  // set once any peer entity batch arrives
     u32                       generation_; // session generation; bumped on flush

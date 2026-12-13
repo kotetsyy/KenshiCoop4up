@@ -25,6 +25,16 @@ struct NativeFrame {
 };
 #pragma pack(pop)
 const u32 NATIVE_FRAME_MAGIC = 0x32434e4bu;
+inline bool nativeFrameProtocolValid(const NativeFrame& frame) {
+    return frame.magic==NATIVE_FRAME_MAGIC && frame.version==PROTOCOL_VERSION && !frame.reserved;
+}
+inline bool nativeWorldPickupTargetCurrent(const InvXferPacket& packet,u32 origin,u32 recipient,
+        u64 expectedWorld,u32 expectedLoad,u64 currentWorld) {
+    if (origin || packet.operation!=INV_OP_WORLD_PICKUP) return true;
+    return recipient>0 && recipient<MAX_PLAYERS && packet.ownerId==recipient &&
+        currentWorld && packet.worldToken==currentWorld && packet.worldToken==expectedWorld &&
+        expectedLoad && packet.worldLoadId==expectedLoad;
+}
 struct NativeReplay {
     u64 newest;
     NativeReplay():newest(0) {}
@@ -115,16 +125,25 @@ inline bool nativePacketValid(const void* p,unsigned n,unsigned lane,bool receiv
             v.operation==ENV_RETIRE || v.operation==ENV_SCOPE_COMMIT;
         if (request ? (!receiverHost || !origin || v.targetId!=0) :
             (receiverHost || origin!=0 || !v.targetId)) return false;
+        if (v.operation==ENV_ACTOR_CHECKPOINT) return environment::pickupActorCheckpointValid(v);
+        const bool row=v.operation==ENV_ROW || v.operation==ENV_HISTORY_ROW;
+        if (!row) {
+            static const EnvironmentItemObject empty={0};
+            if (memcmp(&v.object,&empty,sizeof(empty))) return false;
+        }
         if (v.operation==ENV_SCOPE_COMMIT)
-            return !v.scopeId && !v.epoch && !v.digest && !v.regionX && !v.regionZ;
+            return !v.scopeId && !v.epoch && v.count<=256 && v.digest && !v.regionX && !v.regionZ;
         if (!v.scopeId) return false;
         if (v.operation==ENV_REQUEST || v.operation==ENV_RETIRE)
             return !v.epoch && !v.count && !v.digest;
-        if (v.operation!=ENV_BEGIN && v.operation!=ENV_ROW &&
-            v.operation!=ENV_END && v.operation!=ENV_ACK) return false;
+        if (v.operation!=ENV_BEGIN && v.operation!=ENV_ROW && v.operation!=ENV_END &&
+            v.operation!=ENV_ACK && v.operation!=ENV_HISTORY_BEGIN &&
+            v.operation!=ENV_HISTORY_ROW && v.operation!=ENV_HISTORY_END) return false;
         if (!v.epoch || !v.digest) return false;
-        return v.operation!=ENV_ROW || (v.count && environment::valid(v.object) &&
-            nativeValueValid(v.object.item));
+        return !row || (v.count && environment::valid(v.object) &&
+            (!v.object.loadedSource.present ||
+                (v.object.loadedSource.zoneX==v.regionX && v.object.loadedSource.zoneZ==v.regionZ)) &&
+            (v.object.group.present && !v.object.group.occupied || nativeValueValid(v.object.item)));
     }
     case PKT_WELCOME: { WelcomePacket v; if (!nativeRead(p,n,v) || v.playerId<1 || v.playerId>MAX_JOINS) return false;
         return n==sizeof(v) || (n>sizeof(v) && ((const u8*)p)[sizeof(v)]<=HELLO_NAME_MAX && n==sizeof(v)+1+((const u8*)p)[sizeof(v)]); }
@@ -134,11 +153,18 @@ inline bool nativePacketValid(const void* p,unsigned n,unsigned lane,bool receiv
         InvSnapshotHeader v;
         if (!nativeRead(p,n,v) || v.ownerId!=origin || v.keyKind>1 ||
             v.count>INV_ITEMS_MAX || (v.flags & ~(INV_FLAG_TRUNCATED|INV_FLAG_TRANSACTION|
-                INV_FLAG_CHECKPOINT|INV_FLAG_CHECKPOINT_ACK|INV_FLAG_COMPLETE)) ||
+                INV_FLAG_CHECKPOINT|INV_FLAG_CHECKPOINT_ACK|INV_FLAG_COMPLETE|INV_FLAG_WORLD_BEFORE|INV_FLAG_WORLD_AFTER)) ||
             n!=sizeof(v)+v.count*sizeof(InvItemEntry)) return false;
         if (v.flags & INV_FLAG_CHECKPOINT_ACK)
             return receiverHost && origin>0 && v.flags==INV_FLAG_CHECKPOINT_ACK &&
                 v.revision && !v.count && !v.offset && !v.totalCount && !v.digest;
+        if (v.flags & INV_FLAG_WORLD_BEFORE)
+            if (receiverHost!=(origin!=0) || v.keyKind || v.cType!=1 || !(v.cIndex|v.cSerial) || !v.revision ||
+                (v.flags & ~(INV_FLAG_WORLD_BEFORE|INV_FLAG_COMPLETE))) return false;
+        if (v.flags & INV_FLAG_WORLD_AFTER)
+            if (receiverHost || origin!=0 || v.keyKind || v.cType!=1 || !(v.cIndex|v.cSerial) ||
+                !(v.flags & INV_FLAG_TRANSACTION) || !(v.flags & INV_FLAG_CHECKPOINT) ||
+                (v.flags & (INV_FLAG_WORLD_BEFORE|INV_FLAG_TRUNCATED))) return false;
         if ((v.flags & INV_FLAG_TRANSACTION) && (receiverHost || origin!=0 || !v.revision)) return false;
         if ((v.flags & INV_FLAG_CHECKPOINT) && (!(v.flags & INV_FLAG_TRANSACTION) ||
             (v.flags & INV_FLAG_TRUNCATED))) return false;
@@ -159,8 +185,11 @@ inline bool nativePacketValid(const void* p,unsigned n,unsigned lane,bool receiv
     case PKT_NPC_CENSUS: { NpcCensusHeader v; return nativeRead(p,n,v) && v.ownerId==origin && v.count<=NPC_CENSUS_MAX && n==sizeof(v)+v.count*(5*sizeof(u32)+3*sizeof(f32)) && nativeCensusPositionsValid((const u8*)p+sizeof(v)+v.count*5*sizeof(u32),v.count); }
     case PKT_INV_XFER: {
         InvXferPacket v;
-        if (!nativeRead(p,n,v) || v.ownerId!=origin ||
-            (v.operation!=INV_OP_TRANSFER && (!receiverHost || origin==0))) return false;
+        if (!nativeRead(p,n,v)) return false;
+        const bool worldCommit=v.operation==INV_OP_WORLD_PICKUP && !receiverHost && origin==0 &&
+            v.ownerId>0 && v.ownerId<MAX_PLAYERS;
+        if (!worldCommit && (v.ownerId!=origin ||
+            (v.operation!=INV_OP_TRANSFER && (!receiverHost || origin==0)))) return false;
         return v.contentsCount<=INV_ITEMS_MAX && v.contentsPresent<=1 &&
             (v.contentsPresent || !v.contentsCount) &&
             n==sizeof(v)+v.contentsCount*sizeof(InvItemEntry) &&
@@ -209,6 +238,31 @@ inline bool nativePacketValid(const void* p,unsigned n,unsigned lane,bool receiv
     default: return false;
     }
 #undef FIXED
+}
+// Narrow pre-READY control admission. These payloads remain world-domain and
+// reliable; complete inventory assembly and CURRENT scoped ENV authority are
+// still required by the consumer before any native mutation or checkpoint ACK.
+inline bool nativeEnvironmentInventoryControl(const void* data,unsigned size,bool receiverHost,u32 authenticatedOrigin) {
+    if (!data || !size || authenticatedOrigin>=MAX_PLAYERS) return false;
+    switch (*static_cast<const u8*>(data)) {
+    case PKT_INV_XFER: {
+        InvXferPacket packet;
+        return nativeRead(data,size,packet) && packet.operation==INV_OP_WORLD_PICKUP &&
+            nativePacketValid(data,size,GAME_RELIABLE,receiverHost,authenticatedOrigin) && nativeValueValid(packet);
+    }
+    case PKT_INV_XFER_ACK: {
+        InvXferAckPacket packet;
+        return !receiverHost && !authenticatedOrigin && nativeRead(data,size,packet) &&
+            packet.operation==INV_OP_WORLD_PICKUP &&
+            nativePacketValid(data,size,GAME_RELIABLE,receiverHost,authenticatedOrigin) && nativeValueValid(packet);
+    }
+    case PKT_INV_SNAPSHOT: {
+        InvSnapshotHeader header;
+        return nativeRead(data,size,header) && (header.flags & (INV_FLAG_WORLD_BEFORE|INV_FLAG_WORLD_AFTER))!=0 &&
+            nativePacketValid(data,size,GAME_RELIABLE,receiverHost,authenticatedOrigin);
+    }
+    default: return false;
+    }
 }
 }
 #endif

@@ -50,15 +50,19 @@ private:
         LocalHand() { memset(value,0,sizeof(value)); }
     };
     struct Region {
-        bool loaded, wasLoaded, censusComplete, reconciled, requestQueued, retirePending;
-        u32 epoch, lastRequest, lastSend;
+        bool loaded, wasLoaded, censusComplete, reconciled, requestQueued, retirePending, hostEpochPending;
+        u32 epoch, retireScope, lastRequest, lastSend;
         const char* pendingReason;
+#ifdef KENSHICOOP_HARNESS
+        u32 lastRemovalDiagnostic, lastCreationDiagnostic;
+#endif
         std::vector<ProceduralObject> history, objects, observed;
         std::vector<engine::ProceduralBedRead> native;
         std::vector<u8> used;
         std::map<u64,LocalHand> bindings;
         procedural::RegionSnapshot snapshot;
-        u32 requestedLoads[MAX_PLAYERS], acknowledgedEpochs[MAX_PLAYERS];
+        procedural::LocalRegionScope localScope;
+        u32 requestedLoads[MAX_PLAYERS], requestedScopes[MAX_PLAYERS], acknowledgedEpochs[MAX_PLAYERS];
         Region();
     };
     typedef std::map<RegionKey,Region> Regions;
@@ -77,7 +81,7 @@ private:
                  std::vector<engine::ProceduralBedRead>* native,
                  const std::vector<ProceduralObject>* wanted=0);
     void updateHostCatalog(GameWorld*, const RegionKey&, Region&);
-    void sendSnapshot(NetLink&, const RegionKey&, Region&, u32 requestedLoad);
+    void sendSnapshot(NetLink&, const RegionKey&, Region&, u32 requestedLoad, u32 requestedScope);
     bool reconcile(GameWorld*, const RegionKey&, Region&);
     void logCatalog(const RegionKey&, const Region&, const std::vector<ProceduralObject>&) const;
 };

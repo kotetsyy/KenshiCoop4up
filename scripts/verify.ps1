@@ -130,7 +130,8 @@ foreach($name in @('npc_census_tests.exe','environment_items_state_tests.exe')){
 foreach($name in @('Distribution.Tests.ps1','Publisher.Tests.ps1','PrivateHarness.Tests.ps1','DependencyCache.Tests.ps1',
     'HarnessSafetyRegression.Tests.ps1','RuntimeRunnersRegression.Tests.ps1','SessionNetworkRegression.Tests.ps1',
     'NativeItemsRegression.Tests.ps1','BuildDistributionRegression.Tests.ps1','SaveTransactionsRegression.Tests.ps1',
-    'DiagnosticToolsRegression.Tests.ps1','OracleRegression.Tests.ps1','ProceduralBedsRegression.Tests.ps1','SevenSyncNativeRegression.Tests.ps1')) {
+    'DiagnosticToolsRegression.Tests.ps1','OracleRegression.Tests.ps1','ProceduralBedsRegression.Tests.ps1','SevenSyncNativeRegression.Tests.ps1',
+    'ChestLockLifecycleRegression.Tests.ps1','ProceduralParentLifecycle.Tests.ps1')) {
     $fixture = Join-Path $scriptDir "tests\$name"
     if ($name -eq 'NativeItemsRegression.Tests.ps1') {
         # The real header witness needs the same compiler environment as the core,

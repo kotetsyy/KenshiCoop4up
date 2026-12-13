@@ -284,6 +284,14 @@ void loadConfig(Config& c) {
         c.worldSync = (env == "1") || (env != "0" && auto_);
     }
 
+    // Shelf/table world items reconcile in normal free play without a special
+    // launcher. Scripted scenarios still opt in via KENSHICOOP_ENVIRONMENT_ITEMS=1.
+    {
+        std::string env = envOr("KENSHICOOP_ENVIRONMENT_ITEMS", "");
+        bool auto_ = (c.scenario == "");
+        c.environmentItems = (env == "1") || (env != "0" && auto_);
+    }
+
     // Medical sync (phase 2 of the player-combat/medical plan): DEFAULT ON -
     // owner-authoritative vitals for player-squad members + treatment forwarding.
     // Without it, spikes 21-23's truth holds: driven copies' vitals diverge
@@ -546,6 +554,7 @@ std::string describeConfig(const Config& c) {
     const Flag flags[] = {
         { "inv",     c.invSync },      { "xfer",    c.xferSync },
         { "blockXfer", c.blockXfer },  { "world",   c.worldSync },
+        { "environmentItems", c.environmentItems },
         { "med",     c.medSync },      { "speed",   c.speedSync },
         { "speedCombatCap", c.speedCombatCap },
         { "stats",   c.statsSync },    { "carry",   c.carrySync },

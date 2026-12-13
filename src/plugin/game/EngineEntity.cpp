@@ -608,7 +608,11 @@ bool walkTo(Character* c, float x, float y, float z, float speed) {
         //   * AI-controlled (NPC): a CharMovement HIGH_PRIORITY destination, which
         //     overrides the NPC's autonomous movement goals (proved in the monolith).
         // Issuing both is safe: each body obeys the one that applies to it.
-        if (g_charSetDestFn) g_charSetDestFn(c, &dest, false);
+        bool submitted=false;
+        if (g_charSetDestFn) {
+            g_charSetDestFn(c,&dest,false);
+            submitted=true;
+        }
 
         CharMovement* mv = c->movement;
         if (mv) {
@@ -616,8 +620,9 @@ bool walkTo(Character* c, float x, float y, float z, float speed) {
             float s = speed;
             if (s < 1.0f) s = (float)RUN; // unknown/tiny: default to a run pace
             mv->setDesiredSpeed(s);        // override the order's default speed (catch-up)
+            submitted=true;
         }
-        return true;
+        return submitted;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
@@ -709,6 +714,22 @@ bool readTaskSubject(Character* c, ObjectHand& out) {
     }
 }
 
+#ifdef KENSHICOOP_NET_DIAG
+// Read declared movement targets, not a guessed order-list layout. These are
+// destinations only: they do not identify which writer owns a queued order.
+static bool readPoseMovementTargets(Character* c, float targets[6]) {
+    __try {
+        CharMovement* mv=c?c->movement:0;
+        if (!mv) return false;
+        targets[0]=mv->destination.x; targets[1]=mv->destination.y; targets[2]=mv->destination.z;
+        targets[3]=mv->pathDestination.x; targets[4]=mv->pathDestination.y; targets[5]=mv->pathDestination.z;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+#endif
+
 void logPoseObservation(const char* side, const EntityState& wire, Character* local) {
     if (!local) return;
     unsigned int lh[5] = { 0 }, sh[5] = { 0 };
@@ -745,6 +766,22 @@ void logPoseObservation(const char* side, const EntityState& wire, Character* lo
         pose.townX, pose.townY, pose.townZ);
     line[sizeof(line) - 1] = '\0';
     coop::logLine(line);
+#ifdef KENSHICOOP_NET_DIAG
+    float targets[6]={0};
+    const bool targetRead=readPoseMovementTargets(local,targets);
+    DriveProbe motion={};
+    const bool motionRead=readDriveProbe(local,&motion);
+    char movement[800];
+    _snprintf(movement,sizeof(movement)-1,
+        "[posemotion] side=%s wire=%u.%u.%u.%u.%u local=%u.%u.%u.%u.%u targetRead=%d destination=%.2f,%.2f,%.2f pathDestination=%.2f,%.2f,%.2f motionRead=%d moving=%d speed=%.2f mv=%.2f,%.2f,%.2f hk=%d:%.2f,%.2f,%.2f hkVelocity=%.2f,%.2f,%.2f",
+        side,wire.hType,wire.hContainer,wire.hContainerSerial,wire.hIndex,wire.hSerial,
+        lh[0],lh[1],lh[2],lh[3],lh[4],targetRead?1:0,
+        targets[0],targets[1],targets[2],targets[3],targets[4],targets[5],
+        motionRead?1:0,motion.curMoving?1:0,motion.curSpeed,motion.mvX,motion.mvY,motion.mvZ,
+        motionRead&&motion.haveHk?1:0,motion.hkX*10.0f,motion.hkY*10.0f,motion.hkZ*10.0f,
+        motion.hkVelX*10.0f,motion.hkVelY*10.0f,motion.hkVelZ*10.0f);
+    movement[sizeof(movement)-1]=0; coop::logLine(movement);
+#endif
 }
 
 bool isNodeAnchoredPose(int taskKey) { return isNodeAnchoredPoseImpl(taskKey); }

@@ -1667,3 +1667,381 @@ working right-click path, with HOST/JOIN stock, actor units and money compared.
 The private game pair remains subject to the existing memory and second-monitor
 admission rules; no unavailable native run may be reported as passing.
 
+## 57. Absolute clocks must not accumulate as reliable events during world load
+
+The worker receives HOST absolute CLOCK/readiness snapshots before JOIN READY,
+while the game thread cannot consume them until native world loading completes.
+Appending one reliable queue record per snapshot exhausted the 128-record
+admission bound and terminated the connection instead of allowing a slow load.
+
+Retain only the last complete TimePacket per authenticated owner under the
+existing inbound lock. A global last-only slot would discard quieter JOIN
+readiness markers on HOST. Keep owner retirement and world-reset registration;
+do not raise queue limits or weaken ordered event/save/control delivery.
+
+The real GNS/NetLink regression failed before the change with connection/member
+loss, then passed with 160 undrained HOST snapshots, ordered save/load controls,
+latest-clock readback, three independent JOIN readiness markers and owner/world
+retirement. It also checks connection survival across ordinary probe periods,
+not independently counted ping/pong progress. The existing native HOST+3 suite
+passed afterward. This does not by itself identify the historical Kenshi
+disconnect's unique cause or certify a long native world load.
+
+## 58. An unseen save-input hook is not proof that native displays are absent
+
+The private `seven-bugs-environment-20261016-173144Z` run reached JOIN READY
+and acknowledged nine empty HOST environmental catalogs, but both scenario
+results failed. Neither role emitted a native environment sample or birth.
+The existing logs do not identify the live merchant-room failure or establish
+generation-versus-saved provenance for the visibly different Hub displays.
+`SAVE-IDENTITY-HOOK generation=0` is an initial counter, not a disabled hook.
+
+Static inspection of the installed RE_Kenshi executable identifies a concrete
+unobserved path. `BuildingItemGroup`'s native load implementation creates each
+Item through `RootObjectFactory::createItem(GameData*)`, assigns `itemGroup`,
+then invokes `Item::_loadFromSerialise(GameDataContainer*,GameData*)` and
+`setPositionRotation`. It bypasses the observed `Item::loadFromSerialise`
+GameSaveState boundary and the positional `activate` overload. The SDK fully
+declares the raw Item load method; it does not declare the group constructor
+or group load implementation. Native group constructors also have callers
+outside `RootObjectFactory::process`, so the factory alone is not an exhaustive
+group-origin witness.
+
+Do not require `savedInput`, native `onGround` or an `itemGroup` pointer before
+checking capture coverage. Native room Items can remain registered and physically
+present while `onGround` is false. The private pre-change `sync` room run recorded
+readable non-ground Items on both roles, yet HOST published an empty environment
+catalog and accepted its ACKs. An empty admitted set was not an exhaustive census.
+
+`captureLoadedEnvironmentItemCandidates` includes native non-inventory,
+non-equipped candidates without changing the ordinary ground-item/trade census.
+`GroundItemRow::nativeOnGround` records the predicate, not provenance; census
+`groundItems` still counts only actual ground Items, while `written` includes
+the returned environment candidates. An unclassified non-ground candidate, or
+an unclassified ground Item with group membership, makes the corresponding
+capture incomplete unless its parent is positively player-owned. Unreadable
+identity or parent data remains uncertain, not an empty authoritative set.
+
+This is a coverage veto, not positive birth attribution or reconciliation.
+No unknown object is adopted, fabricated or removed; queued/deferred provenance,
+generations and current-census certificates remain required. Capture returning
+incomplete must not publish a catalog or earn regional ACK/READY. Retaining the
+ordinary native trade path does not certify full environment equality or pickup.
+
+The private Harness opt-in adds a read-only raw-Item-load trace, bounded to 128
+group-member calls per native-record generation. It reports exact item/group
+handles, registration, native caller RVAs, source/state descriptors and current
+population/saved-load/replica depths. Trace installation is reported separately
+and does not supply an origin token or relax any readiness gate. Fixture
+diagnostics separately expose merchant selection and raw-census completeness;
+raw rows never substitute for accepted managed samples.
+
+The raw-load arguments contain no `GameSaveState::firstTime`, instance or
+ObjectInstance envelope. A group pointer, source name, raw state SID or null
+save-state cannot distinguish regenerated displays from saved/player objects.
+The separate Harness factory group INPUT/RESULT trace retains its actual
+pre-call saved envelope and exact returned group identity without treating a
+group as an Item or promoting its children. Ground identity and environment
+record generations are distinct; correlate the actual group identity, not
+equal counter values. Direct nonfactory construction remains uncovered.
+Keep the category default OFF until actual provenance and parent lifecycle
+are established. Source changes and static disassembly do not certify nonempty
+HOST/JOIN equality, pickup, safe deletion, unload/reload or reconnect.
+
+## 59. A generic peer-left notification does not identify the transport cause
+
+The funded native trade run lost current membership after READY and before
+any purchase. Both scenarios later self-exited normally; their exits did not
+cause the earlier loss. The old log omitted the provider's actual close reason.
+
+`NATIVE_DROP` now records actual close, provider disconnect/error, send/poll
+failure and individually named fail-closed queue boundaries before retirement.
+Each start permits at most 32 ordinary records plus the first terminal failure.
+No payload, invite or raw peer debug text is logged. A send-CLOSED observation
+is not a GNS end reason; correlate its later provider callback by connection.
+This is bounded first-cause instrumentation, not a demonstrated disconnect
+fix. Keep TIME coalescing, authenticated origin, READY, FIFO and limits intact.
+
+
+## 60. A parked census copy must not retain its old walk exemption
+
+A census teleport invalidates both `CensusFix.haveDest` and `walkMs`. Native
+readbacks in `seven-bugs-native-rest-writer-observe-20261017-173144Z` exposed
+copies with an invalidated destination but a recent walk timestamp: the freeze
+branch skipped its after-park halt, leaving the native destination at the old
+position. The converged branch already clears both fields. Keep that invariant
+at the teleport transition without changing walk-band convergence, authority,
+hysteresis or AI policy. This narrow cause is not proof that every intermittent
+NPC drift, rest/floor transition or animation defect is resolved.
+
+
+## 61. A source teleport is not a velocity for the native walk lead
+
+`EntityInterp::sample()` already refuses to extrapolate across a source step
+beyond `InterpConfig::snapDistSq`. `latest()` must use that same configured
+full-3D boundary: otherwise a short capture interval turns a legitimate source
+relocation into a huge velocity and then a distant `newest + velocity * lead`
+native destination. Closed native run `seven-bugs-current-positive-npc-native-20261017-qa427`
+recorded a walk-lead request more than 12,000 units from its newest source pose.
+That proves a bad command, not that the native body reached the destination.
+
+`latest()` now requires the caller's configuration, retains the complete newest
+pose and heading, and returns zero requested velocity components for a source
+jump. Boundary equality remains ordinary motion; the next accepted ordinary
+segment immediately restores velocity. All production callers, including the
+combat-speed predicate and bounded placement observer, use the same config;
+there is no implicit default, speed cap, state reset or compatibility path.
+Permanent v100-compiled regressions failed before this guard and pass after it,
+including nondefault thresholds, 100 Hz boundary motion, vertical/diagonal
+jumps, null velocity outputs and recovery.
+
+Native run `seven-bugs-teleport-velocity-npc-native-20261017-qa429` exercised
+two independently bound town NPCs crossing the 50-unit source-step boundary:
+the submitted destination and native destination/path readback matched newest,
+without projecting the discontinuity. One binding subsequently resumed a
+nonzero lead. That is native command/readback evidence, not body arrival or
+certification of the scenario's later scripted close, after its trace cap.
+
+Do not equate that invariant with general NPC convergence. Fresh native run
+`seven-bugs-teleport-velocity-npc-native-20261017-qa429` still failed `proxy_drift`
+and paired native combat, despite successful builds, full strict verification
+and separate ordinary merchant smoke. A drift row's `host` field is an older
+1 Hz census position, not a simultaneous owner readback; `streamed=1` does not
+refresh that reference. Preserve the failed verdict and require full-identity,
+time-aligned native pose/task evidence before declaring the broader bug fixed.
+
+
+## 62. A newer census placement must not be undone by an older entity buffer
+
+In native run `seven-bugs-teleport-velocity-npc-native-20261017-qa429`, a fresh
+census correction placed a bound NPC at the current host position. A few
+milliseconds later, the rest writer reapplied its roughly 1.7-second-old
+`SINGLE` sample; the next native readback was about 460 units away. Fixing the
+teleport velocity alone cannot resolve competing writers with different ages.
+
+Entity, census and spawn-description ingress now retain authenticated
+world/owner/incarnation/shared-capture-sequence provenance, including delayed
+delivery. Origin epoch zero is valid; an epoch change alone does not reset
+capture chronology. Drained rows must still match the current ingress domain:
+an owner departure/replacement or full-world flush atomically retires that
+domain, so cached rows cannot elect the old source again.
+
+A successful native census walk/park or spawn/adoption placement commits an
+inclusive per-binding source floor and clears covered pose history. The next
+position writer requires a newer real entity sample; no synthetic task, body
+flags, arrival time or entity sample is inserted. Older corrections cannot
+erase newer entity history. Placement retains existing authority checks,
+including the host's temporary thrown-NPC authority. Native walk without a
+submitted destination returns failure; initial proxy park failure cleans up
+the fresh body and cannot be reported as a successful mint.
+
+For this change, Harness/Release/native-consumer builds and full strict
+verification passed, including 591/591 protocol regressions. Native
+`seven-bugs-source-order-carry-native-20261017-qa431` passed its 15-second hold
+and explicit-exit checks. These results do not certify NPC convergence:
+`seven-bugs-source-order-npc-native-20261017-qa431` never armed the hostile
+scenario. JOIN requested three regions not loaded on HOST; six shared regions
+were genuinely reconciled, while the three missing authoritative snapshots
+correctly prevented READY. Queued reliable NPC censuses subsequently reached
+the existing fail-closed limit. Do not raise that limit, omit regions or forge
+empty snapshots to turn this admission failure into a positioning PASS.
+
+The three-player thrown observer and native failed-walk/initial-park branches
+still require direct runtime coverage. Keep the prior drift failure and the
+current admission failure separate from the source-order unit results.
+
+## 63. A peer's authoritative region request must retain native HOST demand
+
+A JOIN may genuinely load a cell outside HOST's local streaming neighborhood.
+Reliable requests alone do not activate that cell on HOST. Refresh the union
+of admitted peers' current requests through the ordinary native streaming
+adapter before the HOST census, including ACKed cells until real retirement,
+disconnect or scope reset. Keep complete native snapshots and exact
+ACK/SCOPE_COMMIT/READY requirements; a completed activation call is not READY.
+
+The ordinary qa432 NPC/carry smokes began with equal native region sets, so
+their success did not exercise this branch. The fresh dedicated native run
+`seven-bugs-native-missing-region-admission-20261017-qa433-boundary` did:
+target `22,33` was absent from the original HOST set, loaded after the peer's
+request, and received an exact snapshot ACK and scope commit before first
+READY. Full generated/protected physical sets and same-bed use matched; real
+retirement and subsequent native absence were observed on both sides.
+The target's bed category was empty. This proves native region demand, not
+nonempty new-area bed creation, reconnect, or all-category synchronization.
+
+Do not reconstruct the original complete HOST set from a count printed before
+membership deltas: a partial set can have the same count and different cells.
+`SCOPE_CENSUS_END` follows all native deltas and is emitted on membership as well
+as completeness changes. The oracle freezes identities at the first complete
+end marker; later absence cannot replace that baseline. Legacy pre-delta
+`SCOPE_CENSUS` lines are not evidence for this new acceptance path.
+
+The qa432 `d263` row also needs a narrower reading: the native HOST position
+after the scenario's explicit enemy closure agrees horizontally with JOIN's
+new full-state target within 0.01, while `host=` retains the older census point.
+This does not establish simultaneous 3D parity or explain vertical differences.
+Keep the strict gates and report reference age separately from live divergence.
+
+
+## 64. Movement readback is not ragdoll placement proof
+
+The qa437 native observer exercised a real HOST drop and reliable JOIN landing.
+On JOIN, a down-body correction changed movement to the accepted target while
+both `Character::getPosition()` and `getRagdollPhysicsRootPos()` retained their
+pre-call values at logged precision. The walking capsule was unavailable.
+Successful raw/visual helper returns therefore cannot certify body convergence,
+and creating a capsule or clamping the vertical target is not a justified fix.
+
+The verified Steam 1.0.65 `Character::teleport` overloads take absolute positions,
+despite the SDK header's `moveBy` name. Passing a target-minus-current delta is
+not a correction. The traced movement/animation adapters are not a proven
+whole-ragdoll translation API; header RVAs also require the matching SDK map.
+
+Harness reserves up to eight placement groups for one dynamically selected,
+full-identity non-squad thrown episode. Ordinary placement has independent
+120-total/eight-per-body/eight-per-window limits; combined ordinary and focused
+groups retain the 128-total/16-per-body/16-per-window bounds. The separate
+32-group release budget is unchanged. Revalidate local identity, source,
+owner/world/load context and the ten-second episode lifetime before observations;
+never retain a native character pointer. A recorded next-drive boundary is the
+next `applyTargets` invocation, not a completed physics or render frame.
+
+The NET_DIAG probe reads the ragdoll-root getter behind its own SEH and validity
+bit, independently of movement-probe success. That bit only establishes a
+successful read: the native getter can fall back to movement position rather
+than a physical component. Log components unchanged; world-scale values in one
+episode are not a universal units contract.
+
+Fresh Harness/Release builds, full strict verification and the qa437 hostile
+scenario passed. That scenario's selected body landed at rest; the earlier
+qa435 failure used a different body and timeout landing. Preserve that failure:
+an intermittent PASS after diagnostic-only changes is not an NPC fix. Both
+qa437 screenshots show the tavern, not the selected falling NPC; neither native
+getter success nor aggregate gates prove rendered ragdoll or animation parity.
+
+## 65. Native worker inventory calls do not own player transaction bookkeeping
+
+The qa441 JOIN dump contains a real NULL read after an inventory-like virtual
+removal returned NULL; the native body consumer immediately dereferences the
+returned Item. Matching Steam bindings, native caller bytes and SDK layouts
+identify the removal contract. The dump does not retain the source vtable heap
+or transaction globals, so it does not identify the responsible veto branch.
+
+The global inventory detours previously applied player admission policy and
+accessed unsynchronized transfer maps, pending arrays and capture queues from
+arbitrary native threads. `configureInventoryTransactions` now marks its existing
+serialized plugin/game thread with a TLS bookkeeping flag. Unregistered native
+remove, destroy, add/equip, drop and related callbacks forward unchanged arguments
+to their real originals before reading even the shared veto flag. They preserve
+real return values, including legitimate NULL, and do not swallow native faults.
+Registered-thread checkpoint, commerce, copper and equipment policies remain.
+Do not register a native worker from an inventory detour or move configuration
+onto the transport worker.
+
+Harness records at most sixteen normally returned foreign removals, with caller,
+thread and raw result pointers but no item metadata reads. An exhausted diagnostic
+budget proves nothing about a later caller. This is a foreign-thread boundary,
+not classification of autonomous calls on the registered thread, a general
+thread-safety retrofit or successful native crash certification.
+
+The qa442 `native_trade_watch` run on `bedreport20261015` passed the paired native
+endpoint/payment and engine-integrity gates, with clean exits on both peers.
+Neither peer recorded a foreign-removal witness. This checks ordinary registered
+transaction behavior, not execution of the foreign-thread branch or resolution
+of the original qa441 crash. Separate qa442 extraction-race and qa446 native
+lifecycle runs passed; the latter reconnected with a new load ID and clean exits.
+Neither reconstructs the original veto state or certifies every native crash.
+
+The original `sync`/opt-in-ENV qa442 replay later recorded three normally returned
+JOIN removals on an unregistered native thread at caller RVA `0x3430cd`, immediately
+before the original NULL-read instruction at `0x3430d0` in the same game image.
+All three real results were non-NULL and JOIN exited cleanly. This exercises the
+new boundary, but does not reconstruct the old veto state. The overall replay
+still failed: ENV remained unclassified and the retained reliable lane hit its
+unchanged byte limit before READY.
+
+## 66. The rejected packet does not describe a full reliable pending queue
+
+The qa441 blocked-world failure rejected packet 48 (`PKT_FIXTURE`, 399 framed
+bytes). That identifies the incoming trigger, not the types already retained.
+Do not infer a fixture-only backlog or discard/coalesce ordered operations,
+inventory generations or accepted frames from that single record.
+
+At the first terminal `pending-lane-limit`, the unchanged `NATIVE_DROP` is followed
+by a failure-only `NATIVE_QUEUE` census. It partitions full retained framed bytes
+and counts by lane, recipient, actual type and session/world delivery class.
+Epoch/world mismatches are observations, not new purge decisions. Lane totals
+include any explicitly omitted recipient detail and compare with `pendingBytes_`.
+Incoming, provider-owned and publication queues are explicitly excluded.
+Fixed stack histograms and bounded output add no per-frame maintained state;
+terminal synchronous logging can delay failure visibility while `outCs_` is held.
+
+The private qa442 real-GNS consumer held JOIN before READY and filled the existing
+4096-frame bound with four actual message types. All type/scope/recipient/lane
+sums matched 585677 retained bytes, no gameplay operations reached JOIN early,
+and both actors exited cleanly. This validates the failure diagnostic and retained
+gate, not the original Kenshi backlog composition, a queue-growth fix or gameplay.
+
+The actual qa442 `sync`/opt-in-ENV replay reached the byte bound with 2912
+current-world frames totaling 2096769 bytes; no retained session or stale-world
+frames were present. Inventory snapshots were the largest byte contributor,
+followed by NPC census and fixture descriptors. PROC completed, and ENV ACKs for
+the other regions still crossed until 226 ms before failure. Region `20,32`
+remained unclassified, so READY was correctly withheld. This is bounded
+fail-closed behind unresolved native ENV provenance, not evidence of control
+starvation or permission to coalesce operations, enlarge caps or force READY.
+
+## 67. A native bed transition must trigger fresh evidence before the deadline
+
+The qa442 Hub lifecycle failed after the native Sleeping transition occurred
+between the 44 s and 45 s bulk evidence samples. At 45 s the real actor occupied
+the correct bed, but the strict initial-use latch was already outside its window.
+Its later HOST unload failure followed the exited JOIN and was not proof of a
+broken native streaming operation.
+
+`ScenarioProcedural` now quietly probes native initial use between 14 s and 45 s
+when a scheduled census is not due. The probe cannot mutate the selection, order,
+observation or phase state or certify a use. A positive current actor/occupant,
+native pose/position, ready binding and cached descriptor only trigger the normal
+fresh full census and normal native readback. The existing `<45000` deadline,
+0.01 position tolerance, descriptor identity, unload/reload, new-load reconnect,
+protected-object conservation and two-actor same-bed predicates are unchanged.
+
+Fresh Main Harness/Release and the complete strict verification passed in qa446:
+591/591 protocol checks, 6/6 contract fixtures and all other verification layers.
+The actual owned HOST/JOIN `procedural_beds_lifecycle` run on the non-primary
+monitor also passed every gate. Its current full sets matched at 65/65 beds:
+46 managed and 19 protected across nine observed loaded regions, not a fixed
+count. The new observation path ran at 33407 ms on HOST and 35797 ms on JOIN.
+Native unload/reload, load ID 1 -> 2, both different actors using the same current
+logical bed 48, protected native identities/state and clean exits were verified.
+The saved world regenerates layout: this is real branch execution and lifecycle
+acceptance, not a deterministic replay of the old exact geometry.
+
+The visual limitation remains explicit: HOST's captured camera was inside a
+beam/roof and JOIN exited before its sequential final screenshot. `captureOk=false`
+was retained, not recast as visual parity. The successful interaction proof is
+native orders, full actor/occupant identity, furniture, pose and coordinates;
+outside camps, ItemGroup props, NPC ragdolls and merchant outfit rendering are
+not certified by this run. Durable receipts, raw logs, memory samples, source
+before/after and this verdict are in `qa446-native-lifecycle-evidence.zip` under
+the seven-bugs Documents evidence directory.
+
+## 68. An observed saved ItemGroup child is not a missing raw-load callback
+
+The original opt-in ENV qa442 HOST trace already contains its exact blocked
+item in RAW input/result row 99: Item `13D4E6F50`, full native handle
+`4,0,0,4913,2251098624`, and group `13D4E6B30`, handle
+`83,0,0,4912,1439575168`. The saved child source is kind 4; other same-SID kind 42
+rows identify different objects. The parent factory result and saved child list
+correlate with this exact group and source zone. Do not report a missing hook or
+classify this object from `saveState == null`, SID or `firstTime` alone.
+
+This origin correlation does not establish a procedural certificate, native
+child removal or its inverse. The public generic destruction request has not
+proved group detach/persisted-child cleanup, and standalone activated item
+creation does not prove restoration of group membership. Keep the native-ground
+and protected-object gates and ENV default OFF until those contracts and genuine
+pickup/save/reload behavior are established; do not clear an opaque group pointer,
+force READY or erase an unknown group merely to make HOST/JOIN counts agree.
+

@@ -24,8 +24,10 @@
 #include <cstring>
 
 #include "../netproto/Wire.h"
+#include "../netproto/EnvironmentItems.h"
 #include "../netproto/ContentHash.h"
 #include "../plugin/sync/Interp.h"
+#include "../plugin/core/SourceCapture.h"
 #include "../plugin/core/OwnRanks.h"
 #include "../plugin/core/SteamId.h"
 #include "../plugin/core/UdpEndpoint.h"
@@ -94,7 +96,7 @@ static void testSizes() {
     CHECK_EQ("sizeof(WorldItemClaimHeader)",    sizeof(WorldItemClaimHeader),    10); // v47
     CHECK_EQ("sizeof(WorldDropPacket)",         sizeof(WorldDropPacket),         196);
     CHECK_EQ("sizeof(WorldPickupPacket)",       sizeof(WorldPickupPacket),       91); // v40: +item identity
-    CHECK_EQ("sizeof(InvXferPacket)",           sizeof(InvXferPacket),           217);
+    CHECK_EQ("sizeof(InvXferPacket)",           sizeof(InvXferPacket),           257); // v87/private90: exact world context
 
     CHECK_EQ("sizeof(MedPartEntry)",            sizeof(MedPartEntry),            19);
     CHECK_EQ("sizeof(MedicalPacket)",           sizeof(MedicalPacket),           467);
@@ -129,7 +131,16 @@ static void testSizes() {
     CHECK_EQ("sizeof(FixturePacket)",           sizeof(FixturePacket),           327); // v74: authoritative native pose descriptor
     CHECK_EQ("sizeof(CamHintPacket)",           sizeof(CamHintPacket),           17); // v43: camera hint
     CHECK_EQ("sizeof(CellClaimPacket)",         sizeof(CellClaimPacket),         21); // v49: cell claim
-    CHECK_EQ("sizeof(InvXferAckPacket)",        sizeof(InvXferAckPacket),        25);
+    CHECK_EQ("sizeof(InvXferAckPacket)",        sizeof(InvXferAckPacket),        49); // v88/private91: exact world/load echo
+    CHECK_EQ("sizeof(EnvironmentGroupPlacement)", sizeof(EnvironmentGroupPlacement), 32);
+    CHECK_EQ("sizeof(EnvironmentGroupDescriptor)", sizeof(EnvironmentGroupDescriptor), 456);
+    CHECK_EQ("sizeof(EnvironmentLoadedSourceDescriptor)", sizeof(EnvironmentLoadedSourceDescriptor), 268);
+    CHECK_EQ("sizeof(EnvironmentItemObject)", sizeof(EnvironmentItemObject), 1606);
+    CHECK_EQ("sizeof(EnvironmentItemPacket)", sizeof(EnvironmentItemPacket), 1652); // v89/private92: immutable group birth placement
+    CHECK_EQ("EnvironmentGroupDescriptor.placement", offsetof(EnvironmentGroupDescriptor,placement), 424);
+    CHECK_EQ("EnvironmentItemObject.group", offsetof(EnvironmentItemObject,group), 882);
+    CHECK_EQ("EnvironmentItemObject.loadedSource", offsetof(EnvironmentItemObject,loadedSource), 1338);
+    CHECK_EQ("EnvironmentItemPacket.object", offsetof(EnvironmentItemPacket,object), 46);
 #ifdef KENSHICOOP_NET_DIAG
     CHECK_EQ("sizeof(DebugLogFileHeader)", sizeof(DebugLogFileHeader), 11);
 #endif
@@ -782,6 +793,20 @@ static int xferRun(const char* name, const XferSrcFile* srcs, unsigned nsrc,
 
 static void testSaveXferRoundTrip() {
     std::printf("== save-transfer receiver round-trip (stage/verify/commit) ==\n");
+    savexfer::SentSave receipt;
+    receipt.sent(1, "sync");
+    receipt.acknowledge(1, 1);
+    CHECK("bootstrap ACK cannot release a new load", receipt.resultSince(1, "coopresume") == -1);
+    CHECK("another save cannot release a load", receipt.resultSince(0, "coopresume") == -1);
+    receipt.sent(2, "coopresume");
+    receipt.acknowledge(1, 1);
+    CHECK("late old ACK ignored after DONE", receipt.resultSince(1, "coopresume") == -1);
+    receipt.acknowledge(2, 1);
+    CHECK("matching ACK releases current save", receipt.resultSince(1, "coopresume") == 1);
+    CHECK("reused slot requires another transfer", receipt.resultSince(2, "coopresume") == -1);
+    receipt.sent(3, "coopresume");
+    receipt.acknowledge(3, 0);
+    CHECK("failed commit cannot release load", receipt.resultSince(2, "coopresume") == 0);
 
     // Temp save-root so the receiver never touches the real save folder.
     wchar_t tmpWide[MAX_PATH]; tmpWide[0] = L'\0';
@@ -891,6 +916,8 @@ static void testSaveXferRoundTrip() {
     std::deque<InboundSaveDone> dones;
     inbound.drainSaveTransfer(begins, files, dones);
     savexfer::onSaveBegin(begins.front().pkt);
+    CHECK("next BEGIN cannot rename the previous completed save",
+          savexfer::lastCommitName() == "coopresume");
     savexfer::onSaveFile(files.front().hdr, files.front().path.c_str(),
                          &files.front().data[0]);
     begins.clear();
@@ -931,6 +958,52 @@ static void testSaveXferRoundTrip() {
           lateResult == 1 && committedFiles == 2 &&
           committedBytes == quick.size() + zone.size() &&
           quickOk && committedQuick == quick && zoneOk && committedZone == zone);
+
+    // A quiet folder must not consume completion while its native writer is
+    // still pending. Exercise the actual file watch, not a mocked return.
+    savexfer::armWatch("native-pending");
+    const unsigned char watchByte=17;
+    XferSrcFile watchFiles[2];
+    watchFiles[0].rel="quick.save";watchFiles[0].data=&watchByte;watchFiles[0].len=1;
+    watchFiles[1].rel="portraits_texture.png";watchFiles[1].data=&watchByte;watchFiles[1].len=1;
+    CHECK("watch fixture commits in isolated root",xferRun("native-pending",watchFiles,2,1000,-1)==1);
+    unsigned int watchCount=0;unsigned __int64 watchBytes=0;unsigned long watchWait=0;
+    const unsigned long heldSince=GetTickCount();bool held=true;
+    while (GetTickCount()-heldSince<2100) {
+        if (savexfer::tickWatch(&watchCount,&watchBytes,&watchWait,savexfer::WATCH_WAIT_NATIVE)!=0) held=false;
+        Sleep(25);
+    }
+    CHECK("quiet populated save stays armed until native completion",
+          held && watchCount==2 && watchBytes==2 && savexfer::watching());
+    int watchResult=0;const unsigned long releaseSince=GetTickCount();
+    while (!watchResult && GetTickCount()-releaseSince<5000) {
+        watchResult=savexfer::tickWatch(&watchCount,&watchBytes,&watchWait,savexfer::WATCH_NATIVE_COMPLETE);
+        if (!watchResult) Sleep(25);
+    }
+    CHECK("native completion releases the same settled watch exactly once",
+          watchResult==1 && !savexfer::watching() &&
+          savexfer::tickWatch(&watchCount,&watchBytes,&watchWait,savexfer::WATCH_NATIVE_COMPLETE)==-1);
+
+    // Native CopyFile can preserve both bytes and last-write times. The same
+    // existing folder must remain pending without proof, but a completion of
+    // this exact native request must not require a fabricated file change.
+    savexfer::armWatch("native-pending");
+    const unsigned long unchangedSince=GetTickCount();bool unchangedHeld=true;
+    while (GetTickCount()-unchangedSince<2100) {
+        if (savexfer::tickWatch(&watchCount,&watchBytes,&watchWait,savexfer::WATCH_FILES_CHANGED)!=0)
+            unchangedHeld=false;
+        Sleep(25);
+    }
+    CHECK("unchanged existing save cannot complete from filesystem quiet",
+          unchangedHeld && savexfer::watching() && watchCount==2 && watchBytes==2);
+    watchResult=0;const unsigned long unchangedRelease=GetTickCount();
+    while (!watchResult && GetTickCount()-unchangedRelease<5000) {
+        watchResult=savexfer::tickWatch(&watchCount,&watchBytes,&watchWait,savexfer::WATCH_NATIVE_COMPLETE);
+        if (!watchResult) Sleep(25);
+    }
+    CHECK("verified native save can complete a byte-identical existing folder once",
+          watchResult==1 && !savexfer::watching() &&
+          savexfer::tickWatch(&watchCount,&watchBytes,&watchWait,savexfer::WATCH_NATIVE_COMPLETE)==-1);
 
     savexfer::setSaveRootForTest(std::string()); // unpin
     xferNukeDir(outerRoot);
@@ -1013,6 +1086,10 @@ static EntityState entAt(float x) {
     return e;
 }
 
+static SourceCapture testCapture(u64 sequence, u32 captureMs) {
+    return SourceCapture(1, 1, 1, sequence, 1, captureMs);
+}
+
 static void testInterp() {
     std::printf("== interpolation buffer (Interp.cpp) ==\n");
     InterpConfig cfg; // min 50 / max 200 delay, extrap 250, snap 50u, stale 2000
@@ -1020,7 +1097,8 @@ static void testInterp() {
     // Bracketed interpolation: 20 Hz feed moving +1u per 50ms tick.
     {
         EntityInterp it;
-        for (int i = 0; i <= 10; ++i) it.push(entAt((float)i), 1000 + i * 50);
+        for (int i = 0; i <= 10; ++i)
+            it.push(entAt((float)i), testCapture(i + 1, 1000 + i * 50), 1000 + i * 50);
         // nowMs=1550 -> renderTime = 1550 - delay(>=50,<=200) = [1350,1500]
         // -> x must interpolate inside [7,10] and never exceed the newest.
         EntityState out;
@@ -1041,8 +1119,8 @@ static void testInterp() {
     // the newest snapshot (here: 1u/50ms -> cap = +5u over newest).
     {
         EntityInterp it;
-        it.push(entAt(0.0f), 1000);
-        it.push(entAt(1.0f), 1050);
+        it.push(entAt(0.0f), testCapture(1, 1000), 1000);
+        it.push(entAt(1.0f), testCapture(2, 1050), 1050);
         EntityState out;
         bool ok = it.sample(2900, cfg, &out); // renderTime far past newest, still < stale
         CHECK("starved sample still returns (dead-reckon)", ok);
@@ -1052,7 +1130,7 @@ static void testInterp() {
     // Staleness: a stream older than staleMs releases the body (sample -> false).
     {
         EntityInterp it;
-        it.push(entAt(0.0f), 1000);
+        it.push(entAt(0.0f), testCapture(1, 1000), 1000);
         EntityState out;
         CHECK("stale stream releases body", !it.sample(1000 + cfg.staleMs + 500, cfg, &out));
     }
@@ -1061,9 +1139,9 @@ static void testInterp() {
     // instead of smearing the body across the gap.
     {
         EntityInterp it;
-        it.push(entAt(0.0f), 1000);
-        it.push(entAt(1000.0f), 1050); // 1000u jump >> 50u snap distance
-        it.push(entAt(1001.0f), 1100);
+        it.push(entAt(0.0f), testCapture(1, 1000), 1000);
+        it.push(entAt(1000.0f), testCapture(2, 1050), 1050); // 1000u jump >> 50u snap distance
+        it.push(entAt(1001.0f), testCapture(3, 1100), 1100);
         EntityState out;
         bool ok = it.sample(1120, cfg, &out); // renderTime ~1070 -> inside the jump segment... 
         // renderTime lands in [1000,1050] or [1050,1100] depending on adaptive delay;
@@ -1079,8 +1157,8 @@ static void testInterp() {
     // past its real position (the roaming/fast-travel warp fixed 2026-07-20).
     {
         EntityInterp it;
-        it.push(entAt(0.0f), 1000);
-        it.push(entAt(1000.0f), 1050); // last segment = 1000u jump >> 50u snap
+        it.push(entAt(0.0f), testCapture(1, 1000), 1000);
+        it.push(entAt(1000.0f), testCapture(2, 1050), 1050); // last segment = 1000u jump >> 50u snap
         EntityState out;
         // nowMs=1350 -> renderTime = 1350 - delay(<=200) >= 1150, past newest
         // (1050) but < staleMs, so we hit the extrapolation branch.
@@ -1091,10 +1169,62 @@ static void testInterp() {
               ok && out.x <= 1000.5f && out.x >= 999.5f);
     }
 
+    // A source teleport is a discontinuity, not velocity for native walk leads.
+    // The newest state must remain usable; the next ordinary segment recovers.
+    {
+        EntityInterp it;
+        it.push(entAt(0.0f), testCapture(1, 1000), 1000);
+        EntityState jumped = entAt(200.0f);
+        jumped.y = -100.0f; jumped.z = 75.0f;
+        jumped.task = 42;
+        it.push(jumped, testCapture(2, 1002), 1002);
+        EntityState out;
+        float vx = 1.0f, vy = 1.0f, vz = 1.0f;
+        bool ok = it.latest(cfg, &out, &vx, &vy, &vz);
+        CHECK("source teleport cannot become native lead velocity",
+              ok && vx == 0.0f && vy == 0.0f && vz == 0.0f);
+        CHECK("source teleport retains newest authoritative pose and task",
+              ok && out.x == jumped.x && out.y == jumped.y &&
+              out.z == jumped.z && out.task == jumped.task);
+        jumped.x += 1.0f; jumped.y += 2.0f; jumped.z += 2.0f;
+        it.push(jumped, testCapture(3, 1012), 1012);
+        ok = it.latest(cfg, &out, &vx, &vy, &vz);
+        CHECK("ordinary segment after source teleport restores velocity",
+              ok && vx == 100.0f && vy == 200.0f && vz == 200.0f);
+    }
+
+    // Use the caller's 3D snap boundary, not an implicit default or speed cap.
+    {
+        InterpConfig shortStep = cfg;
+        shortStep.snapDistSq = 25.0f;
+        EntityInterp it;
+        it.push(entAt(0.0f), testCapture(1, 1000), 1000);
+        EntityState edge = entAt(3.0f);
+        edge.y = 4.0f;
+        it.push(edge, testCapture(2, 1010), 1010);
+        EntityState out;
+        float vx = 0.0f, vy = 0.0f, vz = 0.0f;
+        bool ok = it.latest(shortStep, &out, &vx, &vy, &vz);
+        CHECK("100Hz ordinary motion at configured snap boundary keeps velocity",
+              ok && vx == 300.0f && vy == 400.0f && vz == 0.0f);
+        edge.y += 6.0f;
+        it.push(edge, testCapture(3, 1020), 1020);
+        ok = it.latest(shortStep, &out, &vx, &vy, &vz);
+        CHECK("vertical source jump uses configured 3D snap threshold",
+              ok && vx == 0.0f && vy == 0.0f && vz == 0.0f);
+        it.clear();
+        it.push(entAt(0.0f), testCapture(4, 2000), 2000);
+        edge = entAt(4.0f); edge.z = 4.0f;
+        it.push(edge, testCapture(5, 2010), 2010);
+        ok = it.latest(shortStep, &out, &vx, 0, &vz);
+        CHECK("diagonal source jump cannot evade threshold with null velocity axis",
+              ok && vx == 0.0f && vz == 0.0f);
+    }
+
     // Single snapshot: returns that pose verbatim.
     {
         EntityInterp it;
-        it.push(entAt(7.0f), 1000);
+        it.push(entAt(7.0f), testCapture(1, 1000), 1000);
         EntityState out;
         bool ok = it.sample(1040, cfg, &out);
         CHECK("single snapshot returns pose", ok && out.x == 7.0f);
@@ -1105,7 +1235,7 @@ static void testInterp() {
         EntityInterp it;
         EntityState e = entAt(3.0f);
         e.bodyState = BODY_DOWN; e.cMoving = 1; e.task = 42;
-        it.push(e, 1000);
+        it.push(e, testCapture(1, 1000), 1000);
         EntityState out;
         bool ok = it.sample(1030, cfg, &out);
         CHECK("identity+state passthrough", ok && out.bodyState == BODY_DOWN && out.cMoving == 1 && out.task == 42 && out.hIndex == 1);
@@ -1121,18 +1251,23 @@ static void testInterp() {
         EntityState other = entAt(999.0f);
         other.task = 21; other.sType = 0; other.sContainer = 31;
         other.sContainerSerial = 2; other.sIndex = 88; other.sSerial = 4;
-        CHECK("initial full pose accepted", it.push(first, 1000));
-        CHECK("duplicate capture cannot replace pose provenance", !it.push(other, 1000));
-        CHECK("small reorder cannot replace pose provenance", !it.push(other, 751));
+        CHECK("initial full pose accepted", it.push(first, testCapture(1, 1000), 1000));
+        CHECK("duplicate capture cannot replace pose provenance",
+              !it.push(other, testCapture(2, 1000), 1000));
+        CHECK("small reorder cannot replace pose provenance",
+              !it.push(other, testCapture(3, 751), 751));
         EntityState out;
-        bool have = it.latest(&out, 0, 0, 0);
+        bool have = it.latest(cfg, &out, 0, 0, 0);
         CHECK("rejected captures preserve full authoritative subject",
               have && out.x == first.x && out.task == first.task &&
               out.sType == first.sType && out.sContainer == first.sContainer &&
               out.sContainerSerial == first.sContainerSerial &&
               out.sIndex == first.sIndex && out.sSerial == first.sSerial);
-        CHECK("clock restart boundary accepts new authoritative pose", it.push(other, 750));
-        have = it.latest(&out, 0, 0, 0);
+        CHECK("mapped-time rejection cannot advance accepted source sequence",
+              it.source().sequence == 1);
+        CHECK("clock restart boundary accepts new authoritative pose",
+              it.push(other, testCapture(4, 750), 750));
+        have = it.latest(cfg, &out, 0, 0, 0);
         CHECK("clock restart replaces full state without old subject",
               have && out.x == other.x && out.task == other.task &&
               out.sType == other.sType && out.sContainer == other.sContainer &&
@@ -1146,7 +1281,8 @@ static void testInterp() {
         for (int cycle = 0; cycle < 4; ++cycle)
             for (int tick = 0; tick < 5; ++tick) {
                 unsigned long stamp = 1000 + cycle * 500 + tick * 10;
-                it.push(entAt((float)(stamp - 1000) * 0.01f), stamp);
+                it.push(entAt((float)(stamp - 1000) * 0.01f),
+                        testCapture(cycle * 5 + tick + 1, stamp), stamp);
             }
         EntityState out;
         bool have = it.sample(2960, cfg, &out);
@@ -1154,17 +1290,198 @@ static void testInterp() {
               have && it.lastMode() == EntityInterp::SM_LERP &&
               it.lastDelayMs() >= 420 && out.x >= 10.0f && out.x <= 15.4f);
         for (int tick = 1; tick <= 20; ++tick)
-            it.push(entAt(15.4f + tick * 0.1f), 2540 + tick * 10);
+            it.push(entAt(15.4f + tick * 0.1f),
+                    testCapture(20 + tick, 2540 + tick * 10), 2540 + tick * 10);
         have = it.sample(2780, cfg, &out);
         CHECK("near promotion evicts sparse cadence without retaining a long delay",
               have && it.lastDelayMs() <= cfg.maxDelayMs &&
               out.x >= 15.4f && out.x <= 17.8f);
         it.clear();
-        it.push(entAt(3.0f), 4000);
-        it.push(entAt(4.0f), 4050);
+        it.push(entAt(3.0f), testCapture(41, 4000), 4000);
+        it.push(entAt(4.0f), testCapture(42, 4050), 4050);
         have = it.sample(4100, cfg, &out);
         CHECK("clear removes sparse capture history",
               have && it.lastDelayMs() <= cfg.maxDelayMs && out.x >= 3.0f && out.x <= 5.0f);
+    }
+
+    // A successful newer native placement invalidates the retained SINGLE rest
+    // pose; neither its old source sequence nor a clock rebase may resurrect it.
+    {
+        EntityInterp it;
+        EntityState old = entAt(3.0f);
+        old.task = 42; old.bodyState = BODY_DOWN;
+        old.sType = 0; old.sContainer = 12; old.sContainerSerial = 5;
+        old.sIndex = 77; old.sSerial = 9;
+        CHECK("source-ordered old full pose accepted",
+              it.push(old, testCapture(10, 1000), 1000, 1010));
+        EntityState out;
+        CHECK("old rest pose remains SINGLE before native correction",
+              it.sample(2700, cfg, &out) && out.x == 3.0f &&
+              it.lastMode() == EntityInterp::SM_SINGLE);
+        const SourceCapture placement = testCapture(11, 2700);
+        CHECK("newer committed native position invalidates old SINGLE",
+              it.commitPosition(placement) && it.empty() && it.samples() == 0 &&
+              !it.sample(2700, cfg, &out) && !it.latest(cfg, &out, 0, 0, 0));
+        CHECK("position floor invents no arrival or motion history",
+              it.source().sequence == 11 && it.lastArrivalMs() == 0 &&
+              it.lastSegMs() == 0 && it.maxSegMs() == 0 &&
+              !it.sourceMoving() && it.lastMode() == EntityInterp::SM_NONE);
+        CHECK("duplicate empty position floor is idempotent",
+              !it.commitPosition(placement) && it.empty());
+        CHECK("late source cannot reseed after mapped-clock rebase",
+              !it.push(old, testCapture(10, 1000), 500, 2800));
+        CHECK("inclusive floor cannot reseed at newer mapped time",
+              !it.push(old, placement, 2800, 2810) && it.empty() &&
+              !it.sample(2810, cfg, &out) && it.source().sequence == 11);
+
+        EntityState fresh = entAt(80.0f);
+        fresh.y = 10.0f; fresh.z = 20.0f; fresh.heading = 0.5f;
+        fresh.task = 21; fresh.bodyState = 0; fresh.cMoving = 1;
+        fresh.sType = 0; fresh.sContainer = 31; fresh.sContainerSerial = 2;
+        fresh.sIndex = 88; fresh.sSerial = 4;
+        CHECK("newer real full capture restarts after native position floor",
+              it.push(fresh, testCapture(12, 2800), 2800, 2810));
+        float vx = 1.0f, vy = 1.0f, vz = 1.0f;
+        bool have = it.sample(2820, cfg, &out);
+        CHECK("restart is SINGLE with only real payload and subject",
+              have && it.lastMode() == EntityInterp::SM_SINGLE &&
+              it.samples() == 1 && out.x == 80.0f && out.y == 10.0f &&
+              out.z == 20.0f && out.heading == 0.5f && out.task == 21 &&
+              out.bodyState == 0 && out.cMoving == 1 &&
+              out.hIndex == 1 && out.hSerial == 2 &&
+              out.sType == 0 && out.sContainer == 31 &&
+              out.sContainerSerial == 2 && out.sIndex == 88 && out.sSerial == 4);
+        CHECK("restart cannot derive velocity from superseded position",
+              it.latest(cfg, &out, &vx, &vy, &vz) &&
+              vx == 0.0f && vy == 0.0f && vz == 0.0f);
+        fresh.x += 1.0f; fresh.y += 2.0f; fresh.z += 2.0f;
+        CHECK("next real segment accepted after native floor",
+              it.push(fresh, testCapture(13, 2850), 2850, 2860));
+        CHECK("next real segment restores three-dimensional velocity",
+              it.latest(cfg, &out, &vx, &vy, &vz) &&
+              vx == 20.0f && vy == 40.0f && vz == 40.0f &&
+              it.lastSegMs() == 50 && it.sourceMoving());
+        InterpConfig fixedDelay = cfg;
+        fixedDelay.minDelayMs = fixedDelay.maxDelayMs = fixedDelay.maxCadenceDelayMs = 50;
+        have = it.sample(2875, fixedDelay, &out);
+        CHECK("next real segment restores interpolation without old subject",
+              have && it.lastMode() == EntityInterp::SM_LERP &&
+              out.x == 80.5f && out.y == 11.0f && out.z == 21.0f &&
+              out.task == 21 && out.sIndex == 88 && out.sSerial == 4);
+    }
+
+    // Native corrections are no more authoritative than a newer real entity.
+    // A different owner/world/incarnation is not an ordered successor.
+    {
+        EntityInterp it;
+        it.push(entAt(3.0f), testCapture(19, 1000), 1000);
+        it.push(entAt(4.0f), testCapture(20, 1050), 1050);
+        const SourceCapture rejected[] = {
+            testCapture(19, 1100),
+            SourceCapture(2, 1, 1, 100, 1, 1100),
+            SourceCapture(1, 2, 1, 100, 1, 1100),
+            SourceCapture(1, 1, 2, 100, 1, 1100),
+            SourceCapture(),
+            SourceCapture(1, 1, 1, 0, 1, 1100),
+            SourceCapture(1, 0, 1, 100, 1, 1100),
+            SourceCapture(1, 1, 0, 100, 1, 1100)
+        };
+        bool preserved = true;
+        for (unsigned int i = 0; i < sizeof(rejected) / sizeof(rejected[0]); ++i) {
+            if (it.commitPosition(rejected[i])) preserved = false;
+            if (it.push(entAt(999.0f), rejected[i], 500)) preserved = false;
+            EntityState out;
+            float vx = 0.0f;
+            if (!it.latest(cfg, &out, &vx, 0, 0) || out.x != 4.0f ||
+                vx != 20.0f || it.samples() != 2 || it.source().sequence != 20 ||
+                it.lastArrivalMs() != 1050 || !it.sample(1100, cfg, &out))
+                preserved = false;
+        }
+        CHECK("older unrelated invalid position floors preserve newer real history", preserved);
+        CHECK("equal floor invalidates its retained real pose once",
+              it.commitPosition(testCapture(20, 1050)) && it.empty() &&
+              !it.commitPosition(testCapture(20, 1050)));
+        EntityInterp empty;
+        CHECK("invalid initial floor cannot establish a source",
+              !empty.commitPosition(SourceCapture()) &&
+              !empty.push(entAt(999.0f), SourceCapture(), 1000) &&
+              !empty.source().valid());
+        CHECK("valid initial native floor needs no synthetic entity",
+              empty.commitPosition(testCapture(30, 1200)) && empty.empty() &&
+              !empty.push(entAt(7.0f), testCapture(30, 1200), 1200) &&
+              empty.push(entAt(8.0f), testCapture(31, 1250), 1250));
+    }
+
+    // Source sequence, not the millisecond stamp or diagnostic epoch, orders
+    // position corrections. Epoch zero is valid within the same incarnation.
+    {
+        EntityInterp it;
+        it.push(entAt(3.0f), testCapture(100, 1000), 1000);
+        CHECK("same-millisecond newer source sequence supersedes real pose",
+              it.commitPosition(testCapture(101, 1000)) && it.empty() &&
+              !it.push(entAt(3.0f), testCapture(100, 1000), 500) &&
+              !it.push(entAt(3.0f), testCapture(101, 1000), 1000));
+        CHECK("same-millisecond real successor restarts empty history",
+              it.push(entAt(4.0f), testCapture(102, 1000), 1000));
+        CHECK("epoch bump cannot reset same-incarnation chronology",
+              !it.commitPosition(SourceCapture(1, 1, 1, 1, 2, 1050)) &&
+              !it.push(entAt(999.0f), SourceCapture(1, 1, 1, 1, 2, 1050), 500));
+        CHECK("epoch bump accepts newer sequence within same incarnation",
+              it.commitPosition(SourceCapture(1, 1, 1, 103, 2, 1050)) && it.empty());
+        CHECK("epoch zero does not permit older sequence",
+              !it.push(entAt(999.0f), SourceCapture(1, 1, 1, 102, 0, 1100), 1100));
+        CHECK("epoch zero accepts newer correction within same incarnation",
+              it.commitPosition(SourceCapture(1, 1, 1, 104, 0, 1100)));
+        EntityState out;
+        CHECK("epoch zero accepts newer real payload after correction",
+              it.push(entAt(5.0f), SourceCapture(1, 1, 1, 105, 0, 1150), 1150) &&
+              it.sample(1180, cfg, &out) && out.x == 5.0f &&
+              it.lastMode() == EntityInterp::SM_SINGLE && it.source().epoch == 0);
+    }
+
+    // Captures are shared across a producer's batch, but floors are per actor.
+    {
+        EntityInterp first, second;
+        const SourceCapture shared = testCapture(200, 1000);
+        EntityState other = entAt(20.0f); other.hIndex = 2;
+        CHECK("independent actors accept the same shared source capture",
+              first.push(entAt(3.0f), shared, 1000) && second.push(other, shared, 1000));
+        const SourceCapture next = testCapture(201, 1050);
+        CHECK("one actor correction does not consume another actor capture",
+              first.commitPosition(next) && second.push(other, next, 1050));
+        EntityState out;
+        CHECK("independent actor retains real full history after shared correction",
+              first.empty() && !first.sample(1100, cfg, &out) &&
+              second.samples() == 2 && second.sample(1100, cfg, &out) &&
+              out.x == 20.0f && out.hIndex == 2);
+    }
+
+    // clear is only a pose discontinuity; authenticated source-domain retirement
+    // is the explicit operation that admits a legitimate new lower sequence.
+    {
+        EntityInterp it;
+        it.push(entAt(3.0f), testCapture(300, 1000), 1000);
+        it.clear();
+        CHECK("clear retains source chronology even across mapped-clock rebase",
+              it.empty() && it.source().sequence == 300 &&
+              !it.push(entAt(999.0f), testCapture(299, 900), 500) &&
+              !it.push(entAt(999.0f), testCapture(300, 1000), 1000));
+        const SourceCapture replacement(2, 2, 2, 1, 0, 100);
+        CHECK("clear alone cannot admit a new source domain",
+              !it.push(entAt(999.0f), replacement, 100) &&
+              !it.commitPosition(replacement) && it.source().sequence == 300);
+        CHECK("clear accepts a genuinely newer real capture in retained domain",
+              it.push(entAt(4.0f), testCapture(301, 1050), 1050));
+        it.retireSource();
+        EntityState out;
+        CHECK("source retirement removes both real history and chronology",
+              it.empty() && !it.source().valid() && !it.sample(1100, cfg, &out));
+        CHECK("explicit retirement permits new-domain lower source sequence",
+              it.push(entAt(7.0f), replacement, 100) &&
+              it.sample(130, cfg, &out) && out.x == 7.0f &&
+              it.lastMode() == EntityInterp::SM_SINGLE &&
+              it.source().ownerId == 2 && it.source().world == 2 &&
+              it.source().incarnation == 2 && it.source().sequence == 1);
     }
 }
 
@@ -1584,7 +1901,7 @@ static void testInboundLifecycle() {
     CHECK("sawRemote false before any entity", !in.sawRemoteEntity());
 
     EntityState e; std::memset(&e, 0, sizeof(e));
-    in.pushEntity(1, 1000, e);
+    in.pushEntity(1, 1000, e, testCapture(1, 1000));
     CHECK("sawRemote true after owned-entity batch", in.sawRemoteEntity());
 
     // (a) THE FIX: a cross-owner transfer intent must not survive a reload.
@@ -1615,6 +1932,81 @@ static void testInboundLifecycle() {
         CHECK("coordinated-load GO survives flush (session-preserving)", lgOut.size() == 1);
     }
     CHECK_EQ("generation advanced again", in.sessionGeneration(), 2);
+
+    // A local deque already swapped out of Inbound outlives queue retirement.
+    // Only the post-drain ingress snapshot may admit its source domain.
+    {
+        Inbound ingress;
+        const SourceCapture oldSource(1, 7, 10, 100, 1, 1000);
+        ingress.pushEntity(1, 1000, entAt(3.0f), oldSource);
+        std::deque<InboundEntity> oldDrained;
+        ingress.drainEntities(oldDrained);
+        const u32 hands[] = { 0, 0, 0, 1, 2 };
+        const float pos[] = { 80.0f, 10.0f, 20.0f };
+        ingress.pushNpcCensus(1, hands, pos, 1, oldSource);
+        SpawnInfoPacket spawn; std::memset(&spawn, 0, sizeof(spawn));
+        const SourceCapture otherOwner(2, 7, 20, 50, 1, 1000);
+        ingress.pushSpawnInfo(2, spawn, otherOwner);
+
+        ingress.flushOwnerWorld(1);
+        SourceCapture current[MAX_PLAYERS];
+        ingress.actorSourceSnapshot(current);
+        std::deque<InboundNpcCensus> retiredCensus;
+        ingress.drainNpcCensus(retiredCensus);
+        CHECK("owner retirement invalidates even already-drained entity domain",
+              oldDrained.size() == 1 && retiredCensus.empty() &&
+              !current[1].valid() && !current[1].sameSource(oldDrained.front().source));
+        CHECK("owner retirement preserves another owner's admission domain",
+              current[2].sameSource(otherOwner));
+
+        const SourceCapture replacement(1, 7, 11, 1, 0, 2000);
+        ingress.pushNpcCensus(1, hands, pos, 1, replacement);
+        std::deque<InboundNpcCensus> newDrained;
+        ingress.drainNpcCensus(newDrained);
+        ingress.actorSourceSnapshot(current);
+        CHECK("new incarnation admits fresh census but not retained old local deque",
+              newDrained.size() == 1 && oldDrained.size() == 1 &&
+              current[1].sameSource(newDrained.front().source) &&
+              !current[1].sameSource(oldDrained.front().source) &&
+              current[1].sequence == 1 && current[1].epoch == 0);
+
+        ingress.pushEntity(1, 2050, entAt(81.0f), SourceCapture(1, 7, 11, 4, 2, 2050));
+        ingress.pushSpawnInfo(1, spawn, SourceCapture(1, 7, 11, 2, 0, 2000));
+        ingress.pushNpcCensus(1, hands, pos, 1, SourceCapture(1, 7, 11, 3, 7, 2025));
+        ingress.actorSourceSnapshot(current);
+        CHECK("same-incarnation older spawn and epoch-advanced census cannot rewind admission",
+              current[1].sameSource(replacement) &&
+              current[1].sequence == 4 && current[1].epoch == 2 &&
+              !current[1].sameSource(oldSource));
+        ingress.pushNpcCensus(1, hands, pos, 1, SourceCapture(1, 7, 11, 5, 0, 2100));
+        ingress.pushSpawnInfo(1, spawn, SourceCapture(1, 7, 11, 4, 8, 2050));
+        ingress.actorSourceSnapshot(current);
+        CHECK("newer epoch-zero census advances source without older epoch bump resetting it",
+              current[1].sameSource(replacement) &&
+              current[1].sequence == 5 && current[1].epoch == 0);
+        ingress.pushSpawnInfo(1, spawn, SourceCapture(1, 7, 11, 6, 9, 2150));
+        ingress.actorSourceSnapshot(current);
+        CHECK("newer spawn source advances same-incarnation admission across epoch bump",
+              current[1].sameSource(replacement) &&
+              current[1].sequence == 6 && current[1].epoch == 9);
+
+        ingress.flushWorldState();
+        ingress.actorSourceSnapshot(current);
+        bool allRetired = true;
+        for (unsigned int owner = 0; owner < MAX_PLAYERS; ++owner)
+            if (current[owner].valid()) allRetired = false;
+        std::deque<InboundEntity> entitiesAfter;
+        std::deque<InboundNpcCensus> censusAfter;
+        std::deque<InboundSpawnInfo> spawnAfter;
+        ingress.drainEntities(entitiesAfter);
+        ingress.drainNpcCensus(censusAfter);
+        ingress.drainSpawnInfos(spawnAfter);
+        CHECK("full world flush invalidates every source and queued actor publication",
+              allRetired && entitiesAfter.empty() && censusAfter.empty() && spawnAfter.empty() &&
+              oldDrained.size() == 1 && newDrained.size() == 1 &&
+              !current[1].sameSource(oldDrained.front().source) &&
+              !current[1].sameSource(newDrained.front().source));
+    }
 }
 
 // ---- 11b. flushWorldState() full-coverage contract (Inbound.h) ------------------
@@ -1673,13 +2065,13 @@ static void testFlushWorldStateContract() {
     LoadNackPacket  lnk; std::memset(&lnk, 0, sizeof(lnk));
 
     // --- Push one sentinel into every WORLD-STATE queue (34).
-    in.pushEntity(1, 0, e);
+    in.pushEntity(1, 0, e, testCapture(1, 0));
     in.pushEvent(1, ev);
     in.pushInv(1, 0, cKey, 0, 0);
     in.pushWorldItems(1, 0, 0);
     in.pushWorldRemove(1, 0, 0);
     in.pushWorldClaim(1, 2, 0, 0);
-    in.pushNpcCensus(1, 0, 0, 0);
+    in.pushNpcCensus(1, 0, 0, 0, testCapture(2, 0));
     in.pushWorldDrop(1, wdp);
     in.pushWorldPickup(1, wpp);
     in.pushInvXfer(1, xf, 0, 0);
@@ -1703,7 +2095,7 @@ static void testFlushWorldStateContract() {
     in.pushBuildRemove(1, br);
     in.pushStealth(1, sl);
     in.pushSpawnReq(1, sq);
-    in.pushSpawnInfo(1, si);
+    in.pushSpawnInfo(1, si, testCapture(3, 0));
     in.pushCamHint(1, ch);
     in.pushCellClaim(1, cc);
     in.pushInvXferAck(1, xa, 0, 0);

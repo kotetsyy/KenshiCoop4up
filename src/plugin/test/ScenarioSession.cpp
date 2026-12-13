@@ -404,7 +404,7 @@ public:
             unsigned int files = 0;
             unsigned __int64 bytes = 0;
             unsigned long waited = 0;
-            int rc = savexfer::tickWatch(&files, &bytes, &waited);
+            int rc = savexfer::tickWatch(&files, &bytes, &waited,savexfer::WATCH_FILES_CHANGED);
             if (rc == 1 || rc == 2) {
                 done_     = true;
                 doneKind_ = rc;
@@ -559,6 +559,7 @@ public:
         // detour edge -> quiescence -> paced transfer -> join commit).
         if (censused_ && !saveIssued_ && ctx.elapsedMs >= SAVE_AT_MS) {
             saveIssued_ = true;
+            previousSend_ = savexfer::lastSentXferId();
             saveOk_ = engine::saveGameAs(SAVE_NAME);
             char b[128];
             _snprintf(b, sizeof(b) - 1, "SCENARIO LOADSAVEISSUE name='%s' ok=%d t=%lu",
@@ -570,7 +571,7 @@ public:
         // join holds an identical copy) - or after the fallback window if
         // the transfer never completes (the load measurement still counts).
         if (saveIssued_ && !loadIssued_ &&
-            (savexfer::lastSentXferId() != 0 || ctx.elapsedMs >= LOAD_FALLBACK_MS)) {
+            (savexfer::lastSentSave().sentSince(previousSend_, SAVE_NAME) || ctx.elapsedMs >= LOAD_FALLBACK_MS)) {
             loadIssued_ = true;
             loadIssueMs_ = ctx.elapsedMs;
             wasLive_ = engine::gameplayLive(ctx.gw);
@@ -582,7 +583,7 @@ public:
             _snprintf(b, sizeof(b) - 1,
                       "SCENARIO LOADISSUE name='%s' ok=%d xferDone=%d signal=%d delay=%d t=%lu",
                       SAVE_NAME, loadOk_ ? 1 : 0,
-                      savexfer::lastSentXferId() != 0 ? 1 : 0, sig, delay,
+                      savexfer::lastSentSave().sentSince(previousSend_, SAVE_NAME) ? 1 : 0, sig, delay,
                       ctx.elapsedMs);
             b[sizeof(b) - 1] = '\0'; coop::logLine(b);
         }
@@ -700,6 +701,7 @@ private:
     static const unsigned long DURATION_MS      = 100000;
 
     bool          censused_, censusOk_, saveIssued_, saveOk_;
+    u32 previousSend_;
     bool          loadIssued_, loadOk_, wasLive_, execTried_;
     bool          swapSeen_, swapDone_, resolved_, resolveOk_;
     unsigned long loadIssueMs_, resolveAtMs_, lastSigLogMs_;
@@ -768,6 +770,7 @@ public:
             }
             if (placed_ && !saveIssued_ && ctx.elapsedMs >= SAVE_AT_MS) {
                 saveIssued_ = true;
+                previousSend_ = savexfer::lastSentXferId();
                 saveOk_ = engine::saveGameAs(SAVE_NAME);
                 char b[128];
                 _snprintf(b, sizeof(b) - 1,
@@ -778,9 +781,10 @@ public:
             // The join's commit acknowledgement = it holds a byte-identical
             // copy, so the coordinated load's fingerprint check will MATCH
             // (the transfer-fallback leg is load-tested by divergence runs).
-            if (saveIssued_ && !ackSeen_ && savexfer::lastAckXferId() != 0) {
+            const int ack = saveOk_ ? savexfer::lastSentSave().resultSince(previousSend_, SAVE_NAME) : -1;
+            if (!ackSeen_ && ack != -1) {
                 ackSeen_ = true;
-                ackOk_ = (savexfer::lastAckOk() == 1);
+                ackOk_ = (ack == 1);
                 char b[112];
                 _snprintf(b, sizeof(b) - 1, "SCENARIO LSACK ok=%d t=%lu",
                           ackOk_ ? 1 : 0, ctx.elapsedMs);
@@ -905,6 +909,7 @@ private:
     static const unsigned long DURATION_MS      = 110000;
 
     bool          placed_, placeOk_, saveIssued_, saveOk_;
+    u32 previousSend_;
     bool          ackSeen_, ackOk_, loadIssued_, loadOk_;
     bool          sigWas2_, swapSeen_, swapDone_, censused_, siteSeen_;
     unsigned long dropStartMs_, sigClearedMs_, censusAtMs_, lastStatusMs_;
@@ -938,6 +943,7 @@ public:
     }
 
     virtual void onStart(const ScenarioContext& ctx) {
+        previousCommit_ = savexfer::commitSeq();
         char b[96];
         _snprintf(b, sizeof(b) - 1, "SCENARIO SAVESYNC start host=%d stage1=%d",
                   ctx.isHost ? 1 : 0, stage1_ ? 1 : 0);
@@ -986,6 +992,7 @@ public:
         unsigned long saveAt = stage1_ ? STAGE1_SAVE_AT_MS : SAVE_AT_MS;
         if (ctx.isHost && !issued_ && ctx.elapsedMs >= saveAt) {
             issued_ = true;
+            previousSend_ = savexfer::lastSentXferId();
             issueOk_ = engine::saveGameAs(SAVE_NAME);
             char b[128];
             _snprintf(b, sizeof(b) - 1, "SCENARIO SAVEISSUE name='%s' ok=%d t=%lu",
@@ -994,14 +1001,15 @@ public:
         }
 
         // Terminal-state edges, logged once each (the oracle's gate lines).
-        if (ctx.isHost && !sentLogged_ && savexfer::lastSentXferId() != 0) {
+        if (ctx.isHost && issueOk_ && !sentLogged_ && savexfer::lastSentSave().sentSince(previousSend_, SAVE_NAME)) {
             sentLogged_ = true;
             char b[96];
             _snprintf(b, sizeof(b) - 1, "SCENARIO SAVESENT id=%u t=%lu",
                       savexfer::lastSentXferId(), ctx.elapsedMs);
             b[sizeof(b) - 1] = '\0'; coop::logLine(b);
         }
-        if (!ctx.isHost && !commitLogged_ && savexfer::lastCommitResult() != -1) {
+        if (!ctx.isHost && !commitLogged_ && savexfer::commitSeq() != previousCommit_ &&
+            savexfer::lastCommitName() == SAVE_NAME) {
             commitLogged_ = true;
             char b[96];
             _snprintf(b, sizeof(b) - 1, "SCENARIO SAVECOMMIT ok=%d t=%lu",
@@ -1020,10 +1028,10 @@ public:
 
         if (ctx.elapsedMs >= DURATION_MS) {
             if (ctx.isHost) {
-                passed_ = issueOk_ && savexfer::lastSentXferId() != 0;
+                passed_ = issueOk_ && savexfer::lastSentSave().resultSince(previousSend_, SAVE_NAME) == 1;
                 if (stage1_) passed_ = passed_ && placeOk_ && rampStep_ >= 2;
             } else {
-                passed_ = (savexfer::lastCommitResult() == 1);
+                passed_ = commitLogged_ && savexfer::lastCommitName() == SAVE_NAME && savexfer::lastCommitResult() == 1;
             }
             return true;
         }
@@ -1042,6 +1050,7 @@ private:
     unsigned int  rampStep_;
     unsigned long nextRampMs_;
     bool          issued_, issueOk_;
+    u32 previousSend_, previousCommit_;
     bool          sentLogged_, commitLogged_;
     unsigned long lastStatusMs_;
     unsigned int  ownHand_[5];
@@ -1219,15 +1228,17 @@ public:
             }
             if (latched_ && !saveIssued_ && live) {
                 saveIssued_ = true;
+                previousSend_ = savexfer::lastSentXferId();
                 saveOk_ = engine::saveGameAs(SAVE_NAME);
                 char b[128];
                 _snprintf(b, sizeof(b) - 1, "SCENARIO MPSAVE name='%s' ok=%d t=%lu",
                           SAVE_NAME, saveOk_ ? 1 : 0, ctx.elapsedMs);
                 b[sizeof(b) - 1] = '\0'; coop::logLine(b);
             }
-            if (saveIssued_ && !ackSeen_ && savexfer::lastAckXferId() != 0) {
+            const int ack = saveOk_ ? savexfer::lastSentSave().resultSince(previousSend_, SAVE_NAME) : -1;
+            if (!ackSeen_ && ack != -1) {
                 ackSeen_ = true;
-                ackOk_ = (savexfer::lastAckOk() == 1);
+                ackOk_ = (ack == 1);
                 char b[112];
                 _snprintf(b, sizeof(b) - 1, "SCENARIO MPACK ok=%d t=%lu",
                           ackOk_ ? 1 : 0, ctx.elapsedMs);
@@ -1330,6 +1341,7 @@ private:
     int           startPool_, expect_;
     bool          latched_, poolMoved_;
     bool          saveIssued_, saveOk_, ackSeen_, ackOk_;
+    u32 previousSend_;
     bool          loadIssued_, loadOk_, sigWas2_, swapDone_, checked_, postOk_;
     int           postPool_;
     unsigned long dropStartMs_, sigClearedMs_, checkAtMs_, lastStatusMs_;

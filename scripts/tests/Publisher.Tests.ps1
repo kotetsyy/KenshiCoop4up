@@ -1,6 +1,8 @@
 # Exercise the real publisher and receipt resolvers in a disposable source tree.
 $ErrorActionPreference='Stop'
 $source=Split-Path $PSScriptRoot -Parent
+# Initialize this engine's builtins before the first fixture Get-FileHash.
+. (Join-Path $source 'NativeBuild.ps1') -Configuration Release
 $root=Join-Path ([IO.Path]::GetTempPath()) ('build\x64\coop-publish-'+[guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path (Join-Path $root 'scripts') -Force|Out-Null
 function Put-Fixture([string]$path,[string]$text){New-Item -ItemType Directory -Path (Split-Path $path -Parent) -Force|Out-Null;[IO.File]::WriteAllText($path,$text)}

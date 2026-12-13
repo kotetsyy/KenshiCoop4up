@@ -145,6 +145,10 @@
     <ClCompile Include="game\EngineProbe.cpp">
       <ExcludedFromBuild Condition="'$(Configuration)'=='Release'">true</ExcludedFromBuild>
     </ClCompile>
+    <ClCompile Include="game\NativeWorldItemCensus.cpp" />
+    <ClCompile Include="game\NativeEnvironmentRootState.cpp">
+      <ExcludedFromBuild Condition="'$(Configuration)'=='Release'">true</ExcludedFromBuild>
+    </ClCompile>
     <ClCompile Include="game\ZoneQuery.cpp" />
     <ClCompile Include="sync\Interp.cpp" />
     <ClCompile Include="sync\ProceduralWorldSync.cpp" />
@@ -203,6 +207,9 @@
     <ClCompile Include="test\ScenarioEnvironmentItems.cpp">
       <ExcludedFromBuild Condition="'$(Configuration)'=='Release'">true</ExcludedFromBuild>
     </ClCompile>
+    <ClCompile Include="test\ScenarioEnvironmentVisit.cpp">
+      <ExcludedFromBuild Condition="'$(Configuration)'=='Release'">true</ExcludedFromBuild>
+    </ClCompile>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="CoopLog.h" />
@@ -214,6 +221,8 @@
     <ClInclude Include="net\UpdatePackage.h" />
     <ClInclude Include="game\Engine.h" />
     <ClInclude Include="game\EngineProcedural.h" />
+    <ClInclude Include="game\NativeWorldItemCensus.h" />
+    <ClInclude Include="game\NativeEnvironmentRootState.h" />
     <ClInclude Include="core\ProceduralWorldState.h" />
     <ClInclude Include="sync\ProceduralWorldSync.h" />
     <ClInclude Include="sync\Interp.h" />

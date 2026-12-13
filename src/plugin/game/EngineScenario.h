@@ -15,6 +15,8 @@
 #ifndef KENSHICOOP_ENGINE_SCENARIO_H
 #define KENSHICOOP_ENGINE_SCENARIO_H
 
+#include "EngineNativeEnvironmentGroups.h"
+
 class GameWorld;
 class Character;
 class RootObject;
@@ -173,6 +175,14 @@ bool equipPhysicalItemByHand(GameWorld*, const unsigned int ownerHand[5],
                              const unsigned int itemHand[5]);
 bool physicalWeaponIsDrawn(GameWorld*, const unsigned int ownerHand[5],
                             const unsigned int itemHand[5]);
+#ifdef KENSHICOOP_HARNESS
+// Native world-item pickup probes. Complete inventory-tree units, not shop stock.
+// Submission is only an original user-order invocation, never proof of success.
+bool readEnvironmentPickupUnits(GameWorld*, const unsigned int ownerHand[5],
+                                const InvItemEntry& identity, u32* outUnits);
+bool requestEnvironmentItemPickup(GameWorld*, const unsigned int ownerHand[5],
+                                  const unsigned int itemHand[5]);
+#endif
 
 // split_far fixture bake: relocate every player-squad member that is NOT in the
 // LEADER's squad tab to (x,y,z) and halt it there, so the baked save opens with

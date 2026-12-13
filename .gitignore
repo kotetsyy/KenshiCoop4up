@@ -88,3 +88,7 @@ nul
 
 # Local-only maintainer notes (release process, etc.) - not for the public repo
 *.local.md
+
+# Local debug kits and generated knowledge graph artifacts
+dist/debug-kit/
+graphify-out/

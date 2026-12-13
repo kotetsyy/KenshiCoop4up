@@ -422,7 +422,8 @@ function New-CoopRunState {
     Assert-CoopOwnedPath -Path $root
     New-Item -ItemType Directory -Path $root | Out-Null
     $state = @{ Root=$root; Processes=@{}; Backups=@(); Screen=$screen; Environment=@{}; GameDirs=$GameDirs;
-        Peers=$livePeers; WindowSlots=@{}; CleanupOwned=$false; ExpectedWindows=[Math]::Max(1,$GameDirs.Count+$livePeers.Count) }
+        Peers=$livePeers; WindowSlots=@{}; CleanupOwned=$false; ExpectedWindows=[Math]::Max(1,$GameDirs.Count+$livePeers.Count);
+        Watchers=@(); WatcherEvidenceDir=($root+'-watchers') }
     Get-ChildItem Env: | Where-Object { $_.Name -like 'KENSHICOOP_*' } | ForEach-Object { $state.Environment[$_.Name]=$_.Value }
     $paths = @()
     foreach ($dir in $GameDirs | Select-Object -Unique) {
@@ -449,19 +450,54 @@ function New-CoopRunState {
     return $state
 }
 
+function Initialize-CoopLaunchPreparedRuntimeProof {
+    # Validate full Core/Native receipts before the first timed game. Each launch
+    # still hashes all six source and installed files against these copied pins.
+    param($State, [string]$ScriptDir, [string]$NativeOutput)
+    $ErrorActionPreference='Stop'
+    if (-not $State -or -not $State.Root -or -not $State.GameDirs.Count -or
+        $State.Processes.Count -or $State.LaunchPreparedRuntimeProof -or -not $NativeOutput) {
+        throw 'Runtime proof preparation requires a fresh owned run and exact native output.'
+    }
+    $ScriptDir=$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ScriptDir).TrimEnd('\','/')
+    $NativeOutput=$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($NativeOutput).TrimEnd('\','/')
+    . (Join-Path $ScriptDir 'RuntimeDistribution.ps1') -Configuration Harness -NativeBin $NativeOutput
+    $validated=Get-CoopRuntimeFiles -Configuration Harness -NativeBin $NativeOutput
+    $hashes=Get-CoopRuntimeHashes $validated
+    $files=@{}; $pins=@{}
+    foreach ($name in $validated.Keys) {
+        $files[$name]=[string]$validated[$name]
+        $pins[$name]=[string]$hashes[$name]
+    }
+    Add-Member -InputObject $files -MemberType NoteProperty -Name CoopValidatedHashes -Value $pins
+    $State.LaunchPreparedRuntimeProof=@{
+        Owner=$State; Root=$State.Root; ScriptDir=$ScriptDir; NativeOutput=$NativeOutput;
+        Configuration='Harness'; GameDirs=@($State.GameDirs); Files=$files
+    }
+}
+
 function Start-CoopOwnedGame {
     param($State, [string]$ScriptDir, [string]$ExePath, [string]$WorkDir, [int]$TimeoutSec, [string]$NativeOutput = '')
     if (Test-Path -LiteralPath (Join-Path $WorkDir 'mods\KenshiCoop\.kenshicoop-deploy.pending')) { throw 'Pending runtime deployment requires recovery before launch.' }
     Assert-CoopRuntime (Join-Path $WorkDir 'mods\KenshiCoop')
-    if (Test-Path -LiteralPath (Join-Path $ScriptDir 'NativeBuild.ps1')) {
-        . (Join-Path $ScriptDir 'RuntimeDistribution.ps1') -Configuration Harness -NativeBin $NativeOutput
-        $expected = Get-CoopRuntimeFiles -Configuration Harness -NativeBin $NativeOutput
-        foreach ($name in $expected.Keys) {
-            if ((Get-FileHash -LiteralPath (Join-Path $WorkDir "mods\KenshiCoop\$name") -Algorithm SHA256).Hash -cne
-                (Get-FileHash -LiteralPath $expected[$name] -Algorithm SHA256).Hash) {
-                throw "Installed native runtime does not match the pinned Harness inputs: $name"
+    $expected=$null
+    $proof=$State.LaunchPreparedRuntimeProof
+    if ($proof -or (Test-Path -LiteralPath (Join-Path $ScriptDir 'NativeBuild.ps1'))) {
+        if ($proof) {
+            $sourceDir=$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ScriptDir).TrimEnd('\','/')
+            if (-not $NativeOutput) { throw 'Prepared runtime requires the exact native output.' }
+            $outputDir=$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($NativeOutput).TrimEnd('\','/')
+            $gameDir=$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($WorkDir).TrimEnd('\','/')
+            if (-not [object]::ReferenceEquals($proof.Owner,$State) -or $proof.Root -ine $State.Root -or
+                $proof.ScriptDir -ine $sourceDir -or $proof.NativeOutput -ine $outputDir -or
+                $proof.Configuration -cne 'Harness' -or $proof.GameDirs -inotcontains $gameDir -or
+                -not $proof.Files.PSObject.Properties['CoopValidatedHashes'] -or
+                (Compare-Object @($proof.GameDirs) @($State.GameDirs))) {
+                throw 'Prepared runtime does not match this owned run/source/installation/native output/configuration.'
             }
         }
+        . (Join-Path $ScriptDir 'RuntimeDistribution.ps1') -Configuration Harness -NativeBin $NativeOutput
+        $expected=if ($proof) { $proof.Files } else { Get-CoopRuntimeFiles -Configuration Harness -NativeBin $NativeOutput }
     }
     $ownedSlot=Get-CoopOwnedDirectorySlot -GameDirs $State.GameDirs -WorkDir $WorkDir -PeerCount $State.Peers.Count
     $windowSetter = Join-Path $ScriptDir 'set_video_mode.ps1'
@@ -491,6 +527,16 @@ function Start-CoopOwnedGame {
         $null = $game.Handle
         Place-CoopOwnedWindows -Process $game -Slot $State.WindowSlots[$game.Id].Slot -Columns $State.ExpectedWindows
     }
+    # Window preparation must finish before the final launch-time byte proof.
+    if (Test-Path -LiteralPath (Join-Path $WorkDir 'mods\KenshiCoop\.kenshicoop-deploy.pending')) { throw 'Pending runtime deployment requires recovery before launch.' }
+    if ($expected) {
+        $hashes=Get-CoopRuntimeHashes $expected
+        foreach ($name in $expected.Keys) {
+            if ((Get-FileHash -LiteralPath (Join-Path $WorkDir "mods\KenshiCoop\$name") -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant() -cne $hashes[$name]) {
+                throw "Installed native runtime does not match the pinned Harness inputs: $name"
+            }
+        }
+    }
     & (Join-Path $ScriptDir 'start_kenshi.ps1') -ExePath $ExePath -WorkDir $WorkDir -TimeoutSec $TimeoutSec -OnOwnedProcess $callback -BeforeLauncherClick $callback 6>&1
     foreach ($game in @($State.Processes.Values)) { & $callback $game }
     # Kenshi recenters at world load. Pin only owned PID incarnations.
@@ -498,6 +544,12 @@ function Start-CoopOwnedGame {
     if ($targets.Count) {
         $ids = ($targets | ForEach-Object { "$($_.Id)='$($_.StartTime.ToUniversalTime().Ticks)'" }) -join ';'
         $slots = ($targets | ForEach-Object { "$($_.Id)='$($State.WindowSlots[$_.Id].Slot)'" }) -join ';'
+        # Keep diagnostics outside the disposable restoration root, including for non-run_test callers.
+        $watcherDir=Join-Path $State.WatcherEvidenceDir ('watcher-'+[Guid]::NewGuid().ToString('N'))
+        Assert-CoopOwnedPath -Path $watcherDir
+        New-Item -ItemType Directory -Path $watcherDir -ErrorAction Stop | Out-Null
+        $failurePath=Join-Path $watcherDir 'failure.json'
+        $stderrPath=Join-Path $watcherDir 'stderr.txt'
         $readyName = 'Local\KenshiCoop.Pin.' + [Guid]::NewGuid().ToString('N')
         $ready = New-Object Threading.EventWaitHandle($false,[Threading.EventResetMode]::ManualReset,$readyName)
         $pin = @"
@@ -507,6 +559,7 @@ function Start-CoopOwnedGame {
 `$targets=@{$ids}
 `$slots=@{$slots}
 `$held=@{}
+`$watcherTicks=[Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime().Ticks
 function Stop-Owned {
     foreach(`$candidate in @(`$held.Values)) {
         if(-not `$candidate.HasExited) { `$candidate.Kill() }
@@ -532,15 +585,51 @@ try {
         [void]`$ready.Set()
         Start-Sleep -Milliseconds 500
     }
-} catch { Stop-Owned; exit 1 } finally { foreach(`$p in @(`$held.Values)) { `$p.Dispose() }; `$ready.Dispose() }
+} catch {
+    `$failure=`$_
+    try {
+        [Console]::Error.WriteLine(`$failure.Exception.ToString())
+        `$errorText=(`$failure | Format-List * -Force | Out-String)
+        [Console]::Error.WriteLine(`$errorText)
+        `$receipt=[ordered]@{
+            utc=[DateTime]::UtcNow.ToString('o')
+            watcherPid=`$PID; watcherStartUtcTicks=`$watcherTicks
+            heldTargets=@(foreach(`$id in `$held.Keys) { @{pid=[int]`$id;processStartUtcTicks=[long]`$targets[`$id]} })
+            stopDecision='Stop-Owned: kill each live held process'
+            exception=`$failure.Exception.ToString(); errorRecord=`$errorText
+            errorId=`$failure.FullyQualifiedErrorId; scriptStackTrace=`$failure.ScriptStackTrace
+        }
+        `$stream=[IO.File]::Open('$($failurePath.Replace("'","''"))',[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+        try {
+            `$bytes=[Text.Encoding]::UTF8.GetBytes((`$receipt | ConvertTo-Json -Depth 6))
+            `$stream.Write(`$bytes,0,`$bytes.Length)
+            `$stream.Flush(`$true)
+        } finally { `$stream.Dispose() }
+    } finally { Stop-Owned }
+    exit 1
+} finally { foreach(`$p in @(`$held.Values)) { `$p.Dispose() }; `$ready.Dispose() }
 "@
         try {
             $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($pin))
-            $watcher = Start-Process powershell -WindowStyle Hidden -PassThru -ArgumentList @('-NoProfile','-EncodedCommand',$encoded)
+            $watcher = Start-Process powershell -WindowStyle Hidden -PassThru -RedirectStandardError $stderrPath -ArgumentList @('-NoProfile','-EncodedCommand',$encoded)
             $State.Processes[$watcher.Id]=$watcher
+            $null=$watcher.Handle
+            $watcherInfo=[ordered]@{
+                pid=$watcher.Id; processStartUtcTicks=$watcher.StartTime.ToUniversalTime().Ticks
+                targets=@($targets | ForEach-Object { @{pid=$_.Id;processStartUtcTicks=$_.StartTime.ToUniversalTime().Ticks} })
+                identityPath=(Join-Path $watcherDir 'identity.json'); failurePath=$failurePath; stderrPath=$stderrPath
+                replacementPath=(Join-Path $watcherDir 'replacement.json')
+            }
+            $State.Watchers+=,$watcherInfo
+            $watcherInfo | ConvertTo-Json -Depth 6 | Out-File -LiteralPath $watcherInfo.identityPath -Encoding UTF8 -NoClobber
             if (-not $ready.WaitOne(15000)) { throw 'Replacement non-primary watcher did not become active.' }
             $State.Watcher=$watcher
-            if ($oldWatcher -and -not $oldWatcher.HasExited) { $oldWatcher.Kill(); $oldWatcher.WaitForExit() }
+            if ($oldWatcher -and -not $oldWatcher.HasExited) {
+                $oldInfo=@($State.Watchers | Where-Object { $_.pid -eq $oldWatcher.Id -and $_.processStartUtcTicks -eq $oldWatcher.StartTime.ToUniversalTime().Ticks })[0]
+                @{reason='intentional replacement';utc=[DateTime]::UtcNow.ToString('o');watcherPid=$oldInfo.pid;watcherStartUtcTicks=$oldInfo.processStartUtcTicks;replacementPid=$watcherInfo.pid;replacementStartUtcTicks=$watcherInfo.processStartUtcTicks} |
+                    ConvertTo-Json | Out-File -LiteralPath $oldInfo.replacementPath -Encoding UTF8 -NoClobber
+                $oldWatcher.Kill(); $oldWatcher.WaitForExit()
+            }
         } finally { $ready.Dispose() }
     }
 }

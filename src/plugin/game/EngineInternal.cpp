@@ -16,6 +16,7 @@
 #include "EngineEnvironmentItems.h"
 #include <kenshi/gui/InventoryGUI.h>
 #include <kenshi/ShopTraderInventory.h>
+#include <kenshi/SaveFileSystem.h>
 
 namespace coop {
 namespace engine {
@@ -87,6 +88,86 @@ SaveMgrStrFn g_saveMgrPathFn    = 0;
 // load pumps it manually from the end of the main-loop tick.
 typedef void (__fastcall* SaveMgrExecFn)(SaveManager* self);
 SaveMgrExecFn g_saveMgrExecFn = 0;
+typedef SaveFileSystem* (__fastcall* FileSystemGetFn)();
+typedef void (__fastcall* FileSystemSyncFn)(SaveFileSystem*);
+static FileSystemGetFn g_saveFileSystemGet=0;
+static FileSystemSyncFn g_saveFileSystemSyncOrig=0;
+static bool g_saveSyncHookAttempted=false,g_saveSyncHookReady=false;
+struct NativeSaveCompletion {
+    SaveManager* manager;
+    SaveFileSystem* fileSystem;
+    unsigned __int64 token;
+    unsigned int identityGeneration;
+    DWORD thread;
+    bool armed,accepted,complete,failed;
+    char name[coop::SAVE_NAME_LEN],folder[2048];
+};
+static NativeSaveCompletion g_nativeSaveCompletion={};
+static unsigned __int64 g_nativeSaveToken=0;
+static bool nativeSaveNameEquals(const std::string& value,const char* expected) {
+    const size_t length=strlen(expected);
+    return value.size()==length && !memcmp(value.data(),expected,length);
+}
+static bool canonicalNativeSavePath(const char* input,char* output,unsigned int capacity) {
+    if (!input || !input[0] || !output || capacity<4) return false;
+    DWORD length=GetFullPathNameA(input,capacity,output,0);
+    if (!length || length>=capacity) return false;
+    for (DWORD i=0;i<length;++i) if (output[i]=='/') output[i]='\\';
+    while (length>3 && output[length-1]=='\\') output[--length]=0;
+    return true;
+}
+static bool nativeSavePathMatches(const std::string& value,const char* expected) {
+    if (value.empty() || value.size()>=2048 || memchr(value.data(),0,value.size())) return false;
+    char path[2048];
+    return canonicalNativeSavePath(value.c_str(),path,sizeof(path)) && !_stricmp(path,expected);
+}
+static void __fastcall saveFileSystemSync_hook(SaveFileSystem* self) {
+    const unsigned __int64 token=g_nativeSaveCompletion.token;
+    bool observed=false,copyFailed=false;
+    __try {
+        NativeSaveCompletion& pending=g_nativeSaveCompletion;
+        if (pending.armed && pending.accepted && !pending.complete && !pending.failed &&
+            self==pending.fileSystem && self->state==SaveFileSystem::COMPLETE &&
+            pending.manager->signal==0) {
+            if (pending.thread!=GetCurrentThreadId() ||
+                pending.identityGeneration!=groundItemIdentityGeneration() ||
+                !nativeSaveNameEquals(pending.manager->name,pending.name) ||
+                !nativeSavePathMatches(self->currentSave,pending.folder)) pending.failed=true;
+            else { observed=true;copyFailed=!self->failedToCopyError.empty(); }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (g_nativeSaveCompletion.armed) g_nativeSaveCompletion.failed=true;
+    }
+    // Observe the existing engine call only. Native exceptions and side effects
+    // remain native; no extra sync, worker wait or queue drain is introduced.
+    g_saveFileSystemSyncOrig(self);
+    if (!observed || !g_nativeSaveCompletion.armed || token!=g_nativeSaveCompletion.token) return;
+    __try {
+        NativeSaveCompletion& pending=g_nativeSaveCompletion;
+        if (pending.failed || self!=pending.fileSystem || self->state!=SaveFileSystem::NORMAL ||
+            pending.manager->signal!=0 || pending.identityGeneration!=groundItemIdentityGeneration() ||
+            !nativeSaveNameEquals(pending.manager->name,pending.name)) pending.failed=true;
+        else { pending.failed=copyFailed;pending.complete=!copyFailed; }
+        char line[176];
+        _snprintf(line,sizeof(line)-1,
+            "[environment-save] NATIVE-COMPLETE token=%I64u success=%d copyFailed=%d observedSync=1",
+            token,(int)pending.complete,(int)copyFailed);
+        line[sizeof(line)-1]=0;coop::logLine(line);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { g_nativeSaveCompletion.failed=true; }
+}
+static bool installNativeSaveCompletionObserver() {
+    if (g_saveSyncHookAttempted) return g_saveSyncHookReady;
+    g_saveSyncHookAttempted=true;
+    const intptr_t address=KenshiLib::GetRealAddress(&SaveFileSystem::sync);
+    MEMORY_BASIC_INFORMATION page={};
+    if (!address || VirtualQuery((const void*)address,&page,sizeof(page))!=sizeof(page) ||
+        page.State!=MEM_COMMIT || page.AllocationBase!=GetModuleHandleW(0) ||
+        (page.Protect&(PAGE_GUARD|PAGE_NOACCESS)) ||
+        !(page.Protect&(PAGE_EXECUTE|PAGE_EXECUTE_READ|PAGE_EXECUTE_READWRITE|PAGE_EXECUTE_WRITECOPY))) return false;
+    g_saveSyncHookReady=KenshiLib::AddHook(address,(void*)&saveFileSystemSync_hook,
+        (void**)&g_saveFileSystemSyncOrig)==KenshiLib::SUCCESS && g_saveFileSystemSyncOrig;
+    return g_saveSyncHookReady;
+}
 
 // Protocol 31: SaveManager::save detour. save(name, autosave) is the ONE entry
 // every save takes - the in-game save menu, quicksave, the autosave timer AND
@@ -112,7 +193,25 @@ void __fastcall saveMgrSave_hook(SaveManager* self, const std::string* name,
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) { nm[0] = '\0'; }
     const bool suppress = g_saveSuppressAll;
+    const unsigned __int64 completionToken=g_nativeSaveCompletion.token;
+    bool completionCandidate=false;
+    __try {
+        if (g_nativeSaveCompletion.armed) {
+            completionCandidate=!suppress && !g_nativeSaveCompletion.accepted &&
+                self==g_nativeSaveCompletion.manager && self->signal==0 && name &&
+                nativeSaveNameEquals(*name,g_nativeSaveCompletion.name);
+            if (!completionCandidate) g_nativeSaveCompletion.failed=true;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { g_nativeSaveCompletion.failed=true; }
     if (!suppress) g_saveHookOrig(self, name, autosave);
+    __try {
+        if (completionCandidate && g_nativeSaveCompletion.armed &&
+            completionToken==g_nativeSaveCompletion.token) {
+            g_nativeSaveCompletion.accepted=self->signal==SaveManager::SAVEGAME &&
+                nativeSaveNameEquals(self->name,g_nativeSaveCompletion.name);
+            if (!g_nativeSaveCompletion.accepted) g_nativeSaveCompletion.failed=true;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { g_nativeSaveCompletion.failed=true; }
     __try {
         SaveEdgeRec r;
         memset(&r, 0, sizeof(r));
@@ -639,6 +738,11 @@ void __fastcall togglePause_hook(GameWorld* self, bool p) {
         g_quietPaused = paused;
         if (!paused && mult > 0.0f) g_quietMult = mult;
     }
+    // Native streaming/save pauses also move the button highlight. Restore
+    // the last player vote so the button-only fallback cannot turn that
+    // explained engine change into a new pause request. Enclosing real-action
+    // hooks retain their own highlight and snapshot it after the native call.
+    if (!g_speedGuardWrite && !g_speedIntentFresh) restoreVoteButtons();
     if (speedDbgOn()) speedDbgLog("togglePause.after", 0.0f, p ? 1 : 0, self, _ReturnAddress());
 }
 
@@ -835,6 +939,8 @@ bool resolveNativeDrag(intptr_t pickupAddress,intptr_t placeAddress,
 InventoryGUI::TradeResult* __fastcall playerTradeHook(InventoryGUI* self,
     InventoryGUI::TradeResult* result,const std::string* section,int x,int y,
     InventoryGUI* destination,bool thieveryChecks,bool first) {
+    if (!g_inventoryBookkeepingThread)
+        return playerTradeOriginal(self,result,section,x,y,destination,thieveryChecks,first);
     if (!g_invVetoSuspend && self && destination && section) {
         Inventory* source=self->getInventory();
         InventorySection* slots=source ? source->getSection(*section) : 0;
@@ -890,8 +996,46 @@ static EquipItemFn g_equipItemOrig = 0;
 typedef bool (__fastcall* RemoveAutoDestroyFn)(Inventory* self,Item* item,int quantity);
 static RemoveAutoDestroyFn g_removeAutoDestroyOrig=0;
 
+// Only threads running the plugin's inventory configuration own the player
+// queues/maps below. Native CharBody workers retain the real primitives except
+// for synchronized exact ENV actor/source holds; they never read the shared veto.
+__declspec(thread) bool g_inventoryBookkeepingThread = false;
+#ifdef KENSHICOOP_HARNESS
+static volatile LONG g_nativeRemovalTraceCount=0;
+static void traceNativeWorkerRemoval(Inventory* source,Item* item,int quantity,
+    bool copy,Item* removed,void* caller) {
+    if (InterlockedCompareExchange(&g_nativeRemovalTraceCount,0,0)>=16) return;
+    const LONG sample=InterlockedIncrement(&g_nativeRemovalTraceCount);
+    if (sample>16) return;
+    char line[256];
+    _snprintf(line,sizeof(line)-1,
+        "[test] NATIVE_WORKER_REMOVE n=%ld thread=%lu caller=%p source=%p item=%p quantity=%d copy=%d returned=%p",
+        sample,GetCurrentThreadId(),caller,source,item,quantity,copy?1:0,removed);
+    line[sizeof(line)-1]=0;coop::logLine(line);
+}
+static volatile LONG g_nativeEnvironmentAddTraceCount=0;
+static void traceNativeEnvironmentInsertionDenial(Inventory* inventory,Item* item,int quantity,bool equip) {
+    if (InterlockedCompareExchange(&g_nativeEnvironmentAddTraceCount,0,0)>=32) return;
+    const LONG sample=InterlockedIncrement(&g_nativeEnvironmentAddTraceCount);
+    if (sample>32) return;
+    unsigned int owner[5]={0},child[5]={0};
+    bool ownerRead=false,childRead=false;
+    __try {
+        ownerRead=inventory && inventory->owner && readPhysicalInventoryRootOwner(inventory->owner,owner);
+        childRead=item && readObjectHand(item,child);
+    } __except(EXCEPTION_EXECUTE_HANDLER) {}
+    char line[512];
+    _snprintf(line,sizeof(line)-1,
+        "[environment-native] INSERTION-DENIED n=%ld generation=%u thread=%lu bookkeeping=%d replay=%d ownerRead=%d owner=%u,%u,%u,%u,%u childRead=%d child=%u,%u,%u,%u,%u quantity=%d equip=%d",
+        sample,groundItemIdentityGeneration(),GetCurrentThreadId(),g_inventoryBookkeepingThread?1:0,
+        g_invVetoSuspend?1:0,ownerRead?1:0,owner[0],owner[1],owner[2],owner[3],owner[4],
+        childRead?1:0,child[0],child[1],child[2],child[3],child[4],quantity,equip?1:0);
+    line[sizeof(line)-1]=0;coop::logLine(line);
+}
+#endif
 bool g_invVetoSuspend = false;            // Replicator's own move in progress (extern)
 static bool           g_blockXfer   = false;
+static bool g_captureInventoryTransfers=false;
 static InvOwnerClassFn g_invOwnerClass = 0;
 static InvAuthorityFn g_invAuthority = 0;
 struct PendingRemoval {
@@ -1144,6 +1288,7 @@ bool captureNativeDrag(InventoryGUI* gui,const std::string* name) {
 }
 
 bool __fastcall nativePickupHook(InventoryGUI* self,std::string* section) {
+    if (!g_inventoryBookkeepingThread) return nativePickupOriginal(self,section);
     if (g_invVetoSuspend || !nativeShopTransactionsDeferred())
         return nativePickupOriginal(self,section);
     if (!nativeDragReady && !InventoryGUI::isTradingForMoney_static())
@@ -1164,6 +1309,7 @@ bool __fastcall nativePickupHook(InventoryGUI* self,std::string* section) {
 // Scope every native callback, rather than relying on pickup's duration.
 // Base display bookkeeping still runs; backing stock mutations do not.
 void __fastcall merchantRemoveHook(ShopTraderInventory* self,Item* item) {
+    if (!g_inventoryBookkeepingThread) { merchantRemoveOriginal(self,item); return; }
     const bool defer=nativeShopTransactionsDeferred();
     const bool saved=*nativeMerchantUpdating;
     if (defer) *nativeMerchantUpdating=true;
@@ -1171,6 +1317,7 @@ void __fastcall merchantRemoveHook(ShopTraderInventory* self,Item* item) {
     __finally { if (defer) *nativeMerchantUpdating=saved; }
 }
 void __fastcall merchantUpdateHook(ShopTraderInventory* self,Item* item,int previous) {
+    if (!g_inventoryBookkeepingThread) { merchantUpdateOriginal(self,item,previous); return; }
     const bool defer=nativeShopTransactionsDeferred();
     const bool saved=*nativeMerchantUpdating;
     if (defer) *nativeMerchantUpdating=true;
@@ -1257,6 +1404,7 @@ Item* restoreNativeDrag(void* cursor,unsigned int* selected) {
 }
 
 void __fastcall nativeReturnHook(void* cursor) {
+    if (!g_inventoryBookkeepingThread) { nativeReturnOriginal(cursor); return; }
     if (!nativeShopTransactionsDeferred()) {
         nativeReturnOriginal(cursor);
         return;
@@ -1285,6 +1433,7 @@ void __fastcall nativeReturnHook(void* cursor) {
 
 bool __fastcall nativePlaceHook(InventoryGUI* self,std::string* section,
     const MyGUI::types::TPoint<int>* mouse) {
+    if (!g_inventoryBookkeepingThread) return nativePlaceOriginal(self,section,mouse);
     if (g_invVetoSuspend || !nativeShopTransactionsDeferred())
         return nativePlaceOriginal(self,section,mouse);
     bool consume=false;
@@ -1320,8 +1469,17 @@ bool __fastcall nativePlaceHook(InventoryGUI* self,std::string* section,
 }
 
 Item* __fastcall removeDontDestroy_hook(Inventory* self,Item* item,int quantity,bool copy) {
+    if (!g_inventoryBookkeepingThread) {
+        if (environmentPickupInventoryPending(self)) return 0;
+        Item* removed=g_removeDontDestroyOrig(self,item,quantity,copy);
+#ifdef KENSHICOOP_HARNESS
+        traceNativeWorkerRemoval(self,item,quantity,copy,removed,_ReturnAddress());
+#endif
+        return removed;
+    }
     if (!g_invVetoSuspend && (!inventoryCheckpointReady(self) ||
         !inventoryTransactionRemovalReady(self))) return 0;
+    if (!g_captureInventoryTransfers) return g_removeDontDestroyOrig(self,item,quantity,copy);
     unsigned int source[5]={0,0,0,0,0};
     bool known=false;
     bool wasEquipped = false;
@@ -1358,6 +1516,8 @@ Item* __fastcall removeDontDestroy_hook(Inventory* self,Item* item,int quantity,
 }
 
 bool __fastcall removeAutoDestroy_hook(Inventory* self,Item* item,int quantity) {
+    if (!g_inventoryBookkeepingThread)
+        return environmentPickupInventoryPending(self)?false:g_removeAutoDestroyOrig(self,item,quantity);
     if (!g_invVetoSuspend && (!inventoryCheckpointReady(self) ||
         transferVerdictPending(self, item))) return false;
     unsigned __int64 before=g_pendingRemovalStamp;
@@ -1371,30 +1531,178 @@ bool __fastcall removeAutoDestroy_hook(Inventory* self,Item* item,int quantity) 
 }
 
 std::deque<ItemDropEdge> g_dropEdges;
+static bool g_publishItemDropEdges=false; // startup policy; only worldSync owns the queue
 static void clearCapturedGroundEdges() { g_dropEdges.clear(); }
 static unsigned int g_nativeItemCaptureDepth=0;
 
+// Native provenance is independent of the bookkeeping queues. All native reads
+// stay outside the environment journal Guard; only exact positive witnesses enter it.
+struct InventoryOriginWitness {
+    u32 generation;
+    unsigned int identityGeneration;
+    unsigned int itemHand[5],ownerHand[5],rootHand[5];
+    RootObject* owner;
+    RootObject* root;
+    bool registeredItem;
+    bool valid;
+};
+
+enum InventoryOriginOperation { INVENTORY_ORIGIN_ADD,INVENTORY_ORIGIN_EQUIP,INVENTORY_ORIGIN_DROP };
+#ifdef KENSHICOOP_HARNESS
+static void traceInventoryOrigin(InventoryOriginOperation operation,const InventoryOriginWitness& before,
+                                 const unsigned int current[5],bool excluded) {
+    static volatile LONG added=0,dropped=0;
+    const bool dropping=operation==INVENTORY_ORIGIN_DROP;
+    volatile LONG* counter=dropping?&dropped:&added;
+    if (InterlockedCompareExchange(counter,0,0)>=24) return;
+    const LONG sample=InterlockedIncrement(counter);
+    if (sample>24) return;
+    __try {
+        char line[1024];
+        _snprintf(line,sizeof(line)-1,
+            "[environment-native] INVENTORY-ORIGIN operation=%s n=%ld generation=%u identityGeneration=%u thread=%lu bookkeeping=%d nativeCalls=1 registeredBefore=%d before=%u,%u,%u,%u,%u current=%u,%u,%u,%u,%u immediateOwner=%u,%u,%u,%u,%u rootOwner=%u,%u,%u,%u,%u positiveMembership=1 membershipPhase=%s positiveGround=%d excluded=%d parityCertified=0",
+            dropping?"drop":(operation==INVENTORY_ORIGIN_EQUIP?"equip":"add"),sample,
+            before.generation,before.identityGeneration,GetCurrentThreadId(),g_inventoryBookkeepingThread?1:0,
+            before.registeredItem?1:0,
+            before.itemHand[0],before.itemHand[1],before.itemHand[2],before.itemHand[3],before.itemHand[4],
+            current[0],current[1],current[2],current[3],current[4],
+            before.ownerHand[0],before.ownerHand[1],before.ownerHand[2],before.ownerHand[3],before.ownerHand[4],
+            before.rootHand[0],before.rootHand[1],before.rootHand[2],before.rootHand[3],before.rootHand[4],
+            dropping?"before":"after",dropping?1:0,excluded?1:0);
+        line[sizeof(line)-1]=0;coop::logLine(line);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+#endif
+
+static bool inventoryOriginOwnerMatches(Inventory* self,const InventoryOriginWitness& before) {
+    unsigned int owner[5],root[5];
+    return self && self->owner==before.owner && invOf(before.owner)==self &&
+        readObjectHand(before.owner,owner) &&
+        !memcmp(owner,before.ownerHand,sizeof(owner)) &&
+        resolveObjectByHand(owner)==before.owner &&
+        readPhysicalInventoryRootOwner(before.owner,root) &&
+        !memcmp(root,before.rootHand,sizeof(root)) &&
+        resolveObjectByHand(root)==before.root;
+}
+
+static bool inventoryOriginMember(Inventory* self,Item* item,const unsigned int itemHand[5],
+                                  const unsigned int rootHand[5]) {
+    if (!item->isInInventory) return false;
+    const hand& immediate=item->_whosInventoryWeAreIn;
+    unsigned int owner[5]={(unsigned int)immediate.type,immediate.container,
+        immediate.containerSerial,immediate.index,immediate.serial};
+    RootObject* container=resolveObjectByHand(owner);
+    if (!container || container!=self->owner || invOf(container)!=self) return false;
+    unsigned int root[5]; bool inInventory=false; void* physical=0;
+    // This helper checks actual inventoryContainsPhysicalItem membership, not
+    // merely the item's potentially stale native owner hand.
+    return readPhysicalItemLocation(itemHand,root,&inInventory,&physical) &&
+        inInventory && physical==item && !memcmp(root,rootHand,sizeof(root));
+}
+
+static void captureInventoryOrigin(Inventory* self,Item* item,bool dropping,
+                                   InventoryOriginWitness* out) {
+    memset(out,0,sizeof(*out));
+    out->generation=environmentInventoryOriginGeneration();
+    if (!out->generation || !self || !item) return;
+    out->identityGeneration=groundItemIdentityGeneration();
+    if (!out->identityGeneration) return;
+    __try {
+        if (!item->typeIsAnItem() || !readObjectHand(item,out->itemHand)) return;
+        out->registeredItem=(out->itemHand[3]!=0 || out->itemHand[4]!=0);
+        if (out->registeredItem && resolveObjectByHand(out->itemHand)!=item) return;
+        out->owner=self->owner;
+        if (!out->owner || invOf(out->owner)!=self ||
+            !readObjectHand(out->owner,out->ownerHand) ||
+            resolveObjectByHand(out->ownerHand)!=out->owner ||
+            !readPhysicalInventoryRootOwner(out->owner,out->rootHand)) return;
+        out->root=resolveObjectByHand(out->rootHand);
+        if (!out->root || (dropping && (!out->registeredItem ||
+            !inventoryOriginMember(self,item,out->itemHand,out->rootHand)))) return;
+        out->valid=inventoryOriginOwnerMatches(self,*out) &&
+            out->identityGeneration==groundItemIdentityGeneration() &&
+            out->generation==environmentInventoryOriginGeneration();
+    } __except (EXCEPTION_EXECUTE_HANDLER) { out->valid=false; }
+}
+
+static void recordInventoryOrigin(Inventory* self,Item* item,InventoryOriginOperation operation,
+                                  const InventoryOriginWitness& before) {
+    if (!before.valid || before.identityGeneration!=groundItemIdentityGeneration()) return;
+    const bool dropping=operation==INVENTORY_ORIGIN_DROP;
+    unsigned int current[5]={0},verified[5]={0};
+    __try {
+        if (!inventoryOriginOwnerMatches(self,before) || !item->typeIsAnItem() ||
+            !readObjectHand(item,current) || !(current[3] || current[4]) ||
+            resolveObjectByHand(current)!=item) return;
+        if (before.registeredItem) {
+            // Native re-containering may change the container words, never use
+            // a recycled pointer with a different native index/serial as proof.
+            if (before.itemHand[0]!=current[0] || before.itemHand[3]!=current[3] ||
+                before.itemHand[4]!=current[4]) return;
+            RootObject* old=resolveObjectByHand(before.itemHand);
+            if (old && old!=item) return;
+        }
+        if (dropping) {
+            unsigned int owner[5]; bool inInventory=false; void* physical=0;
+            if (item->isInInventory || item->isEquipped || !physicalItemIsOnGround(item) ||
+                !readPhysicalItemLocation(current,owner,&inInventory,&physical) ||
+                inInventory || physical!=item) return;
+        } else if (!inventoryOriginMember(self,item,current,before.rootHand)) return;
+        if (!readObjectHand(item,verified) || memcmp(current,verified,sizeof(current)) ||
+            resolveObjectByHand(current)!=item || !inventoryOriginOwnerMatches(self,before) ||
+            before.identityGeneration!=groundItemIdentityGeneration()) return;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return; }
+    // No pre-insertion identity exists for a newly registered native item.
+    const bool excluded=environmentExcludeInventoryOrigin(before.generation,
+        before.registeredItem?before.itemHand:current,current);
+#ifdef KENSHICOOP_HARNESS
+    traceInventoryOrigin(operation,before,current,excluded);
+#else
+    (void)excluded;
+#endif
+}
+
 static bool addItemWithCapture(Inventory* self, Item* item, int quantity, bool equip) {
+    const bool bookkeeping=g_inventoryBookkeepingThread;
+    const int environmentAdd=(bookkeeping && g_invVetoSuspend)?0:environmentPickupInsertionAllowed(self,item);
+    if (environmentAdd<0) {
+#ifdef KENSHICOOP_HARNESS
+        traceNativeEnvironmentInsertionDenial(self,item,quantity,equip);
+#endif
+        return false;
+    }
+    if (!bookkeeping) {
+        InventoryOriginWitness origin;
+        captureInventoryOrigin(self,item,false,&origin);
+        const bool ok=equip ? g_equipItemOrig(self,item) : g_tryAddItemOrig(self,item,quantity);
+        if (ok) recordInventoryOrigin(self,item,equip?INVENTORY_ORIGIN_EQUIP:INVENTORY_ORIGIN_ADD,origin);
+        return ok;
+    }
+    if (!g_invVetoSuspend && environmentAdd!=1 && !inventoryCheckpointReady(self)) return false;
     ItemTransferEdge edge;
     bool capture = false;
     bool needsVerdict = false;
     ItemDropEdge pickup; memset(&pickup,0,sizeof(pickup));
     bool capturePickup=false;
-    if (!g_invVetoSuspend && self && item && physicalItemIsOnGround(item)) {
+    if (!g_invVetoSuspend && self && item) {
         __try {
             pickup.kind=2; pickup.physicalItem=item;
             pickup.metadataValid=readPhysicalItemMetadata(item,&pickup.item,pickup.beforeItemHand);
-            capturePickup=pickup.metadataValid && isConservedItemType(pickup.item.itemType) &&
-                self->owner && readPhysicalInventoryRootOwner(self->owner,pickup.ownerHand);
-            float p[3];
-            pickup.positionValid=itemWorldPos(item,p) &&
-                !(p[0]==0.0f && p[1]==0.0f && p[2]==0.0f);
-            if (pickup.positionValid) { pickup.x=p[0]; pickup.y=p[1]; pickup.z=p[2]; }
+            const bool ownerKnown=pickup.metadataValid && self->owner &&
+                readPhysicalInventoryRootOwner(self->owner,pickup.ownerHand);
+            capturePickup=ownerKnown && isConservedItemType(pickup.item.itemType) &&
+                physicalItemIsOnGround(item);
+            if (capturePickup && g_publishItemDropEdges) {
+                float p[3];
+                pickup.positionValid=itemWorldPos(item,p) &&
+                    !(p[0]==0.0f && p[1]==0.0f && p[2]==0.0f);
+                if (pickup.positionValid) { pickup.x=p[0]; pickup.y=p[1]; pickup.z=p[2]; }
+            }
         } __except (EXCEPTION_EXECUTE_HANDLER) { capturePickup=false; }
     }
     int pending=g_invVetoSuspend ? -1 : pendingRemovalFor(item);
     unsigned __int64 pendingStamp=pending>=0 ? g_pendingRemovals[pending].stamp : 0;
-    if (!g_invVetoSuspend && self && item) {
+    if (g_captureInventoryTransfers && !g_invVetoSuspend && self && item) {
         int decision = 0; // 1 = block
         int srcClass = 0, dstClass = 0;
         bool haveSrc = false, haveDst = false;
@@ -1467,7 +1775,7 @@ static bool addItemWithCapture(Inventory* self, Item* item, int quantity, bool e
         }
         if ((g_blockXfer && decision == 1) || (capture && g_itemTransferCount == 256) ||
             (needsVerdict && g_pendingVerdictCount == 256) || bagUnavailable ||
-            !inventoryCheckpointReady(self) ||
+            (environmentAdd!=1 && !inventoryCheckpointReady(self)) ||
             (pending>=0 && !inventoryCheckpointReady(g_pendingRemovals[pending].inventory))) {
             if (capture && edge.contentsSlot < 256) {
                 g_transferContents[edge.contentsSlot].clear();
@@ -1510,6 +1818,8 @@ static bool addItemWithCapture(Inventory* self, Item* item, int quantity, bool e
         }
     }
     bool saved = g_invVetoSuspend;
+    InventoryOriginWitness origin; memset(&origin,0,sizeof(origin));
+    if (!saved) captureInventoryOrigin(self,item,false,&origin);
     if (!saved) ++g_nativeItemCaptureDepth;
     g_invVetoSuspend = true; // one logical add may recurse into a carried bag
     bool ok = false;
@@ -1518,6 +1828,7 @@ static bool addItemWithCapture(Inventory* self, Item* item, int quantity, bool e
         g_invVetoSuspend=saved;
         if (!saved) --g_nativeItemCaptureDepth;
     }
+    if (ok) recordInventoryOrigin(self,item,equip?INVENTORY_ORIGIN_EQUIP:INVENTORY_ORIGIN_ADD,origin);
     if (ok && capture) {
         if (needsVerdict) {
             PendingVerdict& p = g_pendingVerdicts[g_pendingVerdictCount++];
@@ -1535,13 +1846,14 @@ static bool addItemWithCapture(Inventory* self, Item* item, int quantity, bool e
     }
     if (ok && !saved && pendingStamp) erasePendingStamp(pendingStamp);
     if (ok && capturePickup) {
-        if (environmentItemHooksReady()) environmentExcludeItem(pickup.beforeItemHand);
         bool inInventory=false; void* physical=0; unsigned int actualOwner[5];
         if (readObjectHand(static_cast<RootObject*>(item),pickup.itemHand) &&
             (pickup.itemHand[3]!=0 || pickup.itemHand[4]!=0) &&
             readPhysicalItemLocation(pickup.itemHand,actualOwner,&inInventory,&physical) &&
             inInventory && physical==item &&
-            memcmp(actualOwner,pickup.ownerHand,sizeof(actualOwner))==0) g_dropEdges.push_back(pickup);
+            memcmp(actualOwner,pickup.ownerHand,sizeof(actualOwner))==0) {
+            if (capturePickup && g_publishItemDropEdges) g_dropEdges.push_back(pickup);
+        }
     }
     return ok;
 }
@@ -1566,9 +1878,20 @@ typedef void (__fastcall* DropItemFn)(Inventory* self, Item* it);
 DropItemFn g_dropItemOrig = 0;
 
 void __fastcall dropItem_hook(Inventory* self, Item* it) {
+    if (!g_inventoryBookkeepingThread) {
+        if (environmentPickupInventoryPending(self)) return;
+        InventoryOriginWitness origin;
+        captureInventoryOrigin(self,it,true,&origin);
+        g_dropItemOrig(self,it);
+        recordInventoryOrigin(self,it,INVENTORY_ORIGIN_DROP,origin);
+        return;
+    }
     if (!g_invVetoSuspend && (!inventoryCheckpointReady(self) ||
         transferVerdictPending(self, it))) return;
     const bool captureNative=!g_invVetoSuspend || g_nativeItemCaptureDepth!=0;
+    // Suppress replica packet echoes, not proven native inventory provenance.
+    InventoryOriginWitness origin;
+    captureInventoryOrigin(self,it,true,&origin);
     const bool wasOnGround=captureNative && it && physicalItemIsOnGround(it);
     bool ownerKnown=false;
     ItemDropEdge e; memset(&e,0,sizeof(e));
@@ -1611,6 +1934,7 @@ void __fastcall dropItem_hook(Inventory* self, Item* it) {
     } __except (EXCEPTION_EXECUTE_HANDLER) { e.metadataValid=false; }
     unsigned __int64 before=g_pendingRemovalStamp;
     g_dropItemOrig(self, it);
+    recordInventoryOrigin(self,it,INVENTORY_ORIGIN_DROP,origin);
     // Retire only this drop, not another player's item still held on the cursor.
     for (unsigned int i=0;i<g_pendingRemovalCount;)
         if (g_pendingRemovals[i].item==it ||
@@ -1623,6 +1947,7 @@ void __fastcall dropItem_hook(Inventory* self, Item* it) {
             physicalItemIsOnGround(it) &&
             readObjectHand(static_cast<RootObject*>(it),e.itemHand) &&
             (e.itemHand[3]!=0 || e.itemHand[4]!=0)) {
+            if (!g_publishItemDropEdges) return;
             float p[3] = { 0, 0, 0 };
             bool haveP = itemWorldPos(it, p) &&
                          !(p[0] == 0.0f && p[1] == 0.0f && p[2] == 0.0f);
@@ -1637,10 +1962,6 @@ void __fastcall dropItem_hook(Inventory* self, Item* it) {
             }
             if (haveP) { e.x = p[0]; e.y = p[1]; e.z = p[2]; }
             e.positionValid=haveP;
-            if (environmentItemHooksReady()) {
-                environmentExcludeItem(e.beforeItemHand);
-                environmentExcludeItem(e.itemHand);
-            }
             g_dropEdges.push_back(e);
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
@@ -1800,7 +2121,11 @@ Building* __fastcall createBuilding_hook(
     Layout* furnitureOf, Building* isDoorOf, GameSaveState* saveState,
     Building* isIndoorsOf, bool invisible, bool completed, bool isFoliage,
     int floorNumber, bool isOutsideFurniture) {
-    const ProceduralBedBirth birth=captureProceduralBedBirth(saveState);
+    ProceduralBedBirth birth=captureProceduralBedBirth(saveState);
+#ifdef KENSHICOOP_HARNESS
+    captureProceduralBedBirthSource(saveState,data,birth);
+    birth.factoryReferenceMask=(cb!=0?1u:0u)|(isDoorOf!=0?2u:0u)|(furnitureOf!=0?4u:0u);
+#endif
     ++g_buildCaptureDepth;
     Building* b = g_createBldgOrig(self, data, position, t, owner, rotation, cb,
                                    furnitureOf, isDoorOf, saveState, isIndoorsOf,
@@ -2295,6 +2620,7 @@ void resolve() {
         static_cast<void (SaveManager::*)(const std::string&)>(&SaveManager::load));
     g_saveFn = (SaveMgrSaveNameFn)KenshiLib::GetRealAddress(&SaveManager::save);
     g_saveMgrExecFn = (SaveMgrExecFn)KenshiLib::GetRealAddress(&SaveManager::execute);
+    g_saveFileSystemGet=(FileSystemGetFn)KenshiLib::GetRealAddress(&SaveFileSystem::getSingleton);
     // Protocol 31: locate the active save on disk (spike 39 RVAs, runtime-
     // validated by save_probe). Non-fatal: saveInfo falls back to the
     // %LOCALAPPDATA%\kenshi\save convention the harness already assumes.
@@ -2829,6 +3155,45 @@ bool saveGameAs(const std::string& name) {
     }
 }
 
+bool beginNativeSaveCompletion(const char* expectedName,const char* expectedFolder) {
+    if (!expectedName || !expectedName[0] || strlen(expectedName)>=sizeof(g_nativeSaveCompletion.name) ||
+        !g_getFn || !g_saveFileSystemGet || !g_saveHookOrig || g_nativeSaveCompletion.armed ||
+        g_nativeSaveToken==~(unsigned __int64)0 || !installNativeSaveCompletionObserver()) return false;
+    __try {
+        NativeSaveCompletion next={};
+        if (!canonicalNativeSavePath(expectedFolder,next.folder,sizeof(next.folder))) return false;
+        next.manager=g_getFn();next.fileSystem=g_saveFileSystemGet();
+        next.identityGeneration=groundItemIdentityGeneration();
+        if (!next.manager || !next.fileSystem || !next.identityGeneration) return false;
+        strcpy(next.name,expectedName);next.token=++g_nativeSaveToken;
+        next.thread=GetCurrentThreadId();next.armed=true;g_nativeSaveCompletion=next;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+void abortNativeSaveCompletion() {
+    memset(&g_nativeSaveCompletion,0,sizeof(g_nativeSaveCompletion));
+}
+
+bool readNativeSaveCompletion(const char* expectedName,bool* busy,bool* complete,bool* failed) {
+    if (busy) *busy=true;
+    if (complete) *complete=false;
+    if (failed) *failed=false;
+    if (!expectedName || !expectedName[0] || !busy || !complete || !failed) return false;
+    __try {
+        const NativeSaveCompletion& pending=g_nativeSaveCompletion;
+        if (!pending.armed || !pending.accepted || pending.thread!=GetCurrentThreadId() ||
+            strcmp(expectedName,pending.name) || pending.manager!=g_getFn() ||
+            pending.fileSystem!=g_saveFileSystemGet() ||
+            pending.identityGeneration!=groundItemIdentityGeneration()) return false;
+        *failed=pending.failed;
+        if (pending.complete && (pending.manager->signal!=0 ||
+            !nativeSaveNameEquals(pending.manager->name,pending.name))) *failed=true;
+        *complete=pending.complete && !*failed;
+        *busy=!*complete && !*failed;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
 bool saveInfo(char* curGame, unsigned int curLen,
               char* savePath, unsigned int pathLen) {
     if (curGame && curLen)   curGame[0]  = '\0';
@@ -2981,7 +3346,8 @@ bool installShopHook() {
 // Cross-owner trade veto: detour the _NV_ twins of the drag primitives (hooking
 // the real body catches virtual dispatch AND direct calls). Both must install or
 // the pairing is incomplete, so a partial success is reported as failure.
-bool installXferBlockHook() {
+bool installXferBlockHook(bool captureTransfers) {
+    g_captureInventoryTransfers=captureTransfers;
     intptr_t addRem = KenshiLib::GetRealAddress(
         &Inventory::_NV_removeItemDontDestroy_returnsItem);
     intptr_t addAdd = KenshiLib::GetRealAddress(&Inventory::_NV_tryAddItem);
@@ -3007,8 +3373,9 @@ int inventoryOwnerClass(const unsigned int h[5]) {
     return g_invOwnerClass ? g_invOwnerClass(h) : 0;
 }
 
-// Query-free ground-drop capture: detour the dropItem _NV_ twin.
-bool installItemDropHook() {
+// Observe native drop origin; only the enabled legacy channel publishes edges.
+bool installItemDropHook(bool publishEdges) {
+    g_publishItemDropEdges=publishEdges;
     installGroundItemIdentityHooks(); // identity diagnostics cannot disable real drop capture
     intptr_t addr = KenshiLib::GetRealAddress(&Inventory::_NV_dropItem);
     if (!addr) return false;

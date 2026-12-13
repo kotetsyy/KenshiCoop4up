@@ -3020,17 +3020,21 @@ private:
 
 // Drives real native shop/cursor entrypoints with hooks enabled. A source-only
 // decrease is not proof: require the same physical commodity at the owned actor,
-// conserved endpoint units, and native wallet effects. No seeding or packet echo.
+// conserved endpoint units, and native wallet effects. No item seeding or packet echo.
 class NativeTransactionWatchScenario : public Scenario {
 public:
     explicit NativeTransactionWatchScenario(bool extraction,bool stacked=false,bool race=false) :
         extraction_(extraction),stacked_(stacked),race_(race),have_(false),invoked_(false),passed_(false),
-        attempted_(false),baselineReady_(false),step_(0),lastMs_(0),selectedAt_(0),boughtObservedAt_(0),
-        samples_(0),stockBefore_(0),actorBefore_(0),peerBefore_(0),walletBefore_(-1),
-        boughtWallet_(-1),miningOrdered_(false),miningStopped_(false),takeAt_(0),raceReady_(false) {
+        attempted_(false),baselineReady_(false),walletPrepared_(false),step_(0),lastMs_(0),selectedAt_(0),boughtObservedAt_(0),
+        samples_(0),stockBefore_(0),actorBefore_(0),peerBefore_(0),load_(0),world_(0),walletBefore_(-1),
+        boughtWallet_(-1),miningOrdered_(false),miningStopped_(false),takeAt_(0),raceReady_(false),bodyObserve_(false),bodyAdmitted_(false) {
         memset(hand_,0,sizeof(hand_)); memset(actor_,0,sizeof(actor_));
         memset(&item_,0,sizeof(item_));
         memset(barrier_,0,sizeof(barrier_));
+        wchar_t bodyFlag[8]={0};
+        bodyObserve_=!extraction_ &&
+            GetEnvironmentVariableW(L"KENSHICOOP_NATIVE_MERCHANT_BODY_OBSERVE",bodyFlag,_countof(bodyFlag))==1 &&
+            bodyFlag[0]==L'1';
         if (race_) {
             const DWORD length=GetEnvironmentVariableW(L"KENSHICOOP_NATIVE_TAKE_BARRIER",barrier_,_countof(barrier_));
             if (!length || length>=_countof(barrier_)-32) barrier_[0]=0;
@@ -3040,12 +3044,35 @@ public:
         return extraction_ ? (race_?"native_extraction_race_watch":"native_extraction_watch") :
             (stacked_ ? "native_trade_stack_watch" : "native_trade_watch");
     }
+    virtual bool requiresPairedWorld() const { return true; }
+    virtual bool readyToStart(const ScenarioContext& ctx) {
+        return ctx.gameplayLive && ctx.pairedWorldReady && ctx.worldToken && ctx.loadId;
+    }
+    virtual void onAdmissionFailed(const ScenarioContext&) {
+        passed_=false;
+        coop::logLine("NATIVE_TX WATCH FAIL current paired world not admitted");
+    }
     virtual void onStart(const ScenarioContext& ctx) {
         if (!ctx.worldToken || !ctx.loadId) {
             coop::logLine("NATIVE_TX WATCH waiting for admitted world/load"); return;
         }
         have_=selectClaimedActors(ctx);
         if (!have_) return;
+        if (!extraction_ && ctx.isHost && !walletPrepared_) {
+            // The save may have only1000 cats while its first commodity costs
+            // more. Fund the real shared purse before the observed baseline;
+            // normal HOST money replication supplies JOIN's matching purse.
+            const int fixtureWallet=500000;
+            int actual=-1;
+            have_=engine::writePlayerWallet(ctx.gw,fixtureWallet) &&
+                engine::readPlayerWallet(ctx.gw,&actual) && actual==fixtureWallet;
+            if (!have_) {
+                coop::logLine("NATIVE_TX WATCH WAIT native fixture purse unavailable");
+                return;
+            }
+            walletPrepared_=true;
+            coop::logLine("NATIVE_TX FIXTURE HOST native shared purse=500000 before baseline");
+        }
         unsigned int candidates[64][5]; unsigned int count=0;
         if (extraction_) {
             engine::ProdRead machines[48];
@@ -3128,13 +3155,20 @@ public:
                 have_?1:0,quantity,hash);
             view[sizeof(view)-1]=0;coop::logLine(view);
         }
-        if (have_) {
+        if (have_ && !bodyObserve_) {
             selectedAt_=ctx.elapsedMs;
             coop::logLine("NATIVE_TX WATCH real native subject selected");
+        } else if (have_) {
+            coop::logLine("NATIVE_BODY PREPARE native subject selected; awaiting initial live binding");
         }
         world_=ctx.worldToken; load_=ctx.loadId;
     }
     virtual bool onTick(const ScenarioContext& ctx) {
+        if (!ctx.gameplayLive || !ctx.pairedWorldReady) {
+            passed_=false;
+            coop::logLine("NATIVE_TX WATCH FAIL current paired world lost");
+            return true;
+        }
         const u64 now=GetTickCount64();
         if (race_ && (!barrier_[0] || (takeAt_ && !attempted_ && now>takeAt_+250))) {
             passed_=false;coop::logLine("NATIVE_TX WATCH FAIL missing barrier or missed shared contention deadline");
@@ -3157,6 +3191,33 @@ public:
         }
         if (ctx.worldToken!=world_ || ctx.loadId!=load_) {
             passed_=false; coop::logLine("NATIVE_TX WATCH FAIL world/load changed"); return true;
+        }
+        if (bodyObserve_ && !bodyAdmitted_) {
+            // Initial identity admission is fixture preparation, not an observed
+            // trade/body interval. Do not ask the stock checkpoint to certify it.
+            // Once admitted, never use this gate to hide later binding loss:
+            // observeMerchantBody must emit every subsequent opted-in sample.
+            if (ctx.elapsedMs>=30000u) {
+                passed_=false;
+                coop::logLine("NATIVE_BODY PREPARE FAIL initial live merchant binding timed out at 30000ms");
+                return true;
+            }
+            if (lastMs_ && ctx.elapsedMs-lastMs_<500) return false;
+            lastMs_=ctx.elapsedMs;
+            unsigned int bodyCanonical[5]={0};
+            const bool bound=ctx.queryBodyBinding &&
+                ctx.queryBodyBinding(ctx.gw,ctx.worldToken,ctx.loadId,hand_,bodyCanonical);
+            char admission[384];_snprintf(admission,sizeof(admission)-1,
+                "NATIVE_BODY %s world=%I64u load=%u role=%s t=%lu hand=%u,%u,%u,%u,%u "
+                "canonical=%u,%u,%u,%u,%u binding=%d deadlineMs=30000",
+                bound?"ADMIT":"PREPARE",ctx.worldToken,ctx.loadId,ctx.isHost?"HOST":"JOIN",ctx.elapsedMs,
+                hand_[0],hand_[1],hand_[2],hand_[3],hand_[4],
+                bodyCanonical[0],bodyCanonical[1],bodyCanonical[2],bodyCanonical[3],bodyCanonical[4],bound?1:0);
+            admission[sizeof(admission)-1]=0;coop::logLine(admission);
+            if (!bound) return false;
+            bodyAdmitted_=true;
+            selectedAt_=ctx.elapsedMs;
+            coop::logLine("NATIVE_TX WATCH real native subject selected");
         }
         if (samples_ && ctx.elapsedMs-lastMs_<500 &&
             !(race_ && takeAt_ && !attempted_ && now>=takeAt_)) return false;
@@ -3188,6 +3249,7 @@ public:
             }
             if (!takeAt_) return false;
         }
+        const u64 sampleMs=GetTickCount64();
         char line[1280]; _snprintf(line,sizeof(line)-1,
             "NATIVE_TX WATCH world=%I64u load=%u role=%s extraction=%d race=%d takeAt=%I64u t=%lu sampleMs=%I64u preparedAt=%lu step=%u attempted=%d invoked=%d "
             "hand=%u,%u,%u,%u,%u sourceCanonical=%u,%u,%u,%u,%u actor=%u,%u,%u,%u,%u sid=%s qty=%u "
@@ -3195,7 +3257,7 @@ public:
             "actorOwner=%u actorCanonical=%u,%u,%u,%u,%u peerOwner=%u peerCanonical=%u,%u,%u,%u,%u "
             "revision=%u hash=%u actorHash=%u stock=%u actorUnits=%u wallet=%d output=%.3f complete=%d",
             ctx.worldToken,ctx.loadId,ctx.isHost ? "HOST" : "JOIN",extraction_ ? 1 : 0,race_?1:0,takeAt_,
-            ctx.elapsedMs,GetTickCount64(),selectedAt_,step_,attempted_?1:0,invoked_ ? 1 : 0,
+            ctx.elapsedMs,sampleMs,selectedAt_,step_,attempted_?1:0,invoked_ ? 1 : 0,
             hand_[0],hand_[1],hand_[2],hand_[3],hand_[4],
             sourceCanonical[0],sourceCanonical[1],sourceCanonical[2],sourceCanonical[3],sourceCanonical[4],
             actor_[0],actor_[1],actor_[2],actor_[3],actor_[4],item_.stringID,(unsigned)item_.quantity,
@@ -3205,6 +3267,7 @@ public:
             engine::inventoryRevision(hand_),hash,actorHash,stock,actor,wallet,
             output,complete ? 1 : 0);
         line[sizeof(line)-1]=0; coop::logLine(line);
+        if (bodyObserve_ && samples_<=192) observeMerchantBody(ctx,sampleMs);
         if (!complete) { passed_=false;return observedMs>=90000; }
         if (extraction_) {
             // One actual native stack: sequential stale retry or two real
@@ -3275,6 +3338,36 @@ public:
     virtual bool passed() const { return passed_; }
 private:
     static const unsigned int MAX_SQUAD=32;
+    void observeMerchantBody(const ScenarioContext& ctx,u64 sampleMs) {
+        static engine::PersonalEquipmentRead body;
+        unsigned int canonical[5]={0};
+        const bool bound=ctx.queryBodyBinding &&
+            ctx.queryBodyBinding(ctx.gw,ctx.worldToken,ctx.loadId,hand_,canonical);
+        engine::observePersonalEquipment(ctx.gw,hand_,&body);
+        char line[1024];
+        _snprintf(line,sizeof(line)-1,
+            "NATIVE_BODY SAMPLE world=%I64u load=%u role=%s sampleMs=%I64u "
+            "hand=%u,%u,%u,%u,%u canonical=%u,%u,%u,%u,%u binding=%d bindingWorld=%I64u bindingLoad=%u "
+            "readable=%d complete=%d truncated=%d count=%u scope=wornHeld",
+            ctx.worldToken,ctx.loadId,ctx.isHost?"HOST":"JOIN",sampleMs,
+            body.hand[0],body.hand[1],body.hand[2],body.hand[3],body.hand[4],
+            canonical[0],canonical[1],canonical[2],canonical[3],canonical[4],
+            bound?1:0,bound?ctx.worldToken:0,bound?ctx.loadId:0,
+            body.readable?1:0,body.complete?1:0,body.truncated?1:0,body.count);
+        line[sizeof(line)-1]=0;coop::logLine(line);
+        for (unsigned int i=0;i<body.count && i<engine::PERSONAL_EQUIPMENT_MAX;++i) {
+            const InvItemEntry& item=body.items[i];
+            const unsigned int* native=body.itemHands[i];
+            _snprintf(line,sizeof(line)-1,
+                "NATIVE_BODY ITEM world=%I64u load=%u role=%s sampleMs=%I64u index=%u "
+                "native=%u,%u,%u,%u,%u slot=%u section=%u sid='%s' type=%u qty=%u condition=%u grade=%u material='%s' manufacturer='%s' locked=%u",
+                ctx.worldToken,ctx.loadId,ctx.isHost?"HOST":"JOIN",sampleMs,i,
+                native[0],native[1],native[2],native[3],native[4],
+                (unsigned)item.slot,(unsigned)item.section,item.stringID,item.itemType,
+                (unsigned)item.quantity,(unsigned)item.quality,(unsigned)item.level,item.material,item.manufacturer,(unsigned)item.locked);
+            line[sizeof(line)-1]=0;coop::logLine(line);
+        }
+    }
     bool selectClaimedActors(const ScenarioContext& ctx) {
         if (!ctx.queryClaimedActor) return false;
         EntityState squad[MAX_SQUAD];
@@ -3362,14 +3455,14 @@ private:
                 !strcmp(rows[i].material,item_.material)) result+=rows[i].quantity;
         return result;
     }
-    bool extraction_,stacked_,race_,have_,invoked_,passed_,attempted_,baselineReady_;
+    bool extraction_,stacked_,race_,have_,invoked_,passed_,attempted_,baselineReady_,walletPrepared_;
     unsigned int step_; unsigned long lastMs_,selectedAt_,boughtObservedAt_;
     unsigned int hand_[5],actor_[5],peerActor_[5],samples_,stockBefore_,actorBefore_,peerBefore_,load_;
     u64 world_;
     int walletBefore_,boughtWallet_; InvItemEntry item_;
     bool miningOrdered_,miningStopped_;
     u64 takeAt_;
-    bool raceReady_;
+    bool raceReady_,bodyObserve_,bodyAdmitted_;
     wchar_t barrier_[1024];
 };
 
@@ -3403,10 +3496,8 @@ Scenario* makeInventoryScenario(const std::string& name) {
     if (name == "inv_regear")            return new InventoryRegearScenario("inv_regear");
     if (name == "inv_regear_refuse")     return new InventoryRegearScenario("inv_regear_refuse");
     if (name == "inv_regear_refuse_all") return new InventoryRegearScenario("inv_regear_refuse_all");
-    // _forget discards the author's ground track the instant it is made, so the peer's pickup
-    // arrives NAMED but unmatchable. That is the state the player's session was in when a
-    // picked-up item stayed on the other side's ground, and the only exit is the site-anchored
-    // recovery (re-home a same-sid free ground item at the pickup location).
+    // _forget removes the live track at pickup; only the original drop's full
+    // native identity can restore it. A same-template neighbour is not evidence.
     if (name == "inv_regear_forget")      return new InventoryRegearScenario("inv_regear_forget");
     if (name == "inv_nested_bag") return new InvNestedBagScenario();
     // The burst the one-item gates above cannot express: a whole kit dumped at once and hoovered

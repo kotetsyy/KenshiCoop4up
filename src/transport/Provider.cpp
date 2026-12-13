@@ -244,12 +244,16 @@ int32_t COOP_NET_CALL start(void* opaque,const CoopNetConfig* config,char* error
         if(result!=COOP_NET_OK) { stopContext(*c); return result; }
         c->group=c->backend.sockets->CreatePollGroup();
         if(!c->group) { detail(error,cap,"Native receive pollgroup allocation failed"); stopContext(*c); return COOP_NET_INTERNAL; }
-        SteamNetworkingConfigValue_t options[12]; int count=0;
+        constexpr int32_t sendRateBytesPerSecond=1024*1024;
+        SteamNetworkingConfigValue_t options[13]; int count=0;
         options[count++].SetPtr(k_ESteamNetworkingConfig_Callback_ConnectionStatusChanged,reinterpret_cast<void*>(callback));
         options[count++].SetInt64(k_ESteamNetworkingConfig_ConnectionUserData,c->token);
         options[count++].SetInt32(k_ESteamNetworkingConfig_TimeoutInitial,int32_t(c->config.connectTimeoutMs));
         options[count++].SetInt32(k_ESteamNetworkingConfig_TimeoutConnected,int32_t(c->config.connectedTimeoutMs));
         options[count++].SetInt32(k_ESteamNetworkingConfig_SendBufferSize,int32_t(c->config.sendBufferBytes));
+        // GNS 1.6.1 requires equal clamps for a manually selected send rate.
+        options[count++].SetInt32(k_ESteamNetworkingConfig_SendRateMin,sendRateBytesPerSecond);
+        options[count++].SetInt32(k_ESteamNetworkingConfig_SendRateMax,sendRateBytesPerSecond);
         options[count++].SetInt32(k_ESteamNetworkingConfig_RecvBufferSize,int32_t(kBorrowedBytes));
         options[count++].SetInt32(k_ESteamNetworkingConfig_RecvMaxMessageSize,int32_t(COOP_NET_MAX_MESSAGE));
         options[count++].SetInt32(k_ESteamNetworkingConfig_RecvBufferMessages,256);

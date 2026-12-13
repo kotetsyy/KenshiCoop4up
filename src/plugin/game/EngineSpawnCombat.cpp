@@ -283,7 +283,8 @@ Character* adoptCandidateNear(GameWorld* gw, const char* charSid,
 
 Character* spawnProxyNpc(GameWorld* gw, const char* charSid, const char* facSid,
                          float x, float y, float z, float heading, float age) {
-    if (!gw || !gw->theFactory || !g_createCharFn || !charSid || !charSid[0]) return 0;
+    if (!gw || !gw->theFactory || !g_createCharFn || !g_destroyObjFn ||
+        !charSid || !charSid[0]) return 0;
     // Creature-size sync (protocol 39): animals scale body size by age, so the
     // proxy must be CREATED at the host's age or it spawns full-grown (the
     // 2026-07-12 "giant goats" session). A non-finite or <= 0 wire value means
@@ -327,9 +328,16 @@ Character* spawnProxyNpc(GameWorld* gw, const char* charSid, const char* facSid,
     tracePairNative(c,"spawn-created-pre-park",x,y,z,0);
     bool parked = park(c, x, y, z, heading);
     tracePairNative(c,"spawn-post-park",x,y,z,parked?1:0);
+    if (!parked) {
+        // Creation/registration is not proof of placement. Do not bind or
+        // commit a capture floor for a body that never landed on the source.
+        if (!despawnProxyNpc(gw,c))
+            coop::logLine("[spawn] proxy placement FAILED; native cleanup FAILED");
+        return 0;
+    }
     // Quiet its local AI immediately: the host stream is the sole task
     // authority for a proxy (AI-suspend re-asserts this every driven tick).
-    detachFromTownAI(c);
+    detachFromTownAI(gw,c);
     tracePairNative(c,"spawn-post-detach",x,y,z,0);
     clearGoals(c);
     tracePairNative(c,"spawn-post-clear",x,y,z,0);
@@ -360,7 +368,7 @@ unsigned int spawnRuntimeSquad(GameWorld* gw, unsigned int count,
         if (!c) continue;
         // Detach from town-AI so the town scheduler doesn't immediately re-task
         // the squad away (the same quieting the duel/craft scenes rely on).
-        detachFromTownAI(c);
+        detachFromTownAI(gw,c);
         unsigned int h[5] = { 0, 0, 0, 0, 0 };
         bool haveHand = readObjectHand(static_cast<RootObject*>(c), h);
         if (outHands) {
@@ -989,8 +997,8 @@ bool setupDuelScene(GameWorld* gw) {
     Character* b = fac ? spawnCharInFaction(gw, 5.0f,  2.0f, fac)
                        : spawnNpcInFront(gw, 5.0f,  2.0f);
     if (!a || !b) { coop::logLine("SETUP(duel): duelist spawn FAILED"); return false; }
-    detachFromTownAI(a);
-    detachFromTownAI(b);
+    detachFromTownAI(gw,a);
+    detachFromTownAI(gw,b);
     g_haveDuel = readObjectHand(static_cast<RootObject*>(a), g_duelHandA) &&
                  readObjectHand(static_cast<RootObject*>(b), g_duelHandB);
     {
@@ -1192,7 +1200,7 @@ bool setupCraftScene(GameWorld* gw) {
         // that SHARES a faction platoon gets re-containered there (hand 14->1,..),
         // breaking the host<->join hand pairing the pose oracle relies on. Baking it
         // pre-separated makes that runtime detach a no-op, so the hand stays stable.
-        bool det = detachFromTownAI(npc);
+        bool det = detachFromTownAI(gw,npc);
         coop::logLine(det ? "SETUP: worker detached into own platoon (stable hand)"
                           : "SETUP: worker detach skipped/failed");
         // GOAL, not player order: addGoal hands intent to the NPC's own AI without
@@ -1287,7 +1295,7 @@ bool setupDownScene(GameWorld* gw) {
     Character* npc = fac ? spawnCharInFaction(gw, 4.0f, 0.0f, fac)
                          : spawnNpcInFront(gw, 4.0f, 0.0f);
     if (!npc) { coop::logLine("SETUP(down): NPC spawn FAILED"); return false; }
-    bool det = detachFromTownAI(npc);
+    bool det = detachFromTownAI(gw,npc);
     coop::logLine(det ? "SETUP(down): subject detached into own platoon (stable hand)"
                       : "SETUP(down): subject detach skipped/failed");
     g_haveDownHand = readObjectHand(static_cast<RootObject*>(npc), g_downHand);
@@ -1326,7 +1334,7 @@ bool setupSquadScene(GameWorld* gw) {
     coop::logLine(rb ? "SETUP(squad): recruited B into player squad"
                      : "SETUP(squad): recruit B FAILED");
     // Separate B into its OWN player platoon -> a SECOND squad tab (distinct container).
-    bool sep = b && detachFromTownAI(b);
+    bool sep = b && detachFromTownAI(gw,b);
     coop::logLine(sep ? "SETUP(squad): separated B into its own platoon (tab 2)"
                       : "SETUP(squad): separate B FAILED");
 
@@ -1447,7 +1455,7 @@ bool claimJoinSquadTab(GameWorld* gw, unsigned int playerId, unsigned int nPlaye
     // Seed the roster baseline BEFORE the detach so pollSquadRoster later this
     // tick sees MOVEs (protocol 35) rather than brand-new pointers.
     pollSquadRoster(gw);
-    bool sep = detachFromTownAI(picks[0]);
+    bool sep = detachFromTownAI(gw,picks[0]);
     coop::logLine(sep ? "[squad] CLAIM separated first body into own platoon (join tab)"
                       : "[squad] CLAIM separateIntoMyOwnSquad FAILED");
     if (!sep) return false;
@@ -1677,9 +1685,27 @@ bool applyProneState(Character* c, int p) {
     }
 }
 
+#ifdef KENSHICOOP_NET_DIAG
+static bool readNativeRagdollRoot(Character* c, float* x, float* y, float* z) {
+    __try {
+        if (!c->isRagdoll()) return false;
+        const Ogre::Vector3 root = c->getRagdollPhysicsRootPos();
+        *x = root.x; *y = root.y; *z = root.z;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+#endif
+
 bool readDriveProbe(Character* c, DriveProbe* out) {
     if (!c || !out) return false;
     memset(out, 0, sizeof(*out));
+#ifdef KENSHICOOP_NET_DIAG
+    // A missing walking capsule is normal for a KO ragdoll. Keep its separate
+    // read independent, including when the movement probe below is unavailable.
+    out->haveRagdollRoot = readNativeRagdollRoot(c, &out->ragX, &out->ragY, &out->ragZ);
+#endif
     __try {
         CharMovement* mv = c->movement;
         if (!mv) return false;
@@ -1901,19 +1927,6 @@ int applyTask(Character* c, const EntityState& e) {
     }
 }
 
-// I9: detach an NPC from its town/faction so the town-AI stops auto-assigning it
-// tasks - a "squad-like" inert puppet whose only intent source is the host order.
-// separateIntoMyOwnSquad(true) ejects it into its own platoon. SEH-guarded; the
-// caller invokes this once per driven NPC. Returns true if the call was made.
-bool detachFromTownAI(Character* c) {
-    if (!c || !g_separateSquadFn) return false;
-    __try {
-        g_separateSquadFn(c, true);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
 
 // I10: end the body's current action so a suspended node-stander stops executing
 // its residual walk-to-node (the "walk in place" when we hold it at the host

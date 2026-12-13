@@ -1691,7 +1691,7 @@ void Replicator::applyFixtures(const SyncContext& ctx) {
         bool occupancyDescriptor=false;
         bool allowed = driven != targets_.end() &&
             driven->second.streamOwner == p.ownerId && peerStreamFresh(actor,now) &&
-            ownHands_.count(actor) == 0 && driven->second.interp.latest(&latest,0,0,0);
+            ownHands_.count(actor) == 0 && driven->second.interp.latest(cfg_, &latest,0,0,0);
         if (allowed) {
             const bool taskSubject=latest.sType==fixture.t && latest.sContainer==fixture.c &&
                 latest.sContainerSerial==fixture.cs && latest.sIndex==fixture.i &&
@@ -2483,7 +2483,7 @@ void Replicator::publishSquadMoves(GameWorld* gw, NetLink& net, u32 ownerId) {
                     }
                 }
                 if (haveT) engine::joinPlayerSquadAt(gw, pc, th);
-                else       engine::detachFromTownAI(pc);
+                else       engine::detachFromTownAI(gw,pc);
                 unsigned int lh[5];
                 if (engine::readObjectHand(reinterpret_cast<RootObject*>(pc), lh)) {
                     Key lk; lk.t = lh[0]; lk.c = lh[1]; lk.cs = lh[2];

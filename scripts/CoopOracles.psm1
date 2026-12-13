@@ -83,8 +83,13 @@ function Merge-Status {
 . (Join-Path $PSScriptRoot 'oracles\Motion.ps1')
 . (Join-Path $PSScriptRoot 'oracles\Panel.ps1')
 . (Join-Path $PSScriptRoot 'oracles\ProceduralBeds.ps1')
+. (Join-Path $PSScriptRoot 'oracles\ProceduralParentLifecycle.ps1')
+. (Join-Path $PSScriptRoot 'oracles\NativeNestRegions.ps1')
 . (Join-Path $PSScriptRoot 'oracles\EnvironmentItems.ps1')
+. (Join-Path $PSScriptRoot 'oracles\EnvironmentGroupNativeContract.ps1')
+. (Join-Path $PSScriptRoot 'oracles\EnvironmentGroupNativePickup.ps1')
 . (Join-Path $PSScriptRoot 'oracles\SevenSyncNative.ps1')
+. (Join-Path $PSScriptRoot 'oracles\ChestLockLifecycle.ps1')
 
 # ---- Manifest + top-level analysis ---------------------------------------------------
 
@@ -145,14 +150,25 @@ function Invoke-OneOracle {
         "pose_state"    { return (Test-NpcPoseState    -HostFile $HostLog -JoinFile $JoinLog) }
         "bed_pose"      { return (Test-BedPose         -HostFile $HostLog -JoinFile $JoinLog) }
         "procedural_beds" { return (Test-ProceduralBeds -HostFile $HostLog -JoinFile $JoinLog) }
+        "procedural_region_demand" { return (Test-ProceduralRegionDemand -HostFile $HostLog -JoinFile $JoinLog) }
+        "native_nest_regions" { return (Test-NativeNestRegions -HostFile $HostLog -JoinFile $JoinLog) }
         "carry_bed" { return (Test-CarryBedNative -HostFile $HostLog -JoinFile $JoinLog) }
         "native_trade_watch" { return (Test-NativeTransactionWatch -HostFile $HostLog -JoinFile $JoinLog) }
         "native_extraction_watch" { return (Test-NativeTransactionWatch -HostFile $HostLog -JoinFile $JoinLog -Extraction) }
         "native_extraction_race_watch" { return (Test-NativeTransactionWatch -HostFile $HostLog -JoinFile $JoinLog -Extraction -Race) }
+        "environment_items_full_room" { return (Test-EnvironmentFullRoomGate -HostFile $HostLog -JoinFile $JoinLog) }
+        "environment_items_full_room_visit" { return (Test-EnvironmentFullRoomGate -HostFile $HostLog -JoinFile $JoinLog -Visit) }
+        "environment_items_squin_full_room" { return (Test-EnvironmentFullRoomGate -HostFile $HostLog -JoinFile $JoinLog -Squin) }
+        "environment_items_squin_full_room_visit" { return (Test-EnvironmentFullRoomGate -HostFile $HostLog -JoinFile $JoinLog -Squin -Visit) }
         "environment_items" { return (Test-EnvironmentItemsGate -HostFile $HostLog -JoinFile $JoinLog) }
+        "environment_items_join_pickup" { return (Test-EnvironmentItemsJoinPickupGate -HostFile $HostLog -JoinFile $JoinLog) }
         "environment_items_lifecycle" { return (Test-EnvironmentItemsGate -HostFile $HostLog -JoinFile $JoinLog -Lifecycle) }
+        "environment_group_native_contract" { return (Test-EnvironmentGroupNativeContract -HostFile $HostLog -JoinFile $JoinLog) }
+        "environment_group_native_pickup" { return (Test-EnvironmentGroupNativePickup -HostFile $HostLog -JoinFile $JoinLog) }
         "chest_lock_native" { return (Test-ChestLockNative -HostFile $HostLog -JoinFile $JoinLog) }
+        "chest_lock_native_lifecycle" { return (Test-ChestLockNativeLifecycle -HostFile $HostLog -JoinFile $JoinLog) }
         "procedural_beds_outside_lifecycle" { return (Test-ProceduralOutsideLifecycle -HostFile $HostLog -JoinFile $JoinLog) }
+        "procedural_parent_identity_lifecycle" { return (Test-ProceduralParentLifecycle -HostFile $HostLog -JoinFile $JoinLog) }
         "bed_wake"      { return (Test-BedWake         -HostFile $HostLog -JoinFile $JoinLog) }
         "bed_lay"       { return (Test-BedLay          -HostFile $HostLog -JoinFile $JoinLog) }
         "bed_put"       { return (Test-FurnPut         -HostFile $HostLog -JoinFile $JoinLog -Kind 1) }
@@ -178,6 +194,7 @@ function Invoke-OneOracle {
         "time_sync"     { return (Test-TimeSync        -HostFile $HostLog -JoinFile $JoinLog) }
         "door_probe"    { return (Test-DoorProbe       -HostFile $HostLog -JoinFile $JoinLog) }
         "door_sync"     { return (Test-DoorSync        -HostFile $HostLog -JoinFile $JoinLog) }
+        "pose_fixture_outdoor_owner" { return (Test-PoseFixtureOutdoorOwner -HostFile $HostLog -JoinFile $JoinLog) }
         "deed_probe"    { return (Test-DeedProbe       -HostFile $HostLog -JoinFile $JoinLog) }
         "deed_sync"     { return (Test-DeedSync        -HostFile $HostLog -JoinFile $JoinLog) }
         "build_probe"   { return (Test-BuildProbe      -HostFile $HostLog -JoinFile $JoinLog) }
@@ -227,6 +244,7 @@ function Invoke-OneOracle {
         "assault_travel" { return (Test-AssaultTravel  -HostFile $HostLog -JoinFile $JoinLog) }
         "assault_mint"  { return (Test-AssaultTravel  -HostFile $HostLog -JoinFile $JoinLog -GateName 'assault_mint' -RequireMint) }
         "mint_aggro"    { return (Test-MintAggro      -HostFile $HostLog -JoinFile $JoinLog) }
+        "mint_aggro_scope_loss" { return (Test-NativeAggroScopeLoss -HostFile $HostLog -JoinFile $JoinLog) }
         "proxy_drift"   { return (Test-ProxyDrift     -JoinFile $JoinLog) }
         "pc_assault"    { return (Test-PcAssault       -HostFile $HostLog -JoinFile $JoinLog) }
         "player_ko"     { return (Test-PlayerKo        -HostFile $HostLog -JoinFile $JoinLog) }
@@ -277,7 +295,7 @@ function Invoke-OneOracle {
         "gear_repickup_dedupe" { return (Test-GearRepickup -HostFile $HostLog -JoinFile $JoinLog `
                                             -GateName "gear_repickup_dedupe" -RequireDedupe) }
         "gear_repickup_recover" { return (Test-GearRepickup -HostFile $HostLog -JoinFile $JoinLog `
-                                            -GateName "gear_repickup_recover" -RequireSiteRecovery) }
+                                            -GateName "gear_repickup_recover" -RequireIdentityRecovery) }
         "world_item_burst" { return (Test-WorldItemBurst -HostFile $HostLog -JoinFile $JoinLog) }
         "world_item_stale" { return (Test-WorldItemStale -HostFile $HostLog -JoinFile $JoinLog) }
         "nested_bag"    { return (Test-NestedBag       -HostFile $HostLog -JoinFile $JoinLog) }
@@ -542,6 +560,7 @@ Export-ModuleMember -Function @(
     "Test-RecruitProbe", "Test-RecruitSync", "Test-RecruitCtl", "Test-RecruitAuthority", "Test-OwnTabReturn",
     "Get-FacRelSeries", "Test-FactionProbe", "Test-FactionSync",
     "Get-GTimeSeries", "Test-TimeProbe", "Test-TimeSync", "Get-SlewSummary",
+    "Test-SaveResumeLineage",
     "Get-SneakSeries", "Test-SneakPose", "Test-SneakDetect",
     "Get-ShackleSeries",
     "Test-SpeedSync",
@@ -560,6 +579,9 @@ Export-ModuleMember -Function @(
     "Test-WorldPickupMirror", "Test-GearRepickup", "Test-NoPhantomPickups", "Test-WorldItemBurst",
     "Test-NestedBag", "Test-DumpAll",
     "Test-ProceduralBeds",
+    "Test-ProceduralRegionDemand",
+    "Test-ProceduralParentLifecycle",
+    "Test-NativeNestRegions",
     "Test-Smoothness", "Test-AnimTruth", "Test-MarchInPlace",
     "Test-SnapRate", "Test-SuppressChurn", "Test-RestFlap",
     "Test-ExistenceParity",

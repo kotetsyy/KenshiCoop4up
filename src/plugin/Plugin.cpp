@@ -48,6 +48,19 @@
 #ifdef KENSHICOOP_HARNESS
 #include "test/Scenario.h" // scenario runner: Harness/Debug builds only (Phase 1)
 #include "game/EngineProbe.h"
+#include "game/NativeWorldItemCensus.h"
+#include "game/NativeEnvironmentRootState.h"
+#include <kenshi/SaveManager.h>
+#include <kenshi/GameData.h>
+#include <kenshi/Globals.h>
+#include <kenshi/gui/ForgottenGUI.h>
+#include <ogre/OgreFastArray.h>
+#include <ogre/OgreRoot.h>
+#include <ogre/OgreFrameStats.h>
+#include <kenshi/gui/NewGameWindow.h>
+#include <kenshi/gui/MessageBoxManager.h>
+#include <mygui/MyGUI_Gui.h>
+#include <mygui/MyGUI_Button.h>
 #endif
 
 namespace {
@@ -74,24 +87,105 @@ coop::Replicator& g_repl    = g_host.repl;
 coop::ProceduralWorldSync& g_procedural = g_host.procedural;
 coop::EnvironmentItemsSync& g_environment = g_host.environment;
 bool environmentItemsEnabled() {
-#ifdef KENSHICOOP_HARNESS
-    static int enabled=-1;
-    if (enabled<0) {
-        const char* value=getenv("KENSHICOOP_ENVIRONMENT_ITEMS");
-        enabled=value && strcmp(value,"1")==0;
-    }
-    return enabled!=0;
-#else
-    return false;
-#endif
+    return g_cfg.environmentItems;
 }
 bool coopEncodeEnvironmentActor(const unsigned int local[5],coop::u32* owner,unsigned int wire[5]) {
-    return g_repl.encodeEnvironmentActor(local,owner,wire);
+    return g_repl.encodeEnvironmentActorAnchor(local,owner,wire);
 }
-bool coopResolveEnvironmentActor(coop::u32 owner,const unsigned int wire[5],unsigned int local[5]) {
-    return g_repl.resolveEnvironmentActor(owner,wire,local);
+bool coopResolveEnvironmentActor(const coop::EnvironmentAnchor& anchor,unsigned int local[5]) {
+    return g_repl.resolveEnvironmentActorAnchor(anchor,local);
 }
 coop::u32        g_tick = 0;
+
+#ifdef KENSHICOOP_HARNESS
+static bool proceduralQueueDiagnosticEnabled();
+enum FrameCostStage {
+    FRAME_COST_native, FRAME_COST_procedural, FRAME_COST_envBindings,
+    FRAME_COST_envUpdate, FRAME_COST_envPickup,
+    FRAME_COST_targets, FRAME_COST_inventory, FRAME_COST_worldItems,
+    FRAME_COST_authority, FRAME_COST_COUNT
+};
+struct FrameCost {
+    unsigned long calls;
+    LONGLONG total, maximum;
+};
+static FrameCost frameCosts[FRAME_COST_COUNT]={};
+static LONGLONG frameCostNow() {
+    if (!proceduralQueueDiagnosticEnabled()) return 0;
+    LARGE_INTEGER now;
+    return QueryPerformanceCounter(&now) ? now.QuadPart : 0;
+}
+static void recordFrameCost(FrameCostStage stage,LONGLONG start) {
+    if (!start) return;
+    const LONGLONG end=frameCostNow();
+    if (end<start) return;
+    FrameCost& cost=frameCosts[stage];
+    const LONGLONG elapsed=end-start;
+    ++cost.calls;cost.total+=elapsed;
+    if (elapsed>cost.maximum) cost.maximum=elapsed;
+}
+// Accumulate every call, not one sampled frame: a 1Hz sample can miss or
+// alias a 250ms ENV scan. Values are inclusive wall time, never render FPS.
+static bool readRenderFrameTimes(float& lastMs,float& averageMs) {
+    __try {
+        const Ogre::Root* root=Ogre::Root::getSingletonPtr();
+        const Ogre::FrameStats* stats=root ? root->getFrameStats() : 0;
+        if (!stats) return false;
+        lastMs=stats->getLastTime();averageMs=stats->getAvgTime();
+        return lastMs>0 && lastMs<60000 && averageMs>0 && averageMs<60000;
+    } __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+static void flushFrameCosts(bool live,coop::u64 world,coop::u32 load) {
+    if (!proceduralQueueDiagnosticEnabled()) return;
+    static LARGE_INTEGER frequency={0};
+    static LONGLONG begin=0;
+    static coop::u64 previousWorld=0;
+    static coop::u32 previousLoad=0,previousOwner=0;
+    static unsigned long loops=0;
+    if (!frequency.QuadPart &&
+        (!QueryPerformanceFrequency(&frequency) || frequency.QuadPart<=0)) return;
+    const LONGLONG now=frameCostNow();
+    const coop::u32 owner=g_net.localId();
+    if (!now || !live || !world || !load || !begin ||
+        world!=previousWorld || load!=previousLoad || owner!=previousOwner) {
+        memset(frameCosts,0,sizeof(frameCosts));loops=0;
+        begin=live && world && load ? now : 0;
+        previousWorld=world;previousLoad=load;previousOwner=owner;
+        return;
+    }
+    ++loops;
+    const double windowMs=(double)(now-begin)*1000.0/(double)frequency.QuadPart;
+    if (windowMs<1000.0) return;
+    static const char* names[FRAME_COST_COUNT]={
+        "native","procedural","envBindings","envUpdate","envPickup",
+        "targets","inventory","worldItems","authority"
+    };
+    char line[1024];
+    float lastMs=0,averageMs=0;
+    const bool renderAvailable=readRenderFrameTimes(lastMs,averageMs);
+    int used=_snprintf(line,sizeof(line)-1,
+        "[frame-cost] owner=%u load=%u loops=%lu wallWindowMs=%.1f "
+        "unit=us format=calls/total/max renderSource=ogre_frame_stats "
+        "renderAvailable=%u renderLastMs=%.3f renderAvgMs=%.3f renderAvgFps=%.2f",
+        owner,load,loops,windowMs,renderAvailable?1:0,lastMs,averageMs,
+        renderAvailable?1000.0f/averageMs:0);
+    for (unsigned i=0;i<FRAME_COST_COUNT && used>0 && used<(int)sizeof(line)-1;++i) {
+        const FrameCost& cost=frameCosts[i];
+        const int n=_snprintf(line+used,sizeof(line)-1-used," %s=%lu/%.1f/%.1f",
+            names[i],cost.calls,(double)cost.total*1000000.0/(double)frequency.QuadPart,
+            (double)cost.maximum*1000000.0/(double)frequency.QuadPart);
+        if (n<0) break;
+        used+=n;
+    }
+    line[sizeof(line)-1]=0;coop::logLine(line);
+    memset(frameCosts,0,sizeof(frameCosts));loops=0;begin=frameCostNow();
+}
+#define COOP_COST_BEGIN(stage) const LONGLONG costBegin_##stage=frameCostNow()
+#define COOP_COST_END(stage) recordFrameCost(FRAME_COST_##stage,costBegin_##stage)
+#else
+#define COOP_COST_BEGIN(stage) ((void)0)
+#define COOP_COST_END(stage) ((void)0)
+#endif
 
 // Last GameWorld seen by the main-loop hook. The F2-panel commands
 // (connect/disconnect) run without a GameWorld argument, but the world is live
@@ -142,15 +236,31 @@ static bool coopScenarioQueryEnvironmentRegion(coop::i32 x,coop::i32 z,coop::u32
 static bool coopScenarioQueryEnvironmentItem(const unsigned int local[5],coop::u64* id,coop::u32* epoch,coop::u32* digest) {
     return environmentItemsEnabled() && g_environment.queryItem(local,id,epoch,digest);
 }
+static bool coopScenarioQueryEnvironmentGroup(const coop::EnvironmentGroupDescriptor& source,
+    coop::u64* id,coop::u32* epoch,coop::u32* digest) {
+    return environmentItemsEnabled() && g_environment.queryGroup(source,id,epoch,digest);
+}
 static bool coopScenarioQueryEnvironmentScope(coop::i32 x,coop::i32 z,coop::u64* world,coop::u32* load,coop::u32* scope) {
     return environmentItemsEnabled() && g_environment.queryScope(x,z,world,load,scope);
 }
+static bool coopScenarioQueryEnvironmentPickupHandoff(const coop::InvXferPacket& expected,
+    const unsigned int expectedOldHand[5],coop::EnvironmentItemPacket& target,
+    coop::EnvironmentItemObject& desired,bool& nativeOperationPending,bool& nativeOperationComplete) {
+    return environmentItemsEnabled() &&
+        g_environment.observePickupHandoff(expected,expectedOldHand,target,desired,nativeOperationPending,nativeOperationComplete);
+}
+static bool coopScenarioQueryEnvironmentHostNativePickup(const coop::InvXferPacket&,
+    const unsigned int oldChildHand[5],coop::InvXferPacket& admitted);
 static bool coopScenarioQueryClaimedActor(const unsigned int local[5],coop::u32* owner,unsigned int canonical[5]) {
     return g_inbound.sawRemoteEntity() && g_repl.queryClaimedActor(local,owner,canonical);
 }
 static bool coopScenarioQueryInventoryRoot(const unsigned int local[5],unsigned int canonical[5]) {
     return g_inbound.sawRemoteEntity() && g_repl.queryScenarioInventoryRoot(g_lastGw,local,canonical);
 }
+static bool coopScenarioQueryBodyBinding(GameWorld*,coop::u64 world,coop::u32 load,
+    const unsigned int local[5],unsigned int canonical[5]);
+static bool coopScenarioQuerySpeedConsensus(GameWorld*,coop::u64 world,coop::u32 load,
+    float* consensus,float* lastApplied,bool* consensusPaused);
 static bool coopScenarioReconnectSession();
 #endif
 
@@ -243,6 +353,7 @@ std::string& g_savePending     = g_session.savePending;
 coop::u32&   g_saveReqId       = g_session.saveReqId;
 bool&        g_bootstrapArmed  = g_session.bootstrapArmed;
 std::string& g_bootstrapName   = g_session.bootstrapName;
+bool         g_bootstrapBakePending = false;
 DWORD&       g_swapStartTick   = g_session.swapStartTick;
 coop::u32&   g_swapHookTicks   = g_session.swapHookTicks;
 bool&        g_loadSuppressOn  = g_session.loadSuppressOn;
@@ -285,7 +396,7 @@ bool            g_scenarioStarted = false;
 DWORD           g_scenarioStartTick = 0;
 unsigned int    g_scenarioTick    = 0;
 DWORD           g_scenarioDoneTick = 0; // !=0 once RESULT logged; begins capture hold
-const DWORD     SCENARIO_HOLD_MS  = 4000; // hold synced state on screen for capture
+bool            g_scenarioAdmissionFailed = false;
 #endif
 
 // "Multiplayer+ (Wanderer x2)" start (dist/mods/KenshiCoop/KenshiCoop.mod). The FCS record
@@ -326,7 +437,7 @@ void startNetworking();
 // to the role actually being played, so the new file is self-contained.
 void logStartupBanner();
 void coopUiConnect(bool isHost, bool useSteam, unsigned long long peerId,
-                   const CoopUiSettings* ui);
+                   const CoopUiSettings* ui, bool reuseSessionSettings = false);
 void coopUiDisconnect();
 void failWorldSync(const char* reason);
 void rememberUiSettings(const CoopUiSettings& ui);
@@ -384,6 +495,11 @@ void warnIfNoPortraits(const std::string& name) {
 // clearing the maps - else a reconnect leaves orphaned duplicates or bakes them
 // into the next save. Falls back to a plain map reset if no world has ticked yet.
 void sessionResetForUi() {
+    coop::engine::abortNativeSaveCompletion();
+    coop::engine::abortEnvironmentLoadedSerialiseAliases();
+    coop::engine::setEnvironmentLoadedSerialiseScope(0,false,0,0);
+    coop::engine::setNativeBootstrapWorldWork(0,false);
+    g_bootstrapBakePending=false;
     g_peerPresent = false;
     g_peerCount = 0;
     g_joinTabClaimed = false;
@@ -420,6 +536,15 @@ void sessionResetForUi() {
 // OWN reload edge, and the synchronous-swap backstop reuses it, so the reset
 // order (repl maps, then inbound queues) is defined in exactly one place.
 void sessionResetForWorldReload() {
+    coop::engine::abortNativeSaveCompletion();
+    coop::engine::abortEnvironmentLoadedSerialiseAliases();
+    coop::engine::setEnvironmentLoadedSerialiseScope(0,false,0,0);
+    coop::engine::setNativeBootstrapWorldWork(0,false);
+    if (g_bootstrapBakePending) {
+        g_bootstrapBakePending=false;
+        g_bootstrapArmed=false;
+        g_bootstrapName.clear();
+    }
     g_repl.resetSession();
     g_procedural.reset();
     g_environment.reset();
@@ -451,16 +576,52 @@ void noteJoinWorldLive() {
 // starting with a peer already connected (mainLoop_hook gameplay-start edge).
 // Host + saveSync + in-game are the caller's responsibility.
 void armConnectPush() {
+    if (g_bootstrapArmed) return;
     char cur[64];
     cur[0] = '\0';
     coop::engine::saveInfo(cur, sizeof(cur), 0, 0);
     std::string name = cur[0] ? cur : "coopresume";
-    g_bootstrapArmed = true;
-    g_bootstrapName  = name;
+    if (environmentItemsEnabled() && name.size()>=coop::SAVE_NAME_LEN) {
+        failWorldSync("[environment] bootstrap save name exceeds the existing 47-byte wire limit");
+        return;
+    }
+    // Publish intent first so the native paused-frame load-work phase runs
+    // before saving, not after SaveManager has already serialized the world.
+    g_bootstrapArmed=true;
+    g_bootstrapName=name;
+    g_bootstrapBakePending=true;
+}
+
+void bakeConnectPushAfterNativeWork(GameWorld* gw) {
+    if (!g_bootstrapBakePending || !g_bootstrapArmed || !g_cfg.isHost ||
+        !g_peerPresent || !coop::engine::gameplayLive(gw)) return;
+    if (hostWaitingForJoinLoad() &&
+        !coop::engine::nativeBootstrapWorldWorkCompleted(gw)) return;
+    // An earlier ordinary save/transfer owns its watch until it settles.
+    if (coop::savexfer::watching() || coop::savexfer::sending() ||
+        coop::engine::saveMgrSignal(0)>0) return;
+    // Completion proves native call ordering only. Alias admission below still
+    // checks all real pending queues, factory/source revisions and lifetimes.
+    g_bootstrapBakePending=false;
+    const std::string name=g_bootstrapName;
+    if (environmentItemsEnabled() &&
+        !coop::engine::beginEnvironmentLoadedSerialiseAliases(gw,name.c_str())) {
+        failWorldSync("[environment] bootstrap saved-item alias capture could not be armed");
+        return;
+    }
+    if (environmentItemsEnabled() &&
+        !coop::engine::beginNativeSaveCompletion(name.c_str(),
+            coop::savexfer::saveFolderFor(name).c_str())) {
+        failWorldSync("[environment] native bootstrap completion observer could not be armed");
+        return;
+    }
     char b[144];
     _snprintf(b, sizeof(b) - 1,
               "[boot] baking save '%s' to push to join on connect", name.c_str());
     b[sizeof(b) - 1] = '\0'; coopLog(b);
+#ifdef KENSHICOOP_HARNESS
+    coop::engine::traceNativeEnvironmentNestsBeforeSave(gw);
+#endif
     if (!coop::engine::saveGameAs(name)) {
         failWorldSync("[boot] connect-push save FAILED to issue");
     }
@@ -549,6 +710,15 @@ void processNetEvents(GameWorld* gw) {
     // Full proxy wipe only when nobody remains. A 3rd/4th player leaving must
     // not despawn the still-connected joins' driven copies.
     if (!leaves.empty() && g_peerCount == 0) {
+        coop::engine::setNativeBootstrapWorldWork(0,false);
+        g_bootstrapBakePending=false;
+        coop::engine::abortNativeSaveCompletion();
+        coop::engine::abortEnvironmentLoadedSerialiseAliases();
+        // The HOST may keep playing solo: retain its completed, current-world
+        // identity projection, but cancel all departed-peer pending work.
+        coop::savexfer::abortAll();
+        g_bootstrapArmed=false;g_bootstrapName.clear();g_savePending.clear();
+        g_loadXferPending.clear();g_loadAfterCommit.clear();g_loadPumpArmTick=0;
         g_repl.clearPeerReplicationState(gw);
         g_inbound.flushWorldState();
     }
@@ -614,6 +784,12 @@ void driveSaveSync() {
     for (unsigned int i = 0; i < nEdges; ++i) {
         std::string name = edges[i].name[0] ? edges[i].name : "coopresume";
         if (g_cfg.isHost) {
+            if (environmentItemsEnabled() && g_bootstrapArmed &&
+                !g_bootstrapBakePending && name!=g_bootstrapName) {
+                coop::engine::abortEnvironmentLoadedSerialiseAliases();
+                failWorldSync("[environment] another save superseded bootstrap item identity capture");
+                return;
+            }
             g_savePending = name;
             coop::savexfer::armWatch(name);
         } else if (edges[i].suppressed && !edges[i].autosave) {
@@ -655,7 +831,17 @@ void driveSaveSync() {
             unsigned int files = 0;
             unsigned __int64 bytes = 0;
             unsigned long waited = 0;
-            int rc = coop::savexfer::tickWatch(&files, &bytes, &waited);
+            coop::savexfer::SaveWatchProof proof=coop::savexfer::WATCH_FILES_CHANGED;
+            if (environmentItemsEnabled() && g_bootstrapArmed && !g_bootstrapBakePending) {
+                bool busy=true,complete=false,failed=false;
+                if (!coop::engine::readNativeSaveCompletion(g_bootstrapName.c_str(),&busy,&complete,&failed) || failed) {
+                    failWorldSync("[environment] named native bootstrap save failed or completion was unreadable");
+                    return;
+                }
+                proof=!busy && complete ? coop::savexfer::WATCH_NATIVE_COMPLETE
+                                        : coop::savexfer::WATCH_WAIT_NATIVE;
+            }
+            int rc = coop::savexfer::tickWatch(&files, &bytes, &waited,proof);
             if (rc == 2) {
                 char error[640];
                 _snprintf(error, sizeof(error) - 1,
@@ -668,12 +854,13 @@ void driveSaveSync() {
                 return; // no LOAD_GO for an absent or unchanged save
             }
             if (rc == 1) {
+                coop::engine::abortNativeSaveCompletion();
                 char b[176];
                 _snprintf(b, sizeof(b) - 1,
                           "[save] QUIESCED kind=settled name='%s' files=%u bytes=%I64u waitMs=%lu",
                           g_savePending.c_str(), files, bytes, waited);
                 b[sizeof(b) - 1] = '\0'; coopLog(b);
-                if (g_bootstrapArmed && g_savePending == g_bootstrapName) {
+                if (g_bootstrapArmed && !g_bootstrapBakePending && g_savePending == g_bootstrapName) {
                     // Connect-push: announce the freshly-baked save with a
                     // LOAD_GO instead of a blind stream. The join loads it
                     // directly if its on-disk copy matches the fingerprint;
@@ -688,6 +875,12 @@ void driveSaveSync() {
                     go.fingerprint = coop::savexfer::folderFingerprint(g_bootstrapName);
                     if (!go.fingerprint) {
                         failWorldSync("[boot] saved world unreadable; LOAD_GO not sent");
+                        return;
+                    }
+                    if (environmentItemsEnabled() &&
+                        !coop::engine::sealEnvironmentLoadedSerialiseAliases(g_lastGw,
+                            g_net.currentWorldToken(),go.loadId,g_bootstrapName.c_str(),go.fingerprint)) {
+                        failWorldSync("[environment] bootstrap saved-item aliases not verified; LOAD_GO not sent");
                         return;
                     }
                     strncpy(go.name, g_bootstrapName.c_str(), sizeof(go.name) - 1);
@@ -1012,16 +1205,26 @@ void failWorldSync(const char* reason) {
     // Keeping peers connected to different worlds is unsafe. End the session,
     // which also clears the private READY wait and releases the host pause.
     coopUiDisconnect();
-    g_panelStartError =
-        "\xD0\x9D\xD0\xB5 \xD1\x83\xD0\xB4\xD0\xB0\xD0\xBB\xD0\xBE\xD1\x81\xD1\x8C "
-        "\xD1\x81\xD0\xBE\xD1\x85\xD1\x80\xD0\xB0\xD0\xBD\xD0\xB8\xD1\x82\xD1\x8C/"
-        "\xD0\xBF\xD0\xB5\xD1\x80\xD0\xB5\xD0\xB4\xD0\xB0\xD1\x82\xD1\x8C "
-        "\xD0\xBC\xD0\xB8\xD1\x80 \xD1\x85\xD0\xBE\xD1\x81\xD1\x82\xD0\xB0. "
-        "\xD0\xA1\xD0\xB5\xD1\x81\xD1\x81\xD0\xB8\xD1\x8F "
-        "\xD0\xBE\xD1\x81\xD1\x82\xD0\xB0\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB0. "
-        "\xD0\x9F\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB5\xD1\x80\xD1\x8C\xD1\x82\xD0\xB5 "
-        "\xD0\xBF\xD1\x83\xD1\x82\xD1\x8C \xD0\xBA \xD1\x81\xD0\xB5\xD0\xB9\xD0\xB2\xD1\x83 "
-        "\xD0\xB8 \xD0\xB6\xD1\x83\xD1\x80\xD0\xBD\xD0\xB0\xD0\xBB KenshiCoop.";
+    if (reason && (strstr(reason, "saved-item") || strstr(reason, "item identity"))) {
+        g_panelStartError =
+            "\xD0\x9C\xD0\xB8\xD1\x80 \xD1\x81\xD0\xBE\xD1\x85\xD1\x80\xD0\xB0\xD0\xBD\xD1\x91\xD0\xBD, \xD0\xBD\xD0\xBE "
+            "\xD0\xBD\xD0\xB5 \xD1\x83\xD0\xB4\xD0\xB0\xD0\xBB\xD0\xBE\xD1\x81\xD1\x8C \xD1\x81\xD0\xB2\xD0\xB5\xD1\x80\xD0\xB8\xD1\x82\xD1\x8C "
+            "\xD0\xBF\xD1\x80\xD0\xB5\xD0\xB4\xD0\xBC\xD0\xB5\xD1\x82\xD1\x8B. "
+            "\xD0\xA1\xD0\xB5\xD1\x81\xD1\x81\xD0\xB8\xD1\x8F "
+            "\xD0\xBE\xD1\x81\xD1\x82\xD0\xB0\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB0. "
+            "\xD0\xA1\xD0\xBC. \xD0\xB6\xD1\x83\xD1\x80\xD0\xBD\xD0\xB0\xD0\xBB KenshiCoop.";
+    } else {
+        g_panelStartError =
+            "\xD0\x9D\xD0\xB5 \xD1\x83\xD0\xB4\xD0\xB0\xD0\xBB\xD0\xBE\xD1\x81\xD1\x8C "
+            "\xD1\x81\xD0\xBE\xD1\x85\xD1\x80\xD0\xB0\xD0\xBD\xD0\xB8\xD1\x82\xD1\x8C/"
+            "\xD0\xBF\xD0\xB5\xD1\x80\xD0\xB5\xD0\xB4\xD0\xB0\xD1\x82\xD1\x8C "
+            "\xD0\xBC\xD0\xB8\xD1\x80 \xD1\x85\xD0\xBE\xD1\x81\xD1\x82\xD0\xB0. "
+            "\xD0\xA1\xD0\xB5\xD1\x81\xD1\x81\xD0\xB8\xD1\x8F "
+            "\xD0\xBE\xD1\x81\xD1\x82\xD0\xB0\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB0. "
+            "\xD0\x9F\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB5\xD1\x80\xD1\x8C\xD1\x82\xD0\xB5 "
+            "\xD0\xBF\xD1\x83\xD1\x82\xD1\x8C \xD0\xBA \xD1\x81\xD0\xB5\xD0\xB9\xD0\xB2\xD1\x83 "
+            "\xD0\xB8 \xD0\xB6\xD1\x83\xD1\x80\xD0\xBD\xD0\xB0\xD0\xBB KenshiCoop.";
+    }
 }
 
 const char* netPhaseTag(coop::NetPhase p) {
@@ -1080,6 +1283,9 @@ CoopUiWorldPhase panelWorldPhase(const coop::NetStatus& ns) {
         if (g_swapStartTick != 0) return COOP_WORLD_LOADING;
         if (g_bootstrapArmed || !g_loadXferPending.empty())
             return COOP_WORLD_PREPARING;
+        if (!g_procedural.allLoadedRegionsReady() ||
+            (environmentItemsEnabled() && !g_environment.allLoadedRegionsReady()))
+            return COOP_WORLD_WAITING;
         return COOP_WORLD_READY;
     }
     if (g_session.worldSyncFailed) return COOP_WORLD_FAILED;
@@ -1111,15 +1317,17 @@ void fillPanelPlayers(CoopUiSnapshot& ps, const coop::NetStatus& ns) {
         if (p.local) {
             strncpy(p.name, g_cfg.playerName.c_str(), sizeof(p.name) - 1);
             p.worldReadyKnown = ps.worldPhase != COOP_WORLD_NONE;
-            p.worldReady = g_cfg.isHost ? (g_gameStarted && g_swapStartTick == 0)
-                                       : ps.worldPhase == COOP_WORLD_READY;
+            p.worldReady = ps.worldPhase == COOP_WORLD_READY;
         } else {
             g_net.copyPeerName(id, p.name, sizeof(p.name));
-            // The join acknowledges the completed load, not just the transfer.
+            // A completed bootstrap load cannot certify a newly streamed
+            // area's current catalogue or its peer acknowledgement.
             if (g_cfg.isHost && g_session.expectedLoadId[id] != 0) {
                 p.worldReadyKnown = true;
                 p.worldReady = g_repl.peerReadyLoadId(id) == g_session.expectedLoadId[id] &&
-                               g_session.proceduralReadyLoad[id]==g_session.expectedLoadId[id];
+                               g_session.proceduralReadyLoad[id]==g_session.expectedLoadId[id] &&
+                               g_procedural.peerReady(id) &&
+                               (!environmentItemsEnabled() || g_environment.peerReady(id));
             }
         }
     }
@@ -1321,6 +1529,355 @@ std::string panelDiagnostics(const CoopUiSnapshot& ps, const coop::NetStatus& ns
     return r;
 }
 
+#ifdef KENSHICOOP_HARNESS
+bool ordinaryCaptionStarts(const MyGUI::UString& text, const char* prefix,
+                           bool ignoreCase = false) {
+    for (size_t i = 0; prefix[i]; ++i) {
+        if (i >= text.size()) return false;
+        unsigned int actual = text[i], expected = (unsigned char)prefix[i];
+        if (ignoreCase) {
+            if (actual >= 'A' && actual <= 'Z') actual += 'a' - 'A';
+            if (expected >= 'A' && expected <= 'Z') expected += 'a' - 'A';
+        }
+        if (actual != expected) return false;
+    }
+    return true;
+}
+
+MyGUI::Button* ordinaryNativeButton(MyGUI::Widget* root, const char* caption,
+                                   const char* requiredMessage) {
+    MyGUI::Widget* pending[1024];
+    size_t next = 0, count = 1;
+    pending[0] = root;
+    bool message = requiredMessage == 0;
+    const size_t captionLength = std::strlen(caption);
+    MyGUI::Button* result = 0;
+    while (next < count) {
+        MyGUI::Widget* widget = pending[next++];
+        if (!widget || !widget->getInheritedVisible()) continue;
+        MyGUI::TextBox* text = widget->castType<MyGUI::TextBox>(false);
+        if (requiredMessage && text &&
+            ordinaryCaptionStarts(text->getCaption(), requiredMessage)) message = true;
+        MyGUI::Button* button = widget->castType<MyGUI::Button>(false);
+        if (button && button->getCaption().size() == captionLength &&
+            ordinaryCaptionStarts(button->getCaption(), caption, true)) {
+            bool enabled = true;
+            for (MyGUI::Widget* ancestor = button; ancestor; ancestor = ancestor->getParent())
+                if (!ancestor->getEnabled()) { enabled = false; break; }
+            if (enabled) {
+                if (result) return 0;
+                result = button;
+            }
+        }
+        const size_t children = widget->getChildCount();
+        for (size_t child = 0; child < children; ++child) {
+            if (count == sizeof(pending) / sizeof(pending[0])) return 0;
+            pending[count++] = widget->getChildAt(child);
+        }
+    }
+    return message ? result : 0;
+}
+
+MyGUI::Button* ordinaryEditorConfirmButton() {
+    if (!::gui || !::gui->characterEditor) return 0;
+    return ordinaryNativeButton(::gui->characterEditor->mMainWidget, "Confirm", 0);
+}
+
+MyGUI::Button* ordinaryNewCharacterWarningYes(
+    MyGUI::Widget* const* before, size_t beforeCount) {
+    MyGUI::Button* result = 0;
+    MyGUI::EnumeratorWidgetPtr roots = MyGUI::Gui::getInstance().getEnumerator();
+    while (roots.next()) {
+        MyGUI::Widget* root = roots.current();
+        bool existed = false;
+        for (size_t i = 0; i < beforeCount; ++i)
+            if (before[i] == root) { existed = true; break; }
+        if (existed) continue;
+        MyGUI::Button* yes = ordinaryNativeButton(root, "Yes",
+            "There are other characters whose appearance");
+        if (yes) {
+            if (result) return 0;
+            result = yes;
+        }
+    }
+    return result;
+}
+
+#if defined(KENSHICOOP_NET_DIAG)
+// Offline diagnostics use the ordinary command channel, never a network load.
+bool offlineRestoreDiagnostic() {
+    const char* value = getenv("KENSHICOOP_HARNESS_OFFLINE_RESTORE");
+    return value && strcmp(value, "1") == 0;
+}
+std::string g_offlineRestoreSave;
+unsigned int g_offlineRestoreSequence = 0, g_offlineRestoreGeneration = 0;
+DWORD g_offlineRestoreIssued = 0;
+bool g_offlineRestorePumped = false;
+
+bool offlineRestoreIdle() {
+    return !g_net.isRunning() && !g_peerPresent && !g_peerCount &&
+        !g_session.worldLoadIssued && !g_session.pendingReadyLoadId &&
+        !g_session.readyLoadId && !g_session.worldFromHost &&
+        !g_bootstrapArmed && g_savePending.empty() &&
+        g_loadXferPending.empty() && g_loadAfterCommit.empty() &&
+        !coop::savexfer::receiving() && !coop::savexfer::sending() &&
+        !coop::savexfer::watching();
+}
+
+bool offlineRestoreSaveExists(const char* name) {
+    const size_t length = strlen(name);
+    if (!length || length > 80) return false;
+    for (size_t i = 0; i < length; ++i)
+        if (!((name[i] >= 'a' && name[i] <= 'z') ||
+              (name[i] >= 'A' && name[i] <= 'Z') ||
+              (name[i] >= '0' && name[i] <= '9') ||
+              name[i] == '-' || name[i] == '_')) return false;
+    const std::string folder = coop::savexfer::saveFolderFor(name);
+    const DWORD attributes = GetFileAttributesA(folder.c_str());
+    const DWORD quick = GetFileAttributesA((folder + "\\quick.save").c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES &&
+        (attributes & FILE_ATTRIBUTE_DIRECTORY) &&
+        !(attributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+        quick != INVALID_FILE_ATTRIBUTES &&
+        !(quick & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT));
+}
+
+// Called only after native work at the title/end-of-tick safe point. No world
+// pointer is read after execute(), which can synchronously destroy that world.
+void tickOfflineRestore(GameWorld* gw) {
+    if (!offlineRestoreDiagnostic() || g_offlineRestoreSave.empty()) return;
+    const char* event = 0;
+    if (!offlineRestoreIdle()) {
+        event = "ABORT_SESSION";
+    } else if (!g_offlineRestoreIssued) {
+        if (!coop::engine::savesReady() || coop::engine::saveMgrSignal(0) != 0)
+            event = "REJECT_BUSY";
+        else if (!offlineRestoreSaveExists(g_offlineRestoreSave.c_str()) ||
+                 !coop::engine::loadSave(g_offlineRestoreSave))
+            event = "LOAD_FAILED";
+        else {
+            g_offlineRestoreIssued = GetTickCount();
+            event = "LOAD_ISSUED";
+        }
+    } else if (coop::engine::saveMgrSignal(0) == 2 &&
+               !g_swapStartTick && !g_offlineRestorePumped &&
+               GetTickCount() - g_offlineRestoreIssued >= LOAD_PUMP_GRACE_MS) {
+        g_offlineRestorePumped = true;
+        const bool ok = coop::engine::saveMgrExecute();
+        if (ok && coop::engine::saveMgrSignal(0) != 2)
+            sessionResetForWorldReload();
+        event = ok ? "EXECUTE_RETURN" : "EXECUTE_FAILED";
+    } else if (gw && !g_swapStartTick && coop::engine::saveMgrSignal(0) == 0 &&
+               coop::engine::groundItemIdentityGeneration() != g_offlineRestoreGeneration &&
+               coop::engine::gameplayLive(gw)) {
+        event = "WORLD_LIVE";
+    }
+    if (!event) return;
+    char line[384];
+    _snprintf(line, sizeof(line)-1,
+        "OFFLINE_RESTORE seq=%u event=%s save=%s identityGeneration=%u previousGeneration=%u networkRunning=%d poseAccepted=0",
+        g_offlineRestoreSequence, event, g_offlineRestoreSave.c_str(),
+        coop::engine::groundItemIdentityGeneration(), g_offlineRestoreGeneration,
+        g_net.isRunning() ? 1 : 0);
+    line[sizeof(line)-1] = 0; coopLog(line);
+    if (strcmp(event, "LOAD_ISSUED") && strcmp(event, "EXECUTE_RETURN"))
+        g_offlineRestoreSave.clear();
+}
+#endif
+
+// Explicitly opted-in, MAIN-only native/UI input for ordinary-start regression
+// runs, plus NET_DIAG offline existing-save loads. No READY shortcuts.
+void driveOrdinaryBootstrap(const CoopUiSnapshot& state) {
+    static char path[MAX_PATH] = {};
+    static bool initialized = false;
+    static DWORD lastPoll = 0;
+    static unsigned int lastSequence = 0;
+    static int lastLive = -1, lastPhase = -1, lastWorldPhase = -1;
+    static int lastEditor = -1, lastPairedReady = -1;
+    if (!initialized) {
+        initialized = true;
+        DWORD n = GetEnvironmentVariableA("KENSHICOOP_ORDINARY_BOOTSTRAP_FILE",
+                                         path, sizeof(path));
+        if (!n || n >= sizeof(path)) path[0] = 0;
+    }
+    if (!path[0] || !g_cfg.save.empty() || g_cfg.autoConnect ||
+        !g_cfg.scenario.empty() || g_cfg.testSeconds) return;
+    const DWORD now = GetTickCount();
+    if (now - lastPoll < 100) return;
+    lastPoll = now;
+    const int editor = ordinaryEditorConfirmButton() ? 1 : 0;
+    int pairedReady = !g_cfg.isHost && state.running && state.peerPresent &&
+        state.worldPhase == COOP_WORLD_READY ? 1 : 0;
+    if (g_cfg.isHost) {
+        unsigned int peers = 0;
+        bool allReady = true;
+        for (int i = 0; i < state.playerCount && i < 4; ++i) {
+            const CoopUiPlayer& player = state.players[i];
+            if (player.local) continue;
+            ++peers;
+            if (!player.worldReadyKnown || !player.worldReady) allReady = false;
+        }
+        pairedReady = state.running && peers && allReady ? 1 : 0;
+    }
+    if (lastLive != (int)g_gameStarted || lastPhase != state.phase ||
+        lastWorldPhase != state.worldPhase || lastEditor != editor ||
+        lastPairedReady != pairedReady) {
+        lastLive = g_gameStarted ? 1 : 0;
+        lastPhase = state.phase;
+        lastWorldPhase = state.worldPhase;
+        lastEditor = editor;
+        lastPairedReady = pairedReady;
+        char b[384];
+        _snprintf(b, sizeof(b)-1,
+            "ORDINARY_BOOTSTRAP STATE live=%d identityGeneration=%u phase=%d worldPhase=%d editorReady=%d pairedReady=%d loadId=%u readyLoadId=%u saveEmpty=1 autoconnect=0 scenarioEmpty=1 testSeconds=0",
+            lastLive, coop::engine::groundItemIdentityGeneration(),
+            lastPhase, lastWorldPhase, editor, pairedReady,
+            g_cfg.isHost ? g_loadIdOut : g_session.pendingReadyLoadId,
+            g_session.readyLoadId);
+        b[sizeof(b)-1] = 0; coopLog(b);
+    }
+    FILE* file = fopen(path, "rb");
+    if (!file) return;
+    char request[256];
+    const size_t count = fread(request, 1, sizeof(request)-1, file);
+    const bool complete = !ferror(file) && feof(file);
+    fclose(file);
+    if (!complete || !count) return;
+    request[count] = 0;
+    unsigned int sequence = 0;
+    char action[32] = {}, argument[96] = {}, extra = 0;
+    const int fields = sscanf(request, "%u %31s %95s %c",
+                              &sequence, action, argument, &extra);
+    if (fields < 2 || sequence != lastSequence + 1) return;
+    lastSequence = sequence;
+    bool issued = false;
+#if defined(KENSHICOOP_NET_DIAG)
+    if (fields == 3 && strcmp(action, "LOAD_SAVE") == 0) {
+        issued = offlineRestoreDiagnostic() && offlineRestoreIdle() &&
+            !g_scenario && !g_scenarioStarted && !g_scenarioDoneTick &&
+            (!::gui || !::gui->characterEditor) &&
+            g_offlineRestoreSave.empty() && !g_swapStartTick &&
+            !g_loadPumpArmTick && coop::engine::savesReady() &&
+            coop::engine::saveMgrSignal(0) == 0 &&
+            offlineRestoreSaveExists(argument);
+        if (issued) {
+            g_offlineRestoreSave = argument;
+            g_offlineRestoreSequence = sequence;
+            g_offlineRestoreGeneration = coop::engine::groundItemIdentityGeneration();
+            g_offlineRestoreIssued = 0;
+            g_offlineRestorePumped = false;
+        }
+    } else if (fields == 2 && strcmp(action, "NEST_RESTORE_OFF") == 0) {
+        issued = SetEnvironmentVariableA("KENSHICOOP_ENV_NEST_RESTORE_SAVED_Y", "0") != 0;
+        if (issued) coopLog("ORDINARY_BOOTSTRAP NEST_RESTORE_OFF savedY=0");
+    } else
+#endif
+    if (fields == 2 && strcmp(action, "ARM_ENVIRONMENT_VISIT") == 0 &&
+        !g_gameStarted && !g_net.isRunning() && !g_scenario &&
+        !g_scenarioStarted && !g_scenarioDoneTick) {
+        // Observe a real NEWGAME/ordinary UI connection using the existing
+        // strict scenario. Do not reset its native gameplay admission clock
+        // or turn this into autoload/autoconnect.
+        g_scenario = coop::makeScenario("environment_items_full_room_visit");
+        issued = g_scenario != 0;
+        if (issued)
+            coopLog("ORDINARY_BOOTSTRAP SCENARIO_ARMED environment_items_full_room_visit beforeGameplay=1 admissionClockReset=0");
+    } else if (fields == 3 && strcmp(action, "NEW_GAME") == 0 &&
+        !g_gameStarted && !g_net.isRunning() && g_cfg.isHost &&
+        coop::engine::groundItemIdentityGeneration()) {
+        typedef TitleScreen* (__fastcall* TitleFn)();
+        typedef void (__fastcall* WindowFn)(NewGameWindow*, MyGUI::Widget*);
+        typedef SaveManager* (__fastcall* GetFn)();
+        TitleFn titleGet = (TitleFn)KenshiLib::GetRealAddress(&TitleScreen::getSingleton);
+        WindowFn show = (WindowFn)KenshiLib::GetRealAddress(&NewGameWindow::showWindow);
+        WindowFn next = (WindowFn)KenshiLib::GetRealAddress(&NewGameWindow::nextStart);
+        WindowFn start = (WindowFn)KenshiLib::GetRealAddress(&NewGameWindow::newGameStart);
+        GetFn get = (GetFn)KenshiLib::GetRealAddress(&SaveManager::getSingleton);
+        SaveManager* manager = get ? get() : 0;
+        TitleScreen* title = titleGet ? titleGet() : 0;
+        NewGameWindow* window = title ? title->newGameWindow : 0;
+        if (manager && !manager->signal && window && show && next && start) {
+            show(window, 0); // native title-menu selector setup
+            const size_t count = window->startsData.size();
+            if (count && count <= 256 && window->currentStart >= 0 &&
+                (size_t)window->currentStart < count) {
+                for (size_t step = 0; step < count; ++step) {
+                    if (window->startsData.size() != count) break;
+                    const int selected = window->currentStart;
+                    if (selected < 0 || (size_t)selected >= count ||
+                        !window->startsData[selected]) break;
+                    if (window->startsData[selected]->stringID == argument) {
+                        const std::string selectedId = window->startsData[selected]->stringID;
+                        start(window, 0); // native selected-start callback, once
+                        issued = manager->signal == SaveManager::NEWGAME;
+                        char b[256];
+                        _snprintf(b, sizeof(b)-1,
+                            "ORDINARY_BOOTSTRAP NATIVE_NEW_GAME startId=%s signal=%d currentSave='%s' identityGeneration=%u",
+                            selectedId.c_str(), manager->signal, manager->currentGame.c_str(),
+                            coop::engine::groundItemIdentityGeneration());
+                        b[sizeof(b)-1] = 0; coopLog(b);
+                        break;
+                    }
+                    next(window, 0);
+                }
+            }
+        }
+    } else if (fields == 2 && strcmp(action, "ACCEPT_CHARACTER") == 0 &&
+               ::gui && ::gui->characterEditor && !g_net.isRunning()) {
+        MyGUI::Button* confirm = ordinaryEditorConfirmButton();
+        typedef bool (__cdecl* HasModalFn)();
+        MyGUI::Gui* nativeGui = MyGUI::Gui::getInstancePtr();
+        HasModalFn hasModal = (HasModalFn)KenshiLib::GetRealAddress(
+            &MessageBoxManager::hasModalMessage);
+        MyGUI::Widget* rootsBefore[128];
+        size_t beforeCount = 0;
+        bool rootsComplete = nativeGui != 0;
+        if (nativeGui) {
+            MyGUI::EnumeratorWidgetPtr roots = nativeGui->getEnumerator();
+            while (roots.next()) {
+                if (beforeCount == sizeof(rootsBefore) / sizeof(rootsBefore[0])) {
+                    rootsComplete = false; break;
+                }
+                rootsBefore[beforeCount++] = roots.current();
+            }
+        }
+        if (confirm && hasModal && rootsComplete && !hasModal()) {
+            CharacterEditWindow* editor = ::gui->characterEditor;
+            char editorProbe[192];
+            _snprintf(editorProbe, sizeof(editorProbe)-1,
+                "ORDINARY_BOOTSTRAP CHARACTER_EDITOR nativeConfirmEnabled=1 raceDataPresent=%d entityUpdated=%d updatePending=%d selected=%d",
+                editor->raceData ? 1 : 0, editor->characterEntityUpdated ? 1 : 0,
+                editor->requestUpdateLiveObject ? 1 : 0, editor->currentCharacterIdx);
+            editorProbe[sizeof(editorProbe)-1] = 0; coopLog(editorProbe);
+            confirm->eventMouseButtonClick(confirm); // real enabled native Confirm button
+            issued = true;
+            // Only acknowledge the specific warning newly created by Confirm;
+            // native validation errors are not dismissed or converted to READY.
+            if (::gui && ::gui->characterEditor == editor && hasModal()) {
+                MyGUI::Button* yes = ordinaryNewCharacterWarningYes(rootsBefore, beforeCount);
+                if (yes) yes->eventMouseButtonClick(yes);
+                coopLog(yes
+                    ? "ORDINARY_BOOTSTRAP CHARACTER_WARNING nativeYesButton=1 invoked=1"
+                    : "ORDINARY_BOOTSTRAP CHARACTER_WARNING nativeYesButton=1 invoked=0");
+            }
+        }
+    } else if (fields == 2 && strcmp(action, "CONNECT") == 0 &&
+               !g_net.isRunning() && (!g_cfg.isHost || g_gameStarted) &&
+               (!::gui || !::gui->characterEditor)) {
+        typedef int (__cdecl* StartFn)(int, int);
+        HMODULE module = GetModuleHandleA("KenshiCoopUI.dll");
+        StartFn start = module ? (StartFn)GetProcAddress(
+            module, "KenshiCoopUI_HarnessStart") : 0;
+        issued = start && start(state.isHost, state.transportSel == 0 ? 1 : 0) != 0;
+    }
+    char b[192];
+    _snprintf(b, sizeof(b)-1,
+        "ORDINARY_BOOTSTRAP COMMAND seq=%u action=%s result=%s",
+        sequence, action, issued ? "ISSUED" : "REJECT");
+    b[sizeof(b)-1] = 0; coopLog(b);
+}
+#endif
+
 // Co-op session panel (F2) + status banner, both drawn by the optional
 // KenshiCoopUI.dll. Interactive sessions only - the unattended harness
 // (scenario / self-exit timer) never touches the panel, and keeping the GUI
@@ -1463,6 +2020,9 @@ void coopPanelDrive() {
 
     CoopUiCommand cmd;
     coop::uimodule::tick(&ps, &cmd);
+#ifdef KENSHICOOP_HARNESS
+    driveOrdinaryBootstrap(ps);
+#endif
     cmd.settings.udpIp[sizeof(cmd.settings.udpIp) - 1] = '\0';
     cmd.settings.playerName[sizeof(cmd.settings.playerName) - 1] = '\0';
     switch (cmd.kind) {
@@ -1777,10 +2337,11 @@ void tickHostRearm(GameWorld* gw) {
 void tickScenarioHold() {
 #ifdef KENSHICOOP_HARNESS
     if (g_scenario && g_scenarioDoneTick != 0) {
-        if (GetTickCount() - g_scenarioDoneTick >= SCENARIO_HOLD_MS) {
+        const DWORD holdMs = g_scenario->completionHoldMs();
+        if (GetTickCount() - g_scenarioDoneTick >= holdMs) {
             char line[128];
             _snprintf(line,sizeof(line)-1,"[test] SELF-EXIT reason=scenario_verdict passed=%d holdMs=%u",
-                g_scenario->passed()?1:0,(unsigned int)SCENARIO_HOLD_MS);
+                !g_scenarioAdmissionFailed && g_scenario->passed()?1:0,(unsigned int)holdMs);
             line[sizeof(line)-1]=0;coopLog(line);
             coop::logClose();
             TerminateProcess(GetCurrentProcess(), 0);
@@ -1807,7 +2368,7 @@ static coop::SyncContext replCtx(GameWorld* gw) {
 void tickReplicatePublish(GameWorld* gw, bool worldLive) {
     if (worldLive) {
         coop::engine::logLoadedGroundItems(gw);
-        g_repl.ingest(g_inbound);
+        g_repl.ingest(gw,g_inbound);
         // Phase 4a: drain received container-contents snapshots into the per-container
         // cache (reconciled after the engine tick by applyInventories).
         g_repl.ingestInv(g_inbound);
@@ -1970,13 +2531,50 @@ void tickCoordinatedSaveLoad(GameWorld* gw) {
 }
 
 void tickProceduralWorld(GameWorld* gw,bool worldLive) {
+#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
+    coop::engine::NativeEmptyNestReadFrame rootReadFrame(worldLive?gw:0);
+#endif
     const coop::u32 load=g_cfg.isHost ? g_loadIdOut :
         (g_session.pendingReadyLoadId ? g_session.pendingReadyLoadId : g_session.readyLoadId);
+    COOP_COST_BEGIN(procedural);
     g_procedural.update(gw,g_net,g_inbound,g_cfg.isHost,load,
         worldLive && (g_cfg.isHost || g_session.proceduralLive));
-    if (environmentItemsEnabled())
+    COOP_COST_END(procedural);
+    // Actor/load scopes were installed before the native tick. Capture and
+    // reconciliation run after its real background-work wait, never before it.
+    if (environmentItemsEnabled()) {
+        COOP_COST_BEGIN(envBindings);
+        g_repl.beginEnvironmentActorBindings();
+        COOP_COST_END(envBindings);
+        COOP_COST_BEGIN(envUpdate);
         g_environment.update(gw,g_net,g_inbound,g_cfg.isHost,g_net.localId(),
             g_net.currentWorldToken(),load,worldLive && (g_cfg.isHost || g_session.proceduralLive));
+        COOP_COST_END(envUpdate);
+        // Scope retirement revokes native pickup authority before the following
+        // engine tick; the post-engine pump also applies resulting commits.
+        COOP_COST_BEGIN(envPickup);
+        g_repl.updateEnvironmentPickups(gw,g_net,g_cfg.invSync);
+        COOP_COST_END(envPickup);
+    }
+#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
+    if (worldLive)
+        coop::engine::traceNativeEnvironmentNestRegistry(gw,"post_native");
+#endif
+    if (!g_cfg.isHost && g_session.pendingReadyLoadId) {
+        static DWORD lastBlockerLog=0;
+        const DWORD now=GetTickCount();
+        if (now-lastBlockerLog>=5000u) {
+            lastBlockerLog=now;
+            coop::i32 bx=0,bz=0;
+            const char* env=environmentItemsEnabled()?g_environment.readinessBlocker(&bx,&bz):"disabled";
+            char b[256];
+            _snprintf(b,sizeof(b)-1,
+                "[boot] READY-WAIT loadId=%u live=%d issued=%d procedural=%d environment=%s region=%d,%d",
+                (unsigned)g_session.pendingReadyLoadId,g_session.proceduralLive?1:0,
+                g_session.pendingReadyLoadIssued?1:0,g_procedural.allLoadedRegionsReady()?1:0,env,(int)bx,(int)bz);
+            b[sizeof(b)-1]='\0'; coopLog(b);
+        }
+    }
     if (!g_cfg.isHost && g_session.proceduralLive && g_session.pendingReadyLoadId &&
         g_session.pendingReadyLoadIssued && g_procedural.allLoadedRegionsReady() &&
         (!environmentItemsEnabled() || g_environment.allLoadedRegionsReady())) {
@@ -1996,17 +2594,48 @@ void tickProceduralWorld(GameWorld* gw,bool worldLive) {
 // Scenario onStart (harness) fires once, BEFORE the engine tick, so a host-issued
 // move order takes effect this frame.
 //
-// PEER-READY ARMING: the scenario clock does NOT start at gameplay start - it
-// starts when this client first receives a peer's owned-entity batch
-// (Inbound::sawRemoteEntity). On the HOST that flips true exactly when the JOIN
-// is loaded + streaming, so every scripted host action (orders, kills, item adds
-// - all timed off ctx.elapsedMs) happens with the join watching, instead of
-// racing its load screen. On the JOIN the host's stream is already arriving by
-// the time it reaches gameplay, so it arms ~immediately - which also aligns both
-// clients' scenario clocks to roughly the same wall moment. Fallback: arm anyway
-// after scenarioArmTimeoutMs of gameplay (peer never connected / host-only
-// diagnostics); 0 = arm immediately (spike runs).
+// Legacy diagnostics arm on an entity witness OR timeout. Paired-world cases
+// opt into current completed-world admission; timeout then means terminal FAIL.
+// Pre-arm fixture preparation still runs while native gameplay is safe.
 #ifdef KENSHICOOP_HARNESS
+bool scenarioPairedSessionReady(const coop::ScenarioContext& ctx,const coop::NetStatus& ns) {
+    // Current transport/membership/completed-load scalars only. Regional
+    // reconciliation and native gameplay safety remain separate gates.
+    if (!g_net.isRunning() || !ctx.worldToken || !ctx.loadId) return false;
+    if (ns.host!=ctx.isHost || ctx.localId>=coop::MAX_PLAYERS ||
+        !(ns.memberMask & (1u<<ctx.localId))) return false;
+    if (!ctx.isHost)
+        return ctx.localId!=0 && ns.phase==coop::NET_CONNECTED &&
+            (ns.memberMask&1u) &&
+            g_session.worldFromHost && g_session.proceduralLive &&
+            g_session.readyLoadId==ctx.loadId && !g_session.pendingReadyLoadId &&
+            !g_session.pendingReadyLoadIssued;
+    if (ctx.localId!=0 || ns.phase!=coop::NET_LISTENING || g_bootstrapArmed) return false;
+    bool havePeer=false;
+    for (coop::u32 id=1;id<coop::MAX_PLAYERS;++id) {
+        if (!(ns.memberMask&(1u<<id))) continue;
+        havePeer=true;
+        if (!g_session.connected[id] || !g_session.expectedLoadId[id] ||
+            g_session.expectedLoadId[id]!=ctx.loadId ||
+            g_repl.peerReadyLoadId(id)!=ctx.loadId) return false;
+    }
+    return havePeer;
+}
+
+bool scenarioPairedWorldReady(const coop::ScenarioContext& ctx,const coop::NetStatus& ns) {
+    if (!ctx.gameplayLive || !ctx.peerReady || !ctx.pairedSessionReady ||
+        !g_procedural.allLoadedRegionsReady() ||
+        (environmentItemsEnabled() && !g_environment.allLoadedRegionsReady())) return false;
+    if (ctx.isHost) {
+        for (coop::u32 id=1;id<coop::MAX_PLAYERS;++id) {
+            if (!(ns.memberMask&(1u<<id))) continue;
+            if (!g_procedural.peerReady(id) ||
+                (environmentItemsEnabled() && !g_environment.peerReady(id))) return false;
+        }
+    }
+    return true;
+}
+
 void initializeScenarioContext(coop::ScenarioContext& ctx,GameWorld* gw,unsigned long elapsed,
                                unsigned int tick,bool peerReady) {
     ctx.gw=gw;ctx.isHost=g_cfg.isHost;ctx.localId=g_net.localId();
@@ -2014,50 +2643,129 @@ void initializeScenarioContext(coop::ScenarioContext& ctx,GameWorld* gw,unsigned
     ctx.loadId=g_cfg.isHost ? g_loadIdOut :
         (g_session.pendingReadyLoadId ? g_session.pendingReadyLoadId : g_session.readyLoadId);
     ctx.elapsedMs=elapsed;ctx.tick=tick;ctx.peerReady=peerReady;
+    ctx.scenarioStartTick=g_scenarioStartTick;
+    ctx.gameplayLive=gw && !g_swapStartTick && !g_loadPumpArmTick &&
+        coop::engine::gameplayLive(gw);
+    ctx.hostLoadNativeLive=ctx.gameplayLive && ctx.worldToken && ctx.loadId &&
+        (ctx.isHost || (g_session.proceduralLive &&
+            ((g_session.pendingReadyLoadIssued && g_session.pendingReadyLoadId==ctx.loadId) ||
+             (g_session.worldFromHost && !g_session.pendingReadyLoadId &&
+              !g_session.pendingReadyLoadIssued && g_session.readyLoadId==ctx.loadId))));
+    ctx.pairedSessionReady=false;ctx.pairedWorldReady=false;
+    if (g_scenario && g_scenario->requiresPairedWorld()) {
+        coop::NetStatus ns;g_net.copyStatus(&ns);
+        ctx.pairedSessionReady=scenarioPairedSessionReady(ctx,ns);
+        ctx.pairedWorldReady=scenarioPairedWorldReady(ctx,ns);
+    }
     ctx.pickMintedProxy=&coopScenarioPickMintedProxy;
     ctx.queryItemWitness=&coopScenarioQueryItemWitness;
     ctx.queryProceduralBed=&coopScenarioQueryProceduralBed;
     ctx.queryProceduralRegion=&coopScenarioQueryProceduralRegion;
     ctx.queryEnvironmentRegion=&coopScenarioQueryEnvironmentRegion;
     ctx.queryEnvironmentItem=&coopScenarioQueryEnvironmentItem;
+    ctx.queryEnvironmentGroup=&coopScenarioQueryEnvironmentGroup;
     ctx.queryEnvironmentScope=&coopScenarioQueryEnvironmentScope;
+    ctx.queryEnvironmentPickupHandoff=&coopScenarioQueryEnvironmentPickupHandoff;
+    ctx.queryEnvironmentHostNativePickup=&coopScenarioQueryEnvironmentHostNativePickup;
     ctx.queryClaimedActor=&coopScenarioQueryClaimedActor;
     ctx.queryInventoryRoot=&coopScenarioQueryInventoryRoot;
+    ctx.queryBodyBinding=&coopScenarioQueryBodyBinding;
+    ctx.querySpeedConsensus=&coopScenarioQuerySpeedConsensus;
     ctx.reconnectSession=&coopScenarioReconnectSession;
+}
+
+static bool coopScenarioQueryEnvironmentHostNativePickup(const coop::InvXferPacket& expected,
+    const unsigned int oldChildHand[5],coop::InvXferPacket& admitted) {
+    coop::ScenarioContext current;
+    initializeScenarioContext(current,g_lastGw,0,0,g_inbound.sawRemoteEntity());
+    return environmentItemsEnabled() && current.isHost && current.hostLoadNativeLive &&
+        current.pairedSessionReady && current.worldToken==expected.worldToken &&
+        current.loadId==expected.worldLoadId &&
+        g_repl.queryScenarioEnvironmentHostNativePickup(current.gw,expected,oldChildHand,admitted);
+}
+
+static bool coopScenarioQueryBodyBinding(GameWorld* gw,coop::u64 world,coop::u32 load,
+    const unsigned int local[5],unsigned int canonical[5]) {
+    // Rebuild admission from the live session, not a cached scenario identity.
+    coop::ScenarioContext current;
+    initializeScenarioContext(current,g_lastGw,0,0,g_inbound.sawRemoteEntity());
+    return gw && gw==current.gw && world && load &&
+        current.gameplayLive && current.pairedWorldReady &&
+        current.worldToken==world && current.loadId==load &&
+        g_repl.queryScenarioBodyBinding(gw,local,canonical);
+}
+
+static bool coopScenarioQuerySpeedConsensus(GameWorld* gw,coop::u64 world,coop::u32 load,
+    float* consensus,float* lastApplied,bool* consensusPaused) {
+    coop::ScenarioContext current;
+    initializeScenarioContext(current,g_lastGw,0,0,g_inbound.sawRemoteEntity());
+    bool appliedPaused=true;
+    return gw && gw==current.gw && world && load &&
+        current.gameplayLive && current.pairedWorldReady &&
+        current.worldToken==world && current.loadId==load &&
+        g_repl.queryScenarioSpeedConsensus(consensus,consensusPaused) &&
+        coop::engine::readLastQuietGameSpeedWrite(gw,lastApplied,&appliedPaused) && !appliedPaused;
 }
 #endif
 
 void tickScenarioStart(GameWorld* gw) {
 #ifdef KENSHICOOP_HARNESS
-    if (g_scenario && g_gameStarted && gw && !g_scenarioStarted) {
-        bool  peerReady = g_inbound.sawRemoteEntity();
-        DWORD waitedMs  = GetTickCount() - g_gameStartTick;
-        bool  fallback  = (g_cfg.scenarioArmTimeoutMs == 0) ||
-                          (waitedMs >= (DWORD)g_cfg.scenarioArmTimeoutMs);
-        // Pre-arm phase: every tick until arming, let the scenario pin/hold its
-        // subjects while the freshly-loaded world is still in its baked pose
-        // (waiting a join-load before pinning loses wandering NPCs).
-        {
-            coop::ScenarioContext pctx;
-            initializeScenarioContext(pctx,gw,waitedMs,g_scenarioTick,peerReady);
-            g_scenario->onGameplay(pctx);
+    if (!g_scenario || !g_gameStarted || g_scenarioStarted || g_scenarioDoneTick) return;
+    const bool strict=g_scenario->requiresPairedWorld();
+    const DWORD waitedMs=GetTickCount()-g_gameStartTick;
+    const bool deadline=g_cfg.scenarioArmTimeoutMs==0 ||
+        waitedMs>=(DWORD)g_cfg.scenarioArmTimeoutMs;
+    coop::ScenarioContext ctx;
+    initializeScenarioContext(ctx,gw,waitedMs,g_scenarioTick,g_inbound.sawRemoteEntity());
+    // Keep the established pre-transfer player-bed seed and fixture pinning.
+    // Never dispatch native preparation against a missing/tearing-down world.
+    if (ctx.gameplayLive) g_scenario->onGameplay(ctx);
+    // Preparation can change the native registry; sample readiness afterwards.
+    initializeScenarioContext(ctx,gw,waitedMs,g_scenarioTick,g_inbound.sawRemoteEntity());
+    const bool fixtureReady=strict && ctx.pairedWorldReady && g_scenario->readyToStart(ctx);
+    if (strict && !fixtureReady) {
+        if (!deadline) return;
+        coop::NetStatus ns;
+        g_net.copyStatus(&ns);
+        char line[512];
+        _snprintf(line,sizeof(line)-1,
+            "SCENARIO admission FAIL reason=paired_world_not_ready role=%s local=%u members=%u phase=%d running=%d nativeLive=%d peerWitness=%d world=%I64u load=%u readyLoad=%u pendingLoad=%u pendingIssued=%d procedural=%d environment=%d paired=%d fixture=%d waitedMs=%lu",
+            ctx.isHost?"HOST":"JOIN",ctx.localId,ns.memberMask,(int)ns.phase,g_net.isRunning()?1:0,
+            ctx.gameplayLive?1:0,ctx.peerReady?1:0,ctx.worldToken,ctx.loadId,
+            g_session.readyLoadId,g_session.pendingReadyLoadId,g_session.pendingReadyLoadIssued?1:0,
+            g_procedural.allLoadedRegionsReady()?1:0,
+            !environmentItemsEnabled() || g_environment.allLoadedRegionsReady()?1:0,
+            ctx.pairedWorldReady?1:0,fixtureReady?1:0,(unsigned long)waitedMs);
+        line[sizeof(line)-1]=0; coopLog(line);
+        if (ctx.isHost) for (coop::u32 id=1;id<coop::MAX_PLAYERS;++id) {
+            if (!(ns.memberMask&(1u<<id)) && !g_session.connected[id]) continue;
+            _snprintf(line,sizeof(line)-1,
+                "SCENARIO admission peer=%u member=%d connected=%d expectedLoad=%u actualReadyLoad=%u procedural=%d environment=%d",
+                id,(ns.memberMask&(1u<<id))?1:0,g_session.connected[id]?1:0,
+                g_session.expectedLoadId[id],g_repl.peerReadyLoadId(id),
+                g_procedural.peerReady(id)?1:0,
+                !environmentItemsEnabled() || g_environment.peerReady(id)?1:0);
+            line[sizeof(line)-1]=0; coopLog(line);
         }
-        if (peerReady || fallback) {
-            g_scenarioStarted   = true;
-            g_scenarioStartTick = GetTickCount();
-            coop::ScenarioContext ctx;
-            initializeScenarioContext(ctx,gw,0,g_scenarioTick,peerReady);
-            char m[200];
-            _snprintf(m, sizeof(m) - 1, "SCENARIO arm trigger=%s waitedMs=%lu",
-                      peerReady ? "peer-ready" : "timeout", (unsigned long)waitedMs);
-            m[sizeof(m) - 1] = '\0';
-            coopLog(m);
-            _snprintf(m, sizeof(m) - 1, "SCENARIO %s start", g_scenario->name());
-            m[sizeof(m) - 1] = '\0';
-            coopLog(m);
-            g_scenario->onStart(ctx);
-        }
+        g_scenarioAdmissionFailed=true;
+        g_scenario->onAdmissionFailed(ctx);
+        coopLog("SCENARIO RESULT FAIL");
+        g_scenarioDoneTick=GetTickCount();
+        if (!g_scenarioDoneTick) g_scenarioDoneTick=1;
+        return;
     }
+    if (!ctx.gameplayLive || (!strict && !ctx.peerReady && !deadline)) return;
+    g_scenarioStarted=true;
+    g_scenarioStartTick=GetTickCount();
+    ctx.elapsedMs=0;
+    ctx.scenarioStartTick=g_scenarioStartTick;
+    char line[200];
+    _snprintf(line,sizeof(line)-1,"SCENARIO arm trigger=%s waitedMs=%lu",
+        strict?"paired-world-ready":(ctx.peerReady?"peer-ready":"timeout"),(unsigned long)waitedMs);
+    line[sizeof(line)-1]=0; coopLog(line);
+    _snprintf(line,sizeof(line)-1,"SCENARIO %s start",g_scenario->name());
+    line[sizeof(line)-1]=0; coopLog(line);
+    g_scenario->onStart(ctx);
 #endif // KENSHICOOP_HARNESS
 }
 
@@ -2071,7 +2779,10 @@ void trackMove(GameWorld* gw);   // KENSHICOOP_TRACK_MOVE route recorder (below)
 
 void tickReplicateApply(GameWorld* gw, bool worldLive) {
     if (worldLive && coop::engine::gameplayLive(gw)) {
+        COOP_COST_BEGIN(targets);
         g_repl.applyTargets(gw);
+        COOP_COST_END(targets);
+        COOP_COST_BEGIN(inventory);
         // Preserve native DROP/PICKUP order before stale inventory snapshots
         // can remove or fabricate the conserved physical item.
         if (g_cfg.worldSync)
@@ -2080,17 +2791,19 @@ void tickReplicateApply(GameWorld* gw, bool worldLive) {
         // two containers BEFORE the inventory reconcile, so the conservation move
         // beats the stale-snapshot dupe/wipe (and traded gear survives - no
         // fabrication on this path).
-        if (g_cfg.xferSync || (g_cfg.invSync && (g_cfg.moneySync || g_cfg.storeSync))) {
-            // Capture this frame's completed UI actions before stale snapshots can apply.
+        const bool legacyTransfers=g_cfg.xferSync || (g_cfg.invSync && (g_cfg.moneySync || g_cfg.storeSync));
+        if (legacyTransfers)
             g_repl.detectAndPublishTransfers(gw,g_net,g_net.localId());
-            g_repl.applyTransfers(gw, g_inbound, g_net, g_net.localId());
-
-        }
+        if (legacyTransfers || environmentItemsEnabled())
+            g_repl.applyTransfers(gw,g_inbound,g_net,g_net.localId(),legacyTransfers);
         // Also drain irrelevant verdicts when transfer sync is disabled.
         g_repl.applyXferAcks(gw, g_net.localId());
         // Phase 4a: reconcile any peer-owned container we received a fresh snapshot
         // for (the join applies the host's container; the host skips its own).
         g_repl.applyInventories(gw);
+        if (environmentItemsEnabled()) g_repl.updateEnvironmentPickups(gw,g_net,g_cfg.invSync);
+        COOP_COST_END(inventory);
+        COOP_COST_BEGIN(worldItems);
         // Phase W1 (bidirectional): BOTH clients spawn/update/cull local proxies for
         // the peer's streamed ground items, keyed (ownerId, netId) so the per-sender
         // netId spaces never collide.
@@ -2101,6 +2814,8 @@ void tickReplicateApply(GameWorld* gw, bool worldLive) {
             // claim that retires it in the same batch resolve in authored order.
             g_repl.applyWorldClaims(gw, g_inbound, g_net.localId());
         }
+        COOP_COST_END(worldItems);
+        COOP_COST_BEGIN(authority);
         // Host-authoritative world: only the JOIN hides/freezes any local NPC the
         // host isn't streaming (so the join can't run a divergent copy). The host IS
         // the world authority, so it never suppresses.
@@ -2127,6 +2842,7 @@ void tickReplicateApply(GameWorld* gw, bool worldLive) {
         g_repl.syncCamHint(gw, g_inbound, g_net, g_net.localId());
         g_repl.syncCellClaims(gw, g_inbound, g_net, g_net.localId());
         trackMove(gw);
+        COOP_COST_END(authority);
     }
 }
 
@@ -2222,7 +2938,8 @@ void tickLoadPumpBackstop(GameWorld* gw) {
 // the capture hold.
 void tickScenarioTick(GameWorld* gw) {
 #ifdef KENSHICOOP_HARNESS
-    if (g_scenario && g_gameStarted && gw && g_scenarioStarted && g_scenarioDoneTick == 0) {
+    if (g_scenario && g_gameStarted && g_scenarioStarted && g_scenarioDoneTick == 0 &&
+        (gw || g_scenario->requiresPairedWorld())) {
         coop::ScenarioContext ctx;
         initializeScenarioContext(ctx,gw,GetTickCount()-g_scenarioStartTick,++g_scenarioTick,
                                   g_inbound.sawRemoteEntity());
@@ -2240,6 +2957,139 @@ void tickScenarioTick(GameWorld* gw) {
     }
 #endif // KENSHICOOP_HARNESS
 }
+
+#ifdef KENSHICOOP_HARNESS
+static bool proceduralQueueDiagnosticEnabled() {
+    static int enabled=-1;
+    if (enabled<0) {
+        const char* value=getenv("KENSHICOOP_PROC_QUEUE_DIAG");
+        enabled=value && strcmp(value,"1")==0 ? 1 : 0;
+    }
+    return enabled!=0;
+}
+
+// One complete phase tuple per sampled tick; disabled costs only a cached gate.
+static bool proceduralQueueDiagnosticTick(coop::u64* tick) {
+    static DWORD last=0;
+    static bool sampled=false;
+    static coop::u64 sequence=0;
+    if (!proceduralQueueDiagnosticEnabled()) return false;
+    *tick=++sequence;
+    const DWORD now=GetTickCount();
+    if (sampled && now-last<1000) return false;
+    sampled=true; last=now; return true;
+}
+
+static void observeProceduralMessagePhase(coop::u64 tick,const char* phase,
+                                          unsigned int mainThread) {
+    coop::engine::ProceduralMessageHookObservation o;
+    coop::engine::observeProceduralMessageHooks(&o);
+    const char* installation=!o.installAttempted?"not_attempted_inconclusive":
+        !o.installFinished?"installing_inconclusive":
+        o.installedMask==coop::engine::PROCEDURAL_MESSAGE_HOOK_MASK?"all_installed":
+        "partial_inconclusive";
+    char line[1024];
+    _snprintf(line,sizeof(line)-1,
+        "[procqueue-hooks] tick=%I64u mainThread=%u phase=%s role=%s installedMask=%u requiredMask=%u installation=%s counterSnapshot=available sysMessageHookCalls=%I64u urgentHookCalls=%I64u noDuplicatesHookCalls=%I64u consumerEntryHookCalls=%I64u consumerNormalReturnHookCalls=%I64u entryAvailable=%d entryThread=%u entryNativeWorld=%p returnAvailable=%d returnThread=%u returnNativeWorld=%p counts=hook_calls_nested_may_double_observe consumerReturn=not_drained queueAssociation=UNPROVEN completeness=UNPROVEN diagnostic=INCONCLUSIVE",
+        tick,mainThread,phase,g_cfg.isHost?"HOST":"JOIN",o.installedMask,
+        coop::engine::PROCEDURAL_MESSAGE_HOOK_MASK,installation,
+        o.producerHookCalls[0],o.producerHookCalls[1],o.producerHookCalls[2],
+        o.consumerEntryHookCalls,o.consumerNormalReturnHookCalls,
+        o.consumerEntryHookCalls?1:0,o.consumerEntryThreadId,o.consumerEntryWorld,
+        o.consumerNormalReturnHookCalls?1:0,o.consumerReturnThreadId,o.consumerReturnWorld);
+    line[sizeof(line)-1]=0; coopLog(line);
+    const coop::engine::ProceduralMessageProducerSnapshot& last=o.lastProducer;
+    const char* method=last.method==1?"sysMessage":last.method==2?"sysMessageUrgent":
+        last.method==3?"sysMessage_noDuplicates":"unavailable";
+    if (last.state==coop::engine::PROC_MESSAGE_COMPLETE) {
+        const coop::engine::ProceduralMessageArgument& a=last.argument;
+        _snprintf(line,sizeof(line)-1,
+            "[procqueue-argument] tick=%I64u mainThread=%u phase=%s role=%s status=complete argumentSnapshot=borrowed lastMethod=%s lastThread=%u lastNativeWorld=%p lastUptimeMs=%I64u enum=%d target=%u,%u,%u,%u,%u from=%u,%u,%u,%u,%u on=%d number=%.9g dataPresent=%d identity=raw_untrusted queueAssociation=UNPROVEN completeness=UNPROVEN",
+            tick,mainThread,phase,g_cfg.isHost?"HOST":"JOIN",method,
+            last.threadId,last.nativeWorld,last.uptimeMs,a.message,
+            a.target[0],a.target[1],a.target[2],a.target[3],a.target[4],
+            a.from[0],a.from[1],a.from[2],a.from[3],a.from[4],
+            a.on?1:0,(double)a.number,a.dataPresent?1:0);
+    } else if (last.state==coop::engine::PROC_MESSAGE_FAULT) {
+        _snprintf(line,sizeof(line)-1,
+            "[procqueue-argument] tick=%I64u mainThread=%u phase=%s role=%s status=fault argumentSnapshot=borrowed lastMethod=%s lastThread=%u lastNativeWorld=%p lastUptimeMs=%I64u enum=unavailable target=unavailable from=unavailable on=unavailable number=unavailable dataPresent=unavailable identity=raw_untrusted queueAssociation=UNPROVEN completeness=UNPROVEN",
+            tick,mainThread,phase,g_cfg.isHost?"HOST":"JOIN",method,
+            last.threadId,last.nativeWorld,last.uptimeMs);
+    } else {
+        _snprintf(line,sizeof(line)-1,
+            "[procqueue-argument] tick=%I64u mainThread=%u phase=%s role=%s status=unavailable argumentSnapshot=borrowed lastMethod=unavailable lastThread=unavailable lastNativeWorld=unavailable lastUptimeMs=unavailable enum=unavailable target=unavailable from=unavailable on=unavailable number=unavailable dataPresent=unavailable identity=raw_untrusted queueAssociation=UNPROVEN completeness=UNPROVEN",
+            tick,mainThread,phase,g_cfg.isHost?"HOST":"JOIN");
+    }
+    line[sizeof(line)-1]=0; coopLog(line);
+    const coop::engine::ProceduralMessageNodeBirthSnapshot& node=o.lastNodeBirth;
+    if (node.state==coop::engine::PROC_MESSAGE_COMPLETE) {
+        const coop::engine::ProceduralMessageArgument& a=node.argument;
+        _snprintf(line,sizeof(line)-1,
+            "[procqueue-node-birth] tick=%I64u mainThread=%u phase=%s role=%s nativeImage=%p calls=%I64u status=complete nativeList=%p lastThread=%u lastUptimeMs=%I64u enum=%d target=%u,%u,%u,%u,%u from=%u,%u,%u,%u,%u on=%d number=%.9g dataPresent=%d callerCount=%u caller0=%p caller1=%p caller2=%p caller3=%p caller4=%p caller5=%p caller6=%p caller7=%p event=pre_link_construction_attempt queueAssociation=UNPROVEN completeness=UNPROVEN",
+            tick,mainThread,phase,g_cfg.isHost?"HOST":"JOIN",GetModuleHandleW(0),o.nodeBirthHookCalls,
+            node.nativeList,node.threadId,node.uptimeMs,a.message,
+            a.target[0],a.target[1],a.target[2],a.target[3],a.target[4],
+            a.from[0],a.from[1],a.from[2],a.from[3],a.from[4],
+            a.on?1:0,(double)a.number,a.dataPresent?1:0,node.callerCount,
+            node.callers[0],node.callers[1],node.callers[2],node.callers[3],
+            node.callers[4],node.callers[5],node.callers[6],node.callers[7]);
+    } else {
+        _snprintf(line,sizeof(line)-1,
+            "[procqueue-node-birth] tick=%I64u mainThread=%u phase=%s role=%s nativeImage=%p calls=%I64u status=%s nativeList=%p lastThread=%u lastUptimeMs=%I64u enum=unavailable target=unavailable from=unavailable on=unavailable number=unavailable dataPresent=unavailable callerCount=%u event=pre_link_construction_attempt queueAssociation=UNPROVEN completeness=UNPROVEN",
+            tick,mainThread,phase,g_cfg.isHost?"HOST":"JOIN",GetModuleHandleW(0),o.nodeBirthHookCalls,
+            node.state==coop::engine::PROC_MESSAGE_FAULT?"fault":"unavailable",
+            node.nativeList,node.threadId,node.uptimeMs,node.callerCount);
+    }
+    line[sizeof(line)-1]=0; coopLog(line);
+}
+
+static void observeProceduralQueuePhase(GameWorld* gw, bool tickLive,
+                                        coop::u64 tick, const char* phase) {
+    // JOIN can queue a deferred load after this tick's edge drain, before the
+    // pump latch is armed. proceduralLive clears on GO and only a real native
+    // world-live edge restores it; pending target load IDs are not native scope.
+    const bool allowed=tickLive && g_gameStarted && !g_swapStartTick &&
+        !g_loadPumpArmTick && (g_cfg.isHost || g_session.proceduralLive);
+    const bool live=allowed && coop::engine::gameplayLive(gw);
+    const coop::u32 load=g_cfg.isHost ? g_loadIdOut :
+        (g_session.pendingReadyLoadId ? g_session.pendingReadyLoadId : g_session.readyLoadId);
+    coop::engine::ProceduralQueueObservation o;
+    memset(&o,0,sizeof(o));
+    if (live) coop::engine::observeProceduralQueue(gw,&o);
+    const unsigned int mainThread=GetCurrentThreadId();
+    char line[1024];
+    _snprintf(line,sizeof(line)-1,
+        "[procqueue] tick=%I64u ms=%lu mainThread=%u phase=%s role=%s world=%I64u nativeWorld=%p load=%u revision=%I64u tickLive=%d gameplay=%s swap=%lu loadPending=%lu proceduralLive=%d status=%s countBefore=%I64u countAfter=%I64u unstable=%d fault=%d overflow=%d paused=%d frameSpeed=%.9g flagsAvailable=%d rows=unavailable reason=%s enum=unavailable target=unavailable from=unavailable on=unavailable number=unavailable dataPresent=unavailable truncated=unavailable",
+        tick,(unsigned long)GetTickCount(),mainThread,phase,g_cfg.isHost?"HOST":"JOIN",
+        g_net.currentWorldToken(),gw,load,coop::engine::proceduralOriginRevision(),
+        tickLive?1:0,allowed?(live?"1":"0"):"unavailable",
+        (unsigned long)g_swapStartTick,(unsigned long)g_loadPumpArmTick,g_session.proceduralLive?1:0,
+        !live?"unavailable":o.fault?"fault":o.overflow?"overflow":o.unstable?"unstable":"count_only",
+        o.countBefore,o.countAfter,o.unstable?1:0,o.fault?1:0,o.overflow?1:0,
+        o.paused?1:0,(double)o.frameSpeed,live && !o.fault?1:0,
+        live?"traversal_ownership_unproven":"unsafe_gameplay_or_world_swap");
+    line[sizeof(line)-1]=0; coopLog(line);
+    // Scalar ABI evidence only. Native head is logged as an address value;
+    // no list node or SysMessage row is read without ownership proof.
+    if (live && !o.fault) {
+        _snprintf(line,sizeof(line)-1,
+            "[procqueue-layout] tick=%I64u phase=%s role=%s world=%I64u nativeWorld=%p load=%u status=%s sdkListOffset=%#x sdkListBytes=%u sdkMessageBytes=%u nativeHeadOffset=0x5c8 nativeCountOffset=0x5d0 nativeHead=%p nativeCount=%I64u sdkCountBefore=%I64u sdkCountAfter=%I64u scalarLayoutConsistent=%d sampledRows=0 expectedRows=%I64u rowsUnavailable=ownership_unproven truncated=unavailable completeness=UNPROVEN diagnostic=INCONCLUSIVE",
+            tick,phase,g_cfg.isHost?"HOST":"JOIN",g_net.currentWorldToken(),gw,load,
+            o.unstable?"unstable":o.scalarLayoutConsistent?"scalar_consistent":"scalar_mismatch",
+            o.sdkListOffset,o.sdkListBytes,o.sdkMessageBytes,o.nativeHeadSlot,
+            o.nativeCountSlot,o.countBefore,o.countAfter,o.scalarLayoutConsistent?1:0,
+            o.countAfter);
+    } else {
+        _snprintf(line,sizeof(line)-1,
+            "[procqueue-layout] tick=%I64u phase=%s role=%s world=%I64u nativeWorld=%p load=%u status=%s sdkListOffset=unavailable sdkListBytes=unavailable sdkMessageBytes=unavailable nativeHeadOffset=0x5c8 nativeCountOffset=0x5d0 nativeHead=unavailable nativeCount=unavailable sdkCountBefore=unavailable sdkCountAfter=unavailable scalarLayoutConsistent=unavailable sampledRows=0 expectedRows=unavailable rowsUnavailable=ownership_unproven truncated=unavailable completeness=UNPROVEN diagnostic=INCONCLUSIVE",
+            tick,phase,g_cfg.isHost?"HOST":"JOIN",g_net.currentWorldToken(),gw,load,
+            live?"fault":"unsafe_gameplay_or_world_swap");
+    }
+    line[sizeof(line)-1]=0; coopLog(line);
+    // This copies observer-owned POD only, even when native queue reads are unsafe.
+    observeProceduralMessagePhase(tick,phase,mainThread);
+}
+#endif
 
 void mainLoop_hook(GameWorld* gw, float dt) {
     pumpNetworkingMainThread();
@@ -2435,8 +3285,35 @@ void mainLoop_hook(GameWorld* gw, float dt) {
     // needs worldLive handed to it: a world load creates every building in the
     // save through that same factory and none of them are player placements.
     coop::engine::setBuildCaptureArmed(worldLive);
-    tickProceduralWorld(gw,worldLive);
-    const bool joinHold = hostWaitingForJoinLoad();
+#ifdef KENSHICOOP_HARNESS
+    coop::u64 queueDiagnosticTick=0;
+    const bool queueDiagnostic=proceduralQueueDiagnosticTick(&queueDiagnosticTick);
+    if (queueDiagnostic)
+        observeProceduralQueuePhase(gw,worldLive,queueDiagnosticTick,"pre_procedural");
+#ifdef KENSHICOOP_NET_DIAG
+    coop::engine::observeNativeWorldItemWorkBoundary(gw,"pre_environment");
+#endif
+#endif
+    const coop::u32 proceduralLoad=g_cfg.isHost ? g_loadIdOut :
+        (g_session.pendingReadyLoadId ? g_session.pendingReadyLoadId : g_session.readyLoadId);
+    const bool proceduralLive=worldLive && (g_cfg.isHost || g_session.proceduralLive);
+    coop::engine::setProceduralWorldJoin(!g_cfg.isHost && g_peerPresent && g_net.isRunning());
+    const bool environmentLive=environmentItemsEnabled() && proceduralLive &&
+        g_net.currentWorldToken() && proceduralLoad && coop::engine::environmentItemHooksReady();
+    coop::engine::setEnvironmentJoin(environmentLive && !g_cfg.isHost,false);
+    coop::engine::setEnvironmentLoadedSerialiseScope(environmentLive ? gw : 0,
+        g_cfg.isHost,environmentLive ? g_net.currentWorldToken() : 0,
+        environmentLive ? proceduralLoad : 0);
+    g_repl.setEnvironmentActorScope(gw,g_net.currentWorldToken(),proceduralLoad,
+        g_cfg.isHost,environmentItemsEnabled() && proceduralLive);
+    bool joinHold=hostWaitingForJoinLoad();
+    const bool joinReconciliation=!g_cfg.isHost && g_session.proceduralLive &&
+        g_session.pendingReadyLoadId && g_session.pendingReadyLoadIssued;
+    if (!coop::engine::setNativeBootstrapWorldWork(gw,
+            worldLive && g_peerPresent && (joinHold || joinReconciliation))) {
+        failWorldSync("[boot] native paused-world loading phase could not be installed");
+        joinHold=false;
+    }
     static bool wasJoinHold = false;
     if (joinHold != wasJoinHold) {
         char line[120];
@@ -2458,16 +3335,48 @@ void mainLoop_hook(GameWorld* gw, float dt) {
     // packets, file IO and the load/save ENTRY points, never a cached world ptr.
     tickCoordinatedSaveLoad(gw);
 
-    // Scenario onStart (harness): pre-arm hold + peer-ready/timeout arm, fired
+    // Scenario onStart (harness): safe fixture preparation + opted-in admission,
     // once BEFORE the engine tick so a host-issued order takes effect this frame.
     tickScenarioStart(gw);
 
+#ifdef KENSHICOOP_HARNESS
+    if (queueDiagnostic)
+        observeProceduralQueuePhase(gw,worldLive,queueDiagnosticTick,"pre_original");
+#ifdef KENSHICOOP_NET_DIAG
+    coop::engine::observeNativeWorldItemWorkBoundary(gw,"pre_original");
+#endif
+#endif
+    COOP_COST_BEGIN(native);
     g_mainLoop_orig(gw, dt); // run the engine (incl. local AI)
+    COOP_COST_END(native);
+#ifdef KENSHICOOP_HARNESS
+    if (queueDiagnostic)
+        observeProceduralQueuePhase(gw,worldLive,queueDiagnosticTick,"post_original");
+#ifdef KENSHICOOP_NET_DIAG
+    coop::engine::observeNativeWorldItemWorkBoundary(gw,"post_original");
+#endif
+#endif
+    // The original engine has now performed its render-worker wait and native
+    // deferred-world phase. Never serialize source groups from the pre-wait hook.
+    // HOST's connect-push backstop does not load its own world or revoke aliases.
+    const bool postWorldLive=g_gameStarted && !g_swapStartTick &&
+        (g_cfg.isHost || !g_loadPumpArmTick) &&
+        coop::engine::gameplayLive(gw);
+    if (postWorldLive) bakeConnectPushAfterNativeWork(gw);
+    tickProceduralWorld(gw,postWorldLive);
 
     // Replication apply (post-engine): our transform is the last word the renderer
     // samples. Re-checks gameplayLive so a swap STARTED by this engine tick skips
     // apply (its caches are now stale; the reset runs next tick's reload edge).
     tickReplicateApply(gw, worldLive);
+#ifdef KENSHICOOP_HARNESS
+    flushFrameCosts(postWorldLive,g_net.currentWorldToken(),proceduralLoad);
+    if (queueDiagnostic)
+        observeProceduralQueuePhase(gw,worldLive,queueDiagnosticTick,"post_apply");
+#ifdef KENSHICOOP_NET_DIAG
+    coop::engine::observeNativeWorldItemWorkBoundary(gw,"post_apply");
+#endif
+#endif
 
     // Coordinated load deferred-signal backstop: if the LOADGAME signal stalls
     // past the grace window, pump SaveManager::execute() once from end-of-tick.
@@ -2476,6 +3385,9 @@ void mainLoop_hook(GameWorld* gw, float dt) {
     // Scenario onTick (harness) AFTER apply, so a join's RECV line reflects the
     // applied pos; latches the verdict + begins the capture hold on completion.
     tickScenarioTick(gw);
+#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
+    tickOfflineRestore(gw);
+#endif
 }
 
 // Title-screen update hook: a safe main-thread point every frame the menu is up.
@@ -2497,6 +3409,12 @@ void coopPanelDriveSeh() {
 void titleUpdate_hook(TitleScreen* self) {
     pumpNetworkingMainThread();
     g_titleUpdate_orig(self);
+#ifdef KENSHICOOP_HARNESS
+    // A previously live strict case can reach its deadline back at the menu.
+    // No native callbacks are dispatched with this null world.
+    if (g_scenario && g_scenario->requiresPairedWorld()) tickScenarioStart(0);
+    tickScenarioHold();
+#endif
 
     // Bring-up trace: log once on the first title tick, then only when the
     // online state flips (the moment the user toggles ONLINE via F2), so the log
@@ -2539,6 +3457,9 @@ void titleUpdate_hook(TitleScreen* self) {
     // toggle ONLINE and paste a Steam ID before any save is loaded. Guarded
     // because the title-screen GUI stack is otherwise unexercised.
     coopPanelDriveSeh();
+#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
+    tickOfflineRestore(0);
+#endif
 
     if (g_autoLoadDone || g_cfg.save.empty()) return;
 
@@ -2549,8 +3470,8 @@ void titleUpdate_hook(TitleScreen* self) {
 
     bool loadIssued = false;
 #ifdef KENSHICOOP_HARNESS
-    // Exercise native first-time layout population, not just beds already
-    // persisted by an earlier connect-push. Lifecycle fixtures still load as-is.
+    // Lifecycle checks reload the saved world, including native-town fixtures.
+    // Selecting a public-town target must not regenerate its native layout.
     const bool freshBeds=g_cfg.scenario=="procedural_beds";
     if (freshBeds || g_cfg.scenario == "critical_shops_squin" || g_cfg.scenario == "critical_shops_waystation") {
         loadIssued = coop::engine::probeImportFixture(g_cfg.save.c_str());
@@ -2688,7 +3609,7 @@ void rememberUiSettings(const CoopUiSettings& ui) {
 // peerId: a Steam ID resolved by an invite (0 = none). ui: the panel's settings
 // when the panel asked (0 for an invite).
 void coopUiConnect(bool isHost, bool useSteam, unsigned long long peerId,
-                   const CoopUiSettings* ui) {
+                   const CoopUiSettings* ui, bool reuseSessionSettings) {
     if (g_net.isRunning()) return;
     if (coop::updater::restartRequired()) {
         g_panelStartError = "Runtime updated; restart Kenshi before connecting.";
@@ -2719,16 +3640,15 @@ void coopUiConnect(bool isHost, bool useSteam, unsigned long long peerId,
             logStartupBanner(); // only on a real switch - not once per Connect
     }
 
-    // Re-read the UDP endpoint (ip/port) from coop_config.json so editing it then
-    // hitting Connect works without restarting the game. (It also picks up a
-    // steamPeer if one is set for advanced/back-compat use.)
-    coop::reloadPeerFromFile(g_cfg);
-    // Invite-resolved peer, then the panel's settings, win over the config: the
-    // normal flow is Copy my Steam ID -> friend Pastes it -> Connect, with no
-    // file editing. Nothing set leaves the config value standing.
-    if (peerId != 0) g_cfg.steamPeer = peerId;
-    if (ui) applyUiSettings(*ui, false);
-    persistConnectMemory(false);
+    // A harness reconnect must reuse the live target (including any inline
+    // UDP port), not read or overwrite the player's remembered settings.
+    if (!reuseSessionSettings) {
+        // Panel Connect picks up file edits; invite and panel values win.
+        coop::reloadPeerFromFile(g_cfg);
+        if (peerId != 0) g_cfg.steamPeer = peerId;
+        if (ui) applyUiSettings(*ui, false);
+        persistConnectMemory(false);
+    }
     // Host streams world NPCs; join drives. Under presence authority both do,
     // each for the cells it claims.
     g_repl.setStreamNpcs(isHost || g_cfg.cellAuth);
@@ -2779,9 +3699,8 @@ void coopUiDisconnect() {
 static bool coopScenarioReconnectSession() {
     if (g_cfg.isHost || !g_net.isRunning()) return false;
     const bool steam=g_cfg.transport=="steam";
-    const coop::u64 peer=g_cfg.steamPeer;
     coopUiDisconnect();
-    coopUiConnect(false,steam,peer,0);
+    coopUiConnect(false, steam, 0, 0, /*reuseSessionSettings=*/true);
     return g_net.isRunning();
 }
 #endif
@@ -2853,6 +3772,7 @@ void configureReplicator() {
         g_net.isRunning() && g_cfg.invSync && (g_cfg.moneySync || g_cfg.storeSync),
         g_net.isRunning() && g_cfg.invSync && g_cfg.moneySync);
     coop::engine::setEnvironmentActorResolvers(&coopEncodeEnvironmentActor,&coopResolveEnvironmentActor);
+    g_repl.bindEnvironmentPickups(&g_environment);
     coop::engine::resolve();
 
     // Stage 4: the host streams nearby world NPCs (host-authoritative) in addition
@@ -2977,6 +3897,18 @@ void configureReplicator() {
 // suspend, task-select spike, jail probes, damage guard, shop, trade veto, item
 // drop, recruit/squad/faction/build/dismantle, coordinated save/load).
 void installEngineDetours() {
+#ifdef KENSHICOOP_HARNESS
+    // configureReplicator has resolved the SDK before this optional installation.
+    if (proceduralQueueDiagnosticEnabled()) {
+        const unsigned int mask=coop::engine::installProceduralMessageDiagnosticHooks();
+        char line[320];
+        _snprintf(line,sizeof(line)-1,
+            "[procqueue-hooks] install installedMask=%u requiredMask=%u bits=1:sysMessage,2:urgent,4:noDuplicates,8:processSysMessages,16:nodeBirth installation=%s diagnostic=INCONCLUSIVE queueAssociation=UNPROVEN completeness=UNPROVEN",
+            mask,coop::engine::PROCEDURAL_MESSAGE_HOOK_MASK,
+            mask==coop::engine::PROCEDURAL_MESSAGE_HOOK_MASK?"all_installed":"partial_inconclusive");
+        line[sizeof(line)-1]=0; coopLog(line);
+    }
+#endif
     // AI-suspend (BOTH roles, DEFAULT ON): detour Character::periodicUpdate so
     // any body a client DRIVES from the peer's stream stops self-tasking (decision
     // layer off) while still animating. Faction is untouched - we hold the body's
@@ -3074,26 +4006,32 @@ void installEngineDetours() {
     // Exact completed native inventory/equipment moves; the trade veto remains opt-in.
     coop::engine::setInvOwnerClassifier(&coopInvOwnerClass, &coopInvAuthority);
     coop::engine::setBlockXfer(g_cfg.blockXfer);
-    if (g_cfg.xferSync || g_cfg.worldSync ||
-        (g_cfg.invSync && (g_cfg.moneySync || g_cfg.storeSync))) {
-        if (coop::engine::installXferBlockHook())
-            coopLog(g_cfg.blockXfer
-                ? "[xfer] drag detours installed; cross-owner trade veto ON (drop to transfer)"
-                : "[xfer] drag/equipment detours installed; completed transfers captured");
+    const bool captureInventoryTransfers=g_cfg.xferSync || g_cfg.worldSync ||
+        (g_cfg.invSync && (g_cfg.moneySync || g_cfg.storeSync));
+    bool inventoryGuardReady=false;
+    if (captureInventoryTransfers || environmentItemsEnabled()) {
+        inventoryGuardReady=coop::engine::installXferBlockHook(captureInventoryTransfers);
+        if (inventoryGuardReady)
+            coopLog(!captureInventoryTransfers
+                ? "[environment] inventory freeze detours installed; legacy transfer capture OFF"
+                : g_cfg.blockXfer
+                    ? "[xfer] drag detours installed; cross-owner trade veto ON (drop to transfer)"
+                    : "[xfer] drag/equipment detours installed; completed transfers captured");
         else
             coopLog("[xfer] FAILED to install drag detours; cross-owner trade veto degraded");
     }
 
-    // Phase W1b: query-free ground-drop capture (town reliability). Detour
-    // Inventory::dropItem so every drop is discovered without the spatial sphere
-    // query that fails in towns; publishWorldItems seeds its tracker from these
-    // edges and culls by handle liveness. Rides the world-sync gate (the channel
-    // it feeds), so real sessions and the world_item_* / drop scenarios get it.
-    if (g_cfg.worldSync) {
-        if (coop::engine::installItemDropHook())
-            coopLog("[wi] dropItem detour installed; query-free drop capture ON");
+    // ENV needs positive native drop origin even when the legacy world-item
+    // channel is disabled. Only that channel owns/drains published drop edges.
+    bool itemDropHookReady=false;
+    if (g_cfg.worldSync || environmentItemsEnabled()) {
+        itemDropHookReady=coop::engine::installItemDropHook(g_cfg.worldSync);
+        if (itemDropHookReady)
+            coopLog(g_cfg.worldSync
+                ? "[wi] dropItem detour installed; query-free drop capture ON"
+                : "[environment] dropItem detour installed; ordinary drop origin ON; legacy edge publication OFF");
         else
-            coopLog("[wi] FAILED to install dropItem detour; session drops cannot be authored");
+            coopLog("[wi/environment] FAILED to install dropItem detour; native drop observation unavailable");
     }
 
     // Recruitment sync (protocol 23, default ON): detour PlayerInterface::
@@ -3142,11 +4080,24 @@ void installEngineDetours() {
         coopLog("[build] createBuilding capture installed; procedural provenance enabled before world load");
     else
         coopLog("[build] FAILED to install placement/procedural capture");
-    coop::engine::installGroundItemIdentityHooks();
+    const bool groundItemIdentityReady=coop::engine::installGroundItemIdentityHooks();
     if (!coop::engine::installProceduralWorldHooks())
         coopErr("[procworld] required native hooks unavailable; procedural READY remains blocked");
-    if (environmentItemsEnabled() && !coop::engine::installEnvironmentItemHooks())
-        coopErr("[environment] native origin/interaction hooks unavailable; experimental reconciliation remains pending");
+    if (!coop::engine::setNativeBootstrapWorldWork(0,false))
+        coopErr("[boot] native paused-world/background population boundary unavailable; world sync remains blocked");
+    if (environmentItemsEnabled()) {
+        if (!inventoryGuardReady || !itemDropHookReady || !coop::engine::installEnvironmentItemHooks())
+            coopErr("[environment] native origin/interaction hooks unavailable; experimental reconciliation remains pending");
+    }
+#ifdef KENSHICOOP_HARNESS
+    else if (!coop::engine::installEnvironmentItemTraceHooks())
+        coopErr("[environment] diagnostic-only trace hooks unavailable; authority remains OFF");
+#endif
+    // A native NEWGAME does not pass through either SaveManager::load hook.
+    // Arm its first identity/source epoch before any world objects are created;
+    // later admitted loads still advance and clear it at the existing boundary.
+    if (groundItemIdentityReady && !coop::engine::groundItemIdentityGeneration())
+        coop::engine::clearGroundItemIdentityRecords();
 
     // Dismantle observability (protocol 28): detour Building::
     // notifyConstructionDismantling so every UI dismantle logs its hand
@@ -3193,7 +4144,13 @@ void installEngineDetours() {
     // load broadcast (and the join's REQ forwarding / suppression).
     // load_probe installs it too but measures the raw world swap alone
     // (loadSync forced off - no coordination on top).
-    if (g_cfg.loadSync || g_cfg.scenario == "load_probe") {
+    bool observeLoads=g_cfg.loadSync || g_cfg.scenario == "load_probe";
+#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
+    // Offline restores need the same genuine load epoch/lifetime reset, not
+    // a fabricated generation increment or network synchronization.
+    observeLoads=observeLoads || offlineRestoreDiagnostic();
+#endif
+    if (observeLoads) {
         if (coop::engine::installLoadHook())
             coopLog(g_cfg.loadSync
                 ? "[load] load detour installed; coordinated load ON"
@@ -3294,6 +4251,13 @@ __declspec(dllexport) void startPlugin() {
     // unless KENSHICOOP_AUTOCONNECT=1 restores load-time auto-start from the
     // env/config role+transport+peer (the legacy launcher behaviour).
     bool autoStart = g_cfg.autoConnect || !g_cfg.scenario.empty() || g_cfg.testSeconds > 0;
+#if defined(KENSHICOOP_HARNESS) && defined(KENSHICOOP_NET_DIAG)
+    // Explicit offline diagnostics suppress only implicit unattended startup.
+    if (offlineRestoreDiagnostic()) {
+        autoStart = g_cfg.autoConnect;
+        coopLog("OFFLINE_RESTORE enabled=1 implicitScenarioTimerNetworkStart=0");
+    }
+#endif
 
     // Metadata and native callbacks run only at the MAIN hooks and only for the
     // selected Steam mode. UDP never acquires/initializes/pumps game Steam.

@@ -46,12 +46,16 @@ $script:CoopDiagEnvKeys = @(
     'KENSHICOOP_SQUAD_SYNC'
     'KENSHICOOP_LATEJOIN_SYNC'
     'KENSHICOOP_ENVIRONMENT_ITEMS' # Harness opt-in; cleared before every scenario/free-play run
+    'KENSHICOOP_OUTSIDE_PREPARE_SAVE' # private fresh-fixture output; never inherit into another run
+    'KENSHICOOP_OUTSIDE_NATIVE_TOWN' # private fixture selector; never leak into the next scenario
+    'KENSHICOOP_OUTSIDE_NATIVE_BED_DESCRIPTOR' # exact private Harness fixture input; never inherit another bed target
     # --- log-only diagnostic traces (read outside Config; never gate behavior) ---
     'KENSHICOOP_INV_DUMP'
     'KENSHICOOP_WEAPON_FAB' # explicit native fixture seeding, not DROP recovery
     'KENSHICOOP_DEBUG_SPEED'
     'KENSHICOOP_DEBUG_SHACKLE'
     'KENSHICOOP_NPC_PAIR_TRACE' # full native/stream identities, pose and task authority
+    'KENSHICOOP_BED_TASK_TRACE' # Harness-only observation of natural native bed task calls
     # On-screen authority labels (Replicator::debugMark): green DRV/HI, red
     # CULLED, yellow PARKED, gray MID, pinned over each judged body. Purely
     # visual - nothing is logged per body - so this earns its place in the
@@ -79,6 +83,34 @@ $script:CoopDiagEnvKeys = @(
     'KENSHICOOP_FORCE_STREAM'
     # Unique local readiness barrier for the native two-process extraction race.
     'KENSHICOOP_NATIVE_TAKE_BARRIER'
+    # Fresh per-run coordination for controlled native lifecycle negatives.
+    'KENSHICOOP_NATIVE_AGGRO_SCOPE_BARRIER'
+    'KENSHICOOP_LOCK_LIFECYCLE_NONCE'
+    # Observation timing only, after each native world's own admission checks.
+    'KENSHICOOP_ENV_VISIT_PAIR_NONCE'
+    # Independent read-only physical merchant gear observation; off unless explicit.
+    'KENSHICOOP_NATIVE_MERCHANT_BODY_OBSERVE'
+    # Passive native queue phase observation; private Harness only, explicit opt-in.
+    'KENSHICOOP_PROC_QUEUE_DIAG'
+    'KENSHICOOP_NATIVE_WORK_TRACE' # bounded native writer/retirement trace; cleared between runs
+    # Controlled fresh source-recipe replay; private Harness, default off.
+    'KENSHICOOP_PROC_SOURCE_REPLAY'
+    'KENSHICOOP_PROC_REPLAY_SOURCE'
+    'KENSHICOOP_PROC_REPLAY_UID'
+    'KENSHICOOP_PROC_REPLAY_SID'
+    'KENSHICOOP_PROC_REPLAY_POS'
+    # Exact native template filter for finite read-only item provenance traces.
+    'KENSHICOOP_ENV_TRACE_SID'
+    # Passive bounded native path completion witness; explicit "1" only, default off.
+    'KENSHICOOP_ENV_VISIT_PATH_TRACE'
+    # Read-only native NEST identity/dependency observations; no graph authority.
+    'KENSHICOOP_ENV_NEST_RESOLVE_TRACE'
+    'KENSHICOOP_ENV_NEST_CHILD_TRACE'
+    # Experimental saved-NEST restore and offline native reload control; default off.
+    'KENSHICOOP_ENV_NEST_RESTORE_SAVED_Y'
+    'KENSHICOOP_HARNESS_OFFLINE_RESTORE'
+    # Opt-in bounded native dynamic-region/source observations; default off.
+    'KENSHICOOP_ENV_LIFECYCLE_DIAG'
     # --- test-only W2 fault injection (read in ReplicatorItems, not Config) ------
     # Refuses the FIRST conservation re-home so inv_regear_refuse can exercise the
     # retry + verify-then-destroy recovery. A real refusal depends on the receiving

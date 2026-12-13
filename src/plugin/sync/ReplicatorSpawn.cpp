@@ -211,6 +211,7 @@ void Replicator::syncSpawns(GameWorld* gw, Inbound& in, NetLink& net, u32 ownerI
     // Land replies first (a proxy bound this tick is driven this same frame).
     std::deque<InboundSpawnInfo> got;
     in.drainSpawnInfos(got);
+    refreshActorSources(in);
 
     // Census-missing scan (2026-07-11 "NPCs spawn on top of the join player"
     // fix): the census is the join's EXISTENCE authority out to ~2000 u, but
@@ -313,10 +314,13 @@ void Replicator::syncSpawns(GameWorld* gw, Inbound& in, NetLink& net, u32 ownerI
     unsigned int adoptedThisTick = 0;
     for (std::deque<InboundSpawnInfo>::iterator git = got.begin();
          git != got.end(); ++git)
-        spawnInfoPend_.push_back(*git);
+        if (currentActorSource(git->source)) spawnInfoPend_.push_back(*git);
     for (std::deque<InboundSpawnInfo>::iterator it = spawnInfoPend_.begin();
          it != spawnInfoPend_.end(); ) {
         const SpawnInfoPacket& p = it->pkt;
+        if (!currentActorSource(it->source)) {
+            it=spawnInfoPend_.erase(it); continue;
+        }
         Key k; k.t = p.hType; k.c = p.hContainer; k.cs = p.hContainerSerial;
         k.i = p.hIndex; k.s = p.hSerial;
         std::map<Key,SpawnReqState>::iterator request=spawnReq_.find(k);
@@ -359,6 +363,33 @@ void Replicator::syncSpawns(GameWorld* gw, Inbound& in, NetLink& net, u32 ownerI
             it = spawnInfoPend_.erase(it);
             continue;
         }
+        float px=p.x, py=p.y, pz=p.z, heading=p.heading;
+        SourceCapture placement=it->source;
+        std::map<Key,Driven>::const_iterator drive=targets_.find(k);
+        if (drive!=targets_.end() &&
+            drive->second.interp.source().sameSource(placement) &&
+            drive->second.interp.source().sequence>placement.sequence) {
+            EntityState newest;
+            if (drive->second.interp.latest(cfg_,&newest,0,0,0)) {
+                px=newest.x; py=newest.y; pz=newest.z; heading=newest.heading;
+                placement=drive->second.interp.source();
+            }
+        }
+        std::map<Key,CensusPos>::const_iterator cp=censusPos_.find(k);
+        if (cp!=censusPos_.end() && cp->second.source.sameSource(placement) &&
+            cp->second.source.sequence>placement.sequence &&
+            currentActorSource(cp->second.source) &&
+            npcCensusLedger_.fresh(cp->second.source.ownerId,now) &&
+            (!cellAuth_ || authorityFor(gw,cp->second.x,cp->second.z)==p.ownerId)) {
+            px=cp->second.x; py=cp->second.y; pz=cp->second.z;
+            placement=cp->second.source;
+            // Census has no heading, task or body state. Keep the description's
+            // or newer real entity's heading; never manufacture a full sample.
+        }
+        if (!actorPositionSource(gw,k,placement,px,pz)) {
+            rq.farMs=now; rq.sends=0;
+            it=spawnInfoPend_.erase(it); continue; // request a current placement
+        }
         // Mint gate (census-mint fix + Phase 1 spawn parity): the reply
         // position is the host's authority. Inside spawnMintRadius_ of our
         // own squad, always mint (a baked NPC this close sits in a loaded
@@ -374,7 +405,7 @@ void Replicator::syncSpawns(GameWorld* gw, Inbound& in, NetLink& net, u32 ownerI
         // a long approach can't exhaust it).
         float mintDist = -1.0f;
         for (unsigned int i = 0; i < nSquad; ++i) {
-            float d = dist3(p.x, p.y, p.z, squad[i].x, squad[i].y, squad[i].z);
+            float d = dist3(px,py,pz,squad[i].x,squad[i].y,squad[i].z);
             if (mintDist < 0.0f || d < mintDist) mintDist = d;
         }
         // ADOPTION (2026-08-06, zone-load population parity). Deferring a mint was
@@ -442,7 +473,7 @@ void Replicator::syncSpawns(GameWorld* gw, Inbound& in, NetLink& net, u32 ownerI
                                ? adoptRadius_ : ADOPT_PROBE_RADIUS;
             float adoptD = -1.0f;
             Character* twin = engine::adoptCandidateNear(gw, p.charSid, p.facSid,
-                                                         p.x, p.y, p.z, probeR,
+                                                         px, py, pz, probeR,
                                                          aExcl, ane, &adoptD);
             if (twin && adoptD > adoptRadius_) {
                 // A twin exists but is further out than we trust. Say so, with the
@@ -496,10 +527,16 @@ void Replicator::syncSpawns(GameWorld* gw, Inbound& in, NetLink& net, u32 ownerI
                 // the park and the first driven frame slides it across the square;
                 // skip the AI detach and the townsperson keeps re-deciding to walk
                 // back to its stool, fighting the stream for as long as it is bound.
-                engine::park(twin, p.x, p.y, p.z, p.heading);
-                engine::detachFromTownAI(twin);
+                if (!engine::park(twin,px,py,pz,heading)) { ++it; continue; }
+                // Detaching a town merchant re-containers them into a new platoon
+                // and invalidates their pre-detach handle, breaking item->properOwner
+                // on every bar/shop display item in the region. AI-suspend handles them.
+                if (!p.shopHome[3] && !engine::isTraderCharacter(twin))
+                    engine::detachFromTownAI(gw,twin);
                 engine::clearGoals(twin);
                 proxyByKey_[k] = twin;
+                canonicalOf_[twin] = k;
+                commitActorPosition(k,placement);
                 ++adoptedThisTick;
                 ++censusAdopts_;
                 lifeSet(k, LIFE_RESOLVED, "adopt");
@@ -531,7 +568,7 @@ void Replicator::syncSpawns(GameWorld* gw, Inbound& in, NetLink& net, u32 ownerI
                          rq.firstMissMs != 0 &&
                          (now - rq.firstMissMs) >= FAR_MINT_ARM_MS &&
                          (censusRadius_ <= 0.0f || mintDist <= censusRadius_ * 1.25f) &&
-                         engine::isZoneLoadedAt(gw, p.x, p.y, p.z);
+                         engine::isZoneLoadedAt(gw,px,py,pz);
             if (!farOk) {
                 rq.farMs = now;
                 rq.sends = 0;
@@ -543,7 +580,7 @@ void Replicator::syncSpawns(GameWorld* gw, Inbound& in, NetLink& net, u32 ownerI
                 it = spawnInfoPend_.erase(it);
                 continue;
             }
-        } else if (mintDist >= 0.0f && !engine::isZoneLoadedAt(gw, p.x, p.y, p.z)) {
+        } else if (mintDist >= 0.0f && !engine::isZoneLoadedAt(gw,px,py,pz)) {
             // Phase 2 crash hardening (near-mint zone guard): a NEAR mint normally
             // lands in a loaded block (a body this close would have baked-resolved),
             // but during approach/zone churn the destination block can be mid-load
@@ -662,7 +699,7 @@ void Replicator::syncSpawns(GameWorld* gw, Inbound& in, NetLink& net, u32 ownerI
                  si != suppressed_.end() && ne < NPC_CENSUS_MAX; ++si)
                 excl[ne++] = si->second;
             Character* twin = engine::sameTemplateNear(gw, p.charSid,
-                                                       p.x, p.y, p.z,
+                                                       px, py, pz,
                                                        MINT_DUPE_RADIUS,
                                                        excl, ne);
             if (twin) {
@@ -679,7 +716,7 @@ void Replicator::syncSpawns(GameWorld* gw, Inbound& in, NetLink& net, u32 ownerI
             }
         }
         Character* proxy = engine::spawnProxyNpc(gw, p.charSid, p.facSid,
-                                                 p.x, p.y, p.z, p.heading, p.age);
+                                                 px, py, pz, heading, p.age);
         if (!proxy) {
             // Local mint failed (template/faction absent here - modded host?).
             // Back off hard; retrying in seconds cannot succeed.
@@ -715,6 +752,7 @@ void Replicator::syncSpawns(GameWorld* gw, Inbound& in, NetLink& net, u32 ownerI
         }
         proxyByKey_[k] = proxy;
         mintedBodies_.insert(proxy);
+        commitActorPosition(k,placement);
         ++mintedThisTick;
         lifeSet(k, LIFE_RESOLVED, "mint");
         // Dead/KO on arrival: latch now so the proxy spawns into ragdoll
@@ -730,7 +768,7 @@ void Replicator::syncSpawns(GameWorld* gw, Inbound& in, NetLink& net, u32 ownerI
             "[spawn] proxy BOUND hand=%u,%u,%u,%u,%u sid='%s' fac='%s' dead=%d "
             "age=%.2f pos=%.1f,%.1f,%.1f mintDist=%.0f cen=%d (proxies=%u)",
             k.t, k.c, k.cs, k.i, k.s, p.charSid, p.facSid, p.dead ? 1 : 0,
-            p.age, p.x, p.y, p.z, mintDist, rq.fromCensus ? 1 : 0,
+            p.age, px, py, pz, mintDist, rq.fromCensus ? 1 : 0,
             (unsigned)proxyByKey_.size());
         b[sizeof(b) - 1] = '\0'; coop::logLine(b);
         // Phase 1b: a recruit/move whose ok=0 rekey enrolled a force-REQ (the
@@ -1139,7 +1177,7 @@ void Replicator::applyEvents(GameWorld* gw, Inbound& in, u32 ownerId) {
                         ev.eventId, ev.sIndex, ev.sSerial,
                         (unsigned)ev.poseValid, ev.x, ev.y, ev.z, ev.heading);
                     cb[sizeof(cb) - 1] = '\0'; coop::logLine(cb);
-                    settleDroppedBody(k, who, ev.poseValid != 0,
+                    settleDroppedBody(gw, k, who, ev.poseValid != 0,
                                       ev.x, ev.y, ev.z, ev.heading, "landing");
                     clearThrown(k, "landing");
                     break;
@@ -1171,7 +1209,7 @@ void Replicator::applyEvents(GameWorld* gw, Inbound& in, u32 ownerId) {
                 release.carryReleaseOwner = ev.ownerId;
                 const unsigned int body[5] = { k.t, k.c, k.cs, k.i, k.s };
                 memcpy(release.carryReleasedBody, body, sizeof(body));
-                settleDroppedBody(k, who, ev.poseValid != 0,
+                settleDroppedBody(gw, k, who, ev.poseValid != 0,
                                   ev.x, ev.y, ev.z, ev.heading, "recv");
                 if (ragdoll) beginThrown(k);
                 break;
@@ -1570,7 +1608,7 @@ void Replicator::insertPeerMember(GameWorld* gw, Character* c, const Key& newK,
                 }
             }
             if (!haveLocalTab && !wireIsLeader)
-                mintedTab = engine::detachFromTownAI(c);
+                mintedTab = engine::detachFromTownAI(gw,c);
         }
     }
     bool ok = mintedTab || engine::joinPlayerSquadAt(gw, c, nh);
